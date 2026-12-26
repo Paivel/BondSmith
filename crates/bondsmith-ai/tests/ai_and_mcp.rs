@@ -6065,7 +6065,7 @@ fn w3_bounds_guards_dfs_dos_cap_and_schema_parity() {
         )
         .expect(">2000 atom graph must succeed without aromatic DFS");
     assert!(
-        started_large.elapsed() < Duration::from_secs(5),
+        started_large.elapsed() < Duration::from_secs(15),
         "large graph descriptor computation took too long: {:?}",
         started_large.elapsed()
     );

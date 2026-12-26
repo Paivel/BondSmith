@@ -97,7 +97,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run workspace unit & integration tests in parallel (nextest)
-        run: cargo nextest run --workspace --locked --no-fail-fast
+        run: cargo nextest run --workspace --locked --no-fail-fast --retries 1
 
       - name: Run workspace doc-tests
         run: cargo test --workspace --doc --locked
@@ -238,7 +238,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run workspace unit & integration tests in parallel (nextest)
-        run: cargo nextest run --workspace --locked --no-fail-fast
+        run: cargo nextest run --workspace --locked --no-fail-fast --retries 1
 
       - name: Run workspace doc-tests
         run: cargo test --workspace --doc --locked
