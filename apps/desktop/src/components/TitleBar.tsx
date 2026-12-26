@@ -1,4 +1,5 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CANONICAL_STYLES, getStyleSpec, type StyleSheetId } from "../data/styles";
 import type { CopyProfileId, RuntimeCapabilities } from "../ipc/client";
 import type { ResolvedTheme, ThemePreference } from "../theme";
@@ -11,7 +12,7 @@ import {
   SunIcon,
 } from "./Icons";
 
-export type AppMode = "draw" | "spectra" | "assign";
+export type AppMode = "draw" | "spectra" | "assign" | "lookup" | "ai";
 
 export interface TitleBarProps {
   readonly studyName: string;
@@ -187,15 +188,41 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
     ` · click for ${theme === "dark" ? "Light" : "Dark"} · ⌥-click: follow system (⇧⌘D)`;
 
   const activeStyleSpec = getStyleSpec(activeStyleId);
+  const isDedicatedToolMode = activeMode === "lookup" || activeMode === "ai";
+
+  const handleTitlebarMouseDown = useCallback((e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0 || e.detail !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'button, a, input, select, textarea, [role="button"], [role="menuitem"], .titlebar-popover',
+      )
+    ) {
+      return;
+    }
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void getCurrentWindow()
+        .startDragging()
+        .catch(() => undefined);
+    }
+  }, []);
+
+  const modeTabs: ReadonlyArray<readonly [AppMode, string, string]> = [
+    ["draw", "⌘1", "Draw"],
+    ["spectra", "⌘2", "Spectra"],
+    ["assign", "⌘3", "Assign"],
+    ...(capabilities?.open_lookup !== false ? ([["lookup", "⌘4", "Lookup"]] as const) : []),
+    ...(capabilities?.ai !== false ? ([["ai", "⌘5", "AI"]] as const) : []),
+  ];
 
   return (
-    <header className="titlebar" data-tauri-drag-region>
+    <header className="titlebar" data-tauri-drag-region onMouseDown={handleTitlebarMouseDown}>
       <div className="titlebar-left" data-tauri-drag-region>
         {/* Traffic light clearance for macOS TitleBarStyle::Overlay */}
         <div className="traffic-light-spacer" data-tauri-drag-region />
         <button
           type="button"
-          className={`chrome-icon-btn ${showStudyTree ? "is-active" : ""}`}
+          className={`chrome-icon-btn ${!homeOpen && !isDedicatedToolMode && showStudyTree ? "is-active" : ""}`}
           onClick={onToggleStudyTree}
           title="Toggle Compounds drawer (⇧⌘B)"
           aria-label="Toggle Compounds drawer"
@@ -216,25 +243,19 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
           </button>
         )}
         <div className="study-breadcrumb" data-tauri-drag-region title={dirty ? `${studyName} (unsaved changes)` : studyName}>
-          {dirty && <span className="dirty-indicator" aria-label="Unsaved changes">●</span>}
-          <span className="study-filename">{studyName}</span>
-          <span className="study-sep">/</span>
-          <span className="study-compound">{compoundLabel}</span>
+          {dirty && <span className="dirty-indicator" data-tauri-drag-region aria-label="Unsaved changes">●</span>}
+          <span className="study-filename" data-tauri-drag-region>{studyName}</span>
+          <span className="study-sep" data-tauri-drag-region>/</span>
+          <span className="study-compound" data-tauri-drag-region>{compoundLabel}</span>
         </div>
       </div>
 
       <nav className="mode-segmented" aria-label="Workspace modes">
-        {(
-          [
-            ["draw", "⌘1", "Draw"],
-            ["spectra", "⌘2", "Spectra"],
-            ["assign", "⌘3", "Assign"],
-          ] as const
-        ).map(([mode, key, label]) => (
+        {modeTabs.map(([mode, key, label]) => (
           <button
             key={mode}
             type="button"
-            className={`mode-tab ${activeMode === mode ? "is-active" : ""}`}
+            className={`mode-tab ${!homeOpen && activeMode === mode ? "is-active" : ""}`}
             onClick={() => onChangeMode(mode)}
           >
             <span className="mode-shortcut">{key}</span> {label}
@@ -309,32 +330,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
             3D
           </button>
         )}
-        {onOpenLookup && (
-          <button
-            type="button"
-            className={`chrome-pill-btn titlebar-quick-btn is-iconify ${lookupOpen ? "is-accent" : ""}`}
-            onClick={onOpenLookup}
-            title="Open Precedent, Patent Novelty & Reference NMR Lookup (⌘⇧F)"
-            aria-label="Open Lookup"
-          >
-            <svg
-              className="titlebar-quick-icon"
-              width="13"
-              height="13"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <circle cx="7" cy="7" r="4.5" />
-              <line x1="10.4" y1="10.4" x2="14" y2="14" />
-            </svg>
-            <span className="titlebar-quick-label">Lookup</span>
-          </button>
-        )}
+        {/* Open Lookup is now a first-class ⌘4 mode tab; keep optional prop unused without warning */}
+        {void onOpenLookup}
+        {void lookupOpen}
 
         {/* Journal Style selector chip + Print Preview Lock inside popover */}
         <div className="titlebar-popover-anchor">
@@ -522,7 +520,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
         </button>
         <button
           type="button"
-          className={`chrome-icon-btn ${showInspector ? "is-active" : ""}`}
+          className={`chrome-icon-btn ${!homeOpen && !isDedicatedToolMode && showInspector ? "is-active" : ""}`}
           onClick={onToggleInspector}
           title="Toggle Inspector (⌘\)"
           aria-label="Toggle Inspector"

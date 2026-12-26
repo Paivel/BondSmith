@@ -45,7 +45,7 @@ export interface KeyBinding {
 }
 
 export interface KeyDispatchContext {
-  readonly mode: "draw" | "spectra" | "assign";
+  readonly mode: "draw" | "spectra" | "assign" | "lookup" | "ai";
   readonly hoveredKind: "atom" | "bond" | "superatom" | "none";
   readonly hoverKeysEnabled?: boolean;
   readonly profile?: KeymapProfileId;
@@ -120,6 +120,8 @@ const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+1": { scope: "Global", chord: "Mod+1", action: "mode.draw", description: "Switch Mode: Draw" },
   "Mod+2": { scope: "Global", chord: "Mod+2", action: "mode.spectra", description: "Switch Mode: Spectra" },
   "Mod+3": { scope: "Global", chord: "Mod+3", action: "mode.assign_si", description: "Switch Mode: Assign" },
+  "Mod+4": { scope: "Global", chord: "Mod+4", action: "mode.lookup", description: "Switch Mode: Open Lookup" },
+  "Mod+5": { scope: "Global", chord: "Mod+5", action: "mode.ai", description: "Switch Mode: AI Copilot" },
   "Mod+K": { scope: "Global", chord: "Mod+K", action: "ui.command_palette", description: "Open Command Palette" },
   "Shift+Mod+I": { scope: "Global", chord: "Shift+Mod+I", action: "ui.toggle_ai", description: "AI Assistant & MCP Hub" },
   "Shift+Mod+P": { scope: "Global", chord: "Shift+Mod+P", action: "view.print_preview_lock", description: "Toggle Publication Print Preview Lock" },

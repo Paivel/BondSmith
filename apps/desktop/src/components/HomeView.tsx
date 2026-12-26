@@ -210,6 +210,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <line x1="10.5" y1="10.5" x2="14" y2="14" strokeLinecap="round" />
               </svg>
               <span>Open Lookup</span>
+              <kbd>⌘4</kbd>
             </button>
           )}
 
@@ -223,7 +224,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <path d="M8 2.2 9.4 6l3.8 1.4-3.8 1.4L8 12.6 6.6 8.8 2.8 7.4 6.6 6 8 2.2Z" strokeLinejoin="round" />
               </svg>
               <span>AI Copilot</span>
-              <kbd>⇧⌘I</kbd>
+              <kbd>⌘5</kbd>
             </button>
           )}
 
@@ -413,7 +414,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         <path d="M8.5 10.5h4M10.5 8.5v4" />
                       </svg>
                     </span>
-                    <span className="bs-home-tag">Offline-First</span>
+                    <kbd>⌘4</kbd>
                   </div>
                   <h3>Open Lookup (Precedents &amp; Patents)</h3>
                   <p>
@@ -503,7 +504,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         <path d="M12 3 14.3 9.7 21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3L12 3Z" />
                       </svg>
                     </span>
-                    <kbd>⇧⌘I</kbd>
+                    <kbd>⌘5</kbd>
                   </div>
                   <h3>AI Chemistry Copilot</h3>
                   <p>

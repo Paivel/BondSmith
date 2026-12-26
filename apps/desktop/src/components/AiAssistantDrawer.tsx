@@ -112,6 +112,9 @@ export interface AiAssistantDrawerProps {
   readonly widthPx?: number;
   readonly onResizeWidth?: (nextPx: number) => void;
   readonly resizable?: boolean;
+  /** When true, renders as a full-height dedicated AI workspace tab instead of a right overlay drawer. */
+  readonly embeddedWorkspace?: boolean;
+  readonly onViewDrawCanvas?: () => void;
 }
 
 interface ProviderCard {
@@ -529,6 +532,8 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   widthPx,
   onResizeWidth,
   resizable = true,
+  embeddedWorkspace = false,
+  onViewDrawCanvas,
 }) => {
   const [tab, setTab] = useState<DrawerTab>("assistant");
   const [providers, setProviders] = useState<AiProvidersInfo | null>(null);
@@ -805,7 +810,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   }, [open, tab]);
 
   useEffect(() => {
-    if (!open || blockingModalOpen) return;
+    if (!open || blockingModalOpen || embeddedWorkspace) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -815,7 +820,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, blockingModalOpen, onClose]);
+  }, [open, blockingModalOpen, embeddedWorkspace, onClose]);
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
@@ -1579,12 +1584,12 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
 
   return (
     <aside
-      className="ai-drawer"
-      role="dialog"
+      className={`ai-drawer${embeddedWorkspace ? " is-embedded" : ""}`}
+      role={embeddedWorkspace ? "region" : "dialog"}
       aria-label="AI Assistant & MCP Hub"
-      style={widthPx ? { width: `${widthPx}px` } : undefined}
+      style={!embeddedWorkspace && widthPx ? { width: `${widthPx}px` } : undefined}
     >
-      {resizable && onResizeWidth && (
+      {!embeddedWorkspace && resizable && onResizeWidth && (
         <ResizeHandle
           label="Resize AI Assistant drawer"
           direction={-1}
@@ -1599,7 +1604,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       <header className="ai-drawer-head">
         <div className="ai-drawer-title">
           <span className={`brand-dot${busy ? " is-pulsing" : ""}`} />
-          <strong>AI &amp; MCP</strong>
+          <strong>{embeddedWorkspace ? "AI Chemistry Copilot & MCP" : "AI & MCP"}</strong>
           {busy ? (
             <span className="ai-head-working-pill" role="status" aria-live="polite">
               <span className="ai-thinking-dots" aria-hidden="true">
@@ -1610,12 +1615,25 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
               <span>Working · {elapsedSec.toFixed(1)}s</span>
             </span>
           ) : (
-            <span className="ai-drawer-shortcut">⇧⌘I</span>
+            <span className="ai-drawer-shortcut">{embeddedWorkspace ? "⌘5" : "⇧⌘I"}</span>
           )}
         </div>
-        <button type="button" className="chrome-icon-btn" onClick={onClose} aria-label="Close AI drawer" title="Close (Esc)">
-          ×
-        </button>
+        {embeddedWorkspace ? (
+          onViewDrawCanvas ? (
+            <button
+              type="button"
+              className="chrome-pill-btn"
+              onClick={onViewDrawCanvas}
+              title="Jump to Draw Canvas (⌘1)"
+            >
+              Draw Canvas →
+            </button>
+          ) : null
+        ) : (
+          <button type="button" className="chrome-icon-btn" onClick={onClose} aria-label="Close AI drawer" title="Close (Esc)">
+            ×
+          </button>
+        )}
       </header>
 
       <nav className="ai-tabs" aria-label="AI drawer sections">
@@ -1950,9 +1968,16 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                   </div>
                 )}
                 {m.sceneChanged && (
-                  <button type="button" className="ai-undo-btn" onClick={() => void undoAi(m.id)}>
-                    Undo AI Edit (⌘Z)
-                  </button>
+                  <div className="ai-scene-actions">
+                    {embeddedWorkspace && onViewDrawCanvas && (
+                      <button type="button" className="ai-view-canvas-btn" onClick={onViewDrawCanvas}>
+                        View on Draw Canvas →
+                      </button>
+                    )}
+                    <button type="button" className="ai-undo-btn" onClick={() => void undoAi(m.id)}>
+                      Undo AI Edit (⌘Z)
+                    </button>
+                  </div>
                 )}
                 {m.meta && <div className="ai-msg-meta">{m.meta}</div>}
               </div>

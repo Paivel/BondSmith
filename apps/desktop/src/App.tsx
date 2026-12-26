@@ -1843,14 +1843,6 @@ export const App: React.FC = () => {
     writeShowHomeOnStartup(next);
   }, []);
 
-  const handleChangeModeFromBar = useCallback(
-    (mode: AppMode) => {
-      setHomeOpen(false);
-      setActiveMode(mode);
-    },
-    [setActiveMode],
-  );
-
   // ------------------------------------------------------------------ scene + study
   const refreshScene = useCallback(async (styleId?: StyleSheetId) => {
     sceneSeqRef.current += 1;
@@ -3121,7 +3113,7 @@ export const App: React.FC = () => {
   );
 
   const openLookupWithMode = useCallback(
-    (mode: "reactions" | "compound") => {
+    (mode: "reactions" | "compound", options?: { readonly asSideDrawer?: boolean }) => {
       lookupSeqRef.current += 1;
       const existingRows = stoichTable?.rows ?? [];
       const reactantSmis = existingRows
@@ -3149,17 +3141,45 @@ export const App: React.FC = () => {
         activeNucleus: spectra.nucleus,
         activeSolvent: spectra.solventName,
       });
-      setLookupOpen(true);
+      setHomeOpen(false);
+      if (options?.asSideDrawer) {
+        setLookupOpen(true);
+      } else {
+        setLookupOpen(false);
+        setAiOpen(false);
+        setActiveMode("lookup");
+      }
     },
     [
       properties.inchi_key,
       properties.label,
       properties.smiles,
+      setActiveMode,
+      setAiOpen,
       spectra.nucleus,
       spectra.solventName,
       stoichTable?.rows,
       study?.compounds,
     ],
+  );
+
+  const handleChangeModeFromBar = useCallback(
+    (mode: AppMode) => {
+      setHomeOpen(false);
+      if (mode === "lookup") {
+        openLookupWithMode(activeModeRef.current === "spectra" ? "compound" : "reactions");
+        return;
+      }
+      if (mode === "ai") {
+        setLookupOpen(false);
+        setAiOpen(false);
+        setAiEverOpened(true);
+        setActiveMode("ai");
+        return;
+      }
+      setActiveMode(mode);
+    },
+    [openLookupWithMode, setActiveMode, setAiOpen],
   );
 
   const handleSendPrecedentToStoichiometry = useCallback(
@@ -3236,6 +3256,7 @@ export const App: React.FC = () => {
         addItem("solv", "solvent", payload.solvent, 10.0, null);
       }
       handleStoichChange(baseRows, stoichTable?.scale_mmol ?? 1.0, stoichTable?.isolated_mg ?? null);
+      setActiveMode("draw");
       setStoichModalOpen(true);
       const condSummary = [
         payload.solvent,
@@ -7318,13 +7339,30 @@ export const App: React.FC = () => {
     async (action: string, targetId?: string, fromHoverKey = false) => {
       switch (action) {
         case "mode.draw":
+          setHomeOpen(false);
           setActiveMode("draw");
           return;
         case "mode.spectra":
+          setHomeOpen(false);
           setActiveMode("spectra");
           return;
         case "mode.assign_si":
+          setHomeOpen(false);
           setActiveMode("assign");
+          return;
+        case "mode.lookup":
+          openLookupWithMode(activeModeRef.current === "spectra" ? "compound" : "reactions");
+          return;
+        case "mode.ai":
+          if (!capabilities.ai) {
+            toast("info", "Opt-in AI Assistant is available in BondSmith Desktop / iOS.");
+            return;
+          }
+          setHomeOpen(false);
+          setLookupOpen(false);
+          setAiOpen(false);
+          setAiEverOpened(true);
+          setActiveMode("ai");
           return;
         case "ui.command_palette":
           setPaletteOpen((v) => !v);
@@ -7458,7 +7496,17 @@ export const App: React.FC = () => {
             toast("info", "Opt-in AI Assistant is available in BondSmith Desktop / iOS.");
             return;
           }
-          setAiOpen((v) => !v);
+          if (homeOpen) {
+            setHomeOpen(false);
+            setLookupOpen(false);
+            setAiOpen(false);
+            setAiEverOpened(true);
+            setActiveMode("ai");
+          } else if (activeModeRef.current === "ai") {
+            setActiveMode("draw");
+          } else {
+            setAiOpen((v) => !v);
+          }
           return;
         case "ui.export_options":
           setExportOpen(true);
@@ -8087,7 +8135,17 @@ export const App: React.FC = () => {
     if (kind === "updates") {
       openUpdates();
     } else if (kind === "ai") {
-      setAiOpen((v) => !v);
+      if (homeOpen) {
+        setHomeOpen(false);
+        setLookupOpen(false);
+        setAiOpen(false);
+        setAiEverOpened(true);
+        setActiveMode("ai");
+      } else if (activeModeRef.current === "ai") {
+        setActiveMode("draw");
+      } else {
+        setAiOpen((v) => !v);
+      }
     } else {
       setActiveMode("draw");
       drawRef.current?.clearSelection();
@@ -8564,10 +8622,11 @@ export const App: React.FC = () => {
     [handleSelectExperiment],
   );
 
-  const effectiveShowStudyTree = isCompactMobile ? mobileToolsOpen : showStudyTree;
+  const isDedicatedToolMode = activeMode === "lookup" || activeMode === "ai";
+  const effectiveShowStudyTree = !isDedicatedToolMode && (isCompactMobile ? mobileToolsOpen : showStudyTree);
   const effectiveShowToolRailInline = activeMode === "draw" && !isPhoneMobile;
   const effectiveShowToolRailInDrawer = activeMode === "draw" && isPhoneMobile && mobileToolsOpen;
-  const effectiveShowInspector = isCompactMobile ? mobileInspectorOpen : showInspector;
+  const effectiveShowInspector = !isDedicatedToolMode && (isCompactMobile ? mobileInspectorOpen : showInspector);
   const mobileScrimVisible = isCompactMobile && (mobileToolsOpen || mobileInspectorOpen);
 
   const shellLayoutStyle = !isCompactMobile
@@ -8754,7 +8813,10 @@ export const App: React.FC = () => {
               }}
               onOpenAiCopilot={() => {
                 setHomeOpen(false);
-                setAiOpen(true);
+                setLookupOpen(false);
+                setAiOpen(false);
+                setAiEverOpened(true);
+                setActiveMode("ai");
               }}
               onOpenGuideBook={() => setGuideOpen(true)}
               onOpenExamplesModal={() => {
@@ -9491,6 +9553,91 @@ export const App: React.FC = () => {
               </>
             )
           )}
+
+          {activeMode === "lookup" && (
+            <div className="bs-dedicated-workspace bs-workspace-lookup">
+              <Suspense fallback={null}>
+                <OpenLookupDrawer
+                  open
+                  embeddedWorkspace
+                  onClose={() => setActiveMode("draw")}
+                  onSwitchToDraw={() => setActiveMode("draw")}
+                  initialContext={lookupContext}
+                  capabilities={capabilities}
+                  activeCompoundName={activeCompound?.label ?? properties.label}
+                  activeSmiles={properties.smiles}
+                  activeInchiKey={properties.inchi_key}
+                  activeNucleus={spectra.nucleus}
+                  activeSolvent={spectra.solventName}
+                  onSendToStoichiometry={handleSendPrecedentToStoichiometry}
+                  onOverlayLitNmr={handleOverlayLitNmr}
+                  onToast={toast}
+                />
+              </Suspense>
+            </div>
+          )}
+
+          {activeMode === "ai" && (
+            <div className="bs-dedicated-workspace bs-workspace-ai">
+              <Suspense fallback={null}>
+                <AiAssistantDrawer
+                  open
+                  embeddedWorkspace
+                  onClose={() => setActiveMode("draw")}
+                  onViewDrawCanvas={() => {
+                    setActiveMode("draw");
+                    window.requestAnimationFrame(() => drawRef.current?.fitCamera());
+                  }}
+                  blockingModalOpen={anyBlockingModalOpen}
+                  activeCompoundId={study?.active_id ?? null}
+                  appVersion={appVersion}
+                  updateAvailable={!mobileHost && updateInfo?.update_available === true}
+                  onSceneChanged={async () => {
+                    drawRef.current?.clearSelection();
+                    await syncAfterChange();
+                    toast("ok", "Updated Draw canvas · click View on Draw Canvas (⌘1)");
+                  }}
+                  onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
+                  onOpenUpdates={openUpdates}
+                  onToast={toast}
+                  pendingAiPrompt={pendingAiPrompt}
+                  onConsumePendingAiPrompt={(id) =>
+                    setPendingAiPrompt((cur) => (cur && cur.id === id ? null : cur))
+                  }
+                  structureContext={{
+                    label: properties.label,
+                    smiles: properties.smiles,
+                    formula: properties.formula,
+                    cipLabels: properties.cip_labels,
+                    warnings: activeWarnings,
+                  }}
+                  onJumpToAtom={(atomId) => {
+                    setActiveMode("draw");
+                    handleJumpToAtom(atomId);
+                  }}
+                  onJumpToPpm={(ppm) => {
+                    setActiveMode("spectra");
+                    handleJumpToPpm(ppm);
+                  }}
+                  onJumpToCorrelation={(corr) => {
+                    setActiveMode("assign");
+                    handleJumpToCorrelation(corr);
+                  }}
+                  onOpenCaseReferee={() => void handleOpenCaseReferee()}
+                  injectedAssistantMessage={injectedAiMessage}
+                  onConsumeInjectedMessage={(id) =>
+                    setInjectedAiMessage((cur) => (cur && cur.id === id ? null : cur))
+                  }
+                  studyKey={
+                    study?.document_path
+                      ? `path:${study.document_path}`
+                      : `session:${unsavedStudySessionId}`
+                  }
+                  studyResetSeq={studyResetSeq}
+                />
+              </Suspense>
+            </div>
+          )}
         </section>
 
         {!isCompactMobile && effectiveShowInspector && (activeMode === "draw" || activeMode === "spectra") && (
@@ -10150,7 +10297,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {lookupOpen && (
+      {lookupOpen && activeMode !== "lookup" && (
         <Suspense fallback={null}>
           <OpenLookupDrawer
             open={lookupOpen}
@@ -10172,7 +10319,7 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      {(aiOpen || aiEverOpened) && (
+      {(aiOpen || aiEverOpened) && activeMode !== "ai" && (
         <Suspense fallback={null}>
           <AiAssistantDrawer
             open={aiOpen}

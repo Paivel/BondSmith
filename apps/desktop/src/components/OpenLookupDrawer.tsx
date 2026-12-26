@@ -51,6 +51,9 @@ export interface OpenLookupDrawerProps {
   readonly widthPx?: number;
   readonly onResizeWidth?: (nextPx: number) => void;
   readonly resizable?: boolean;
+  /** When true, renders as a full-height dedicated studio workspace tab instead of a right side drawer. */
+  readonly embeddedWorkspace?: boolean;
+  readonly onSwitchToDraw?: () => void;
 }
 
 const DRAWER_STYLE_ID = "bondsmith-open-lookup-drawer-styles";
@@ -71,6 +74,36 @@ const DRAWER_STYLES = `
   box-shadow: -12px 0 32px rgba(var(--shadow-rgb), 0.16);
   color: var(--ink-primary);
   font-size: 12px;
+}
+.bs-lookup-drawer.is-embedded {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  width: 100%;
+  max-width: 1080px;
+  height: 100%;
+  margin: 0 auto;
+  z-index: 1;
+  border-left: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  box-shadow: none;
+  background: var(--bg-canvas);
+}
+.bs-lookup-drawer.is-embedded .bs-lookup-head {
+  padding: 13px 20px 10px;
+}
+.bs-lookup-drawer.is-embedded .bs-lookup-title {
+  font-size: 15px;
+}
+.bs-lookup-drawer.is-embedded .bs-lookup-privacy-bar {
+  padding: 10px 20px;
+}
+.bs-lookup-drawer.is-embedded .bs-lookup-tabs {
+  padding: 0 20px;
+}
+.bs-lookup-drawer.is-embedded .bs-lookup-body {
+  padding: 16px 20px 28px;
 }
 .bs-lookup-head {
   display: flex;
@@ -486,6 +519,8 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
   widthPx = 440,
   onResizeWidth,
   resizable = false,
+  embeddedWorkspace = false,
+  onSwitchToDraw,
 }) => {
   const [mode, setMode] = useState<OpenLookupMode>("reactions");
   const [status, setStatus] = useState<LookupStatusDto | null>(null);
@@ -733,13 +768,13 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
 
   return (
     <aside
-      className="bs-lookup-drawer"
-      style={{ width: widthPx }}
-      role="complementary"
+      className={`bs-lookup-drawer${embeddedWorkspace ? " is-embedded" : ""}`}
+      style={embeddedWorkspace ? undefined : { width: widthPx }}
+      role={embeddedWorkspace ? "region" : "complementary"}
       aria-label="BondSmith Open Lookup"
       data-testid="open-lookup-drawer"
     >
-      {resizable && onResizeWidth && (
+      {!embeddedWorkspace && resizable && onResizeWidth && (
         <ResizeHandle
           direction={-1}
           value={widthPx}
@@ -761,15 +796,28 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className="mini-link-btn"
-          onClick={onClose}
-          aria-label="Close Open Lookup drawer"
-          title="Close (Esc)"
-        >
-          ✕
-        </button>
+        {embeddedWorkspace ? (
+          onSwitchToDraw ? (
+            <button
+              type="button"
+              className="mini-link-btn"
+              onClick={onSwitchToDraw}
+              title="Jump to Draw Canvas (⌘1)"
+            >
+              Draw Canvas →
+            </button>
+          ) : null
+        ) : (
+          <button
+            type="button"
+            className="mini-link-btn"
+            onClick={onClose}
+            aria-label="Close Open Lookup drawer"
+            title="Close (Esc)"
+          >
+            ✕
+          </button>
+        )}
       </header>
 
       {/* Always-Visible Privacy Shield Header */}
