@@ -6,7 +6,7 @@
     <title>Download BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information</title>
     <meta
       name="description"
-      content="Download BondSmith v1.2.0 for macOS (Apple Silicon &amp; Intel), Windows x64, and Linux (.deb &amp; .AppImage) or launch the Browser WASM Web App. From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds."
+      content="Download BondSmith v1.3.0 for macOS (Apple Silicon &amp; Intel), Windows x64, and Linux (.deb &amp; .AppImage) or launch the Browser WASM Web App. From raw Bruker folder and .cdx scheme to JACS Supporting Information in 90 seconds."
     />
     <link rel="canonical" href="https://jameshyojaelee.github.io/BondSmith/download/" />
     <meta property="og:type" content="website" />
@@ -28,7 +28,7 @@
     <meta name="twitter:title" content="Download BondSmith - Native Chemical Drawing, 1D/2D NMR &amp; Supporting Information" />
     <meta
       name="twitter:description"
-      content="Download BondSmith v1.2.0 for macOS, Windows, and Linux or launch the Browser WASM Web App: native chemical drawing, 1D/2D NMR, .mzML LC-MS/HRMS, and Supporting Information exports."
+      content="Download BondSmith v1.3.0 for macOS, Windows, and Linux or launch the Browser WASM Web App: native chemical drawing, 1D/2D NMR, .mzML LC-MS/HRMS, and Supporting Information exports."
     />
     <meta name="twitter:image" content="https://jameshyojaelee.github.io/BondSmith/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="../bondsmith-icon.svg" />
@@ -739,77 +739,75 @@
           </p>
         </div>
 
-        <section class="whats-new" aria-label="BondSmith v1.2.0 release highlights">
-          <div class="steps-title">What Ships in BondSmith v1.2.0</div>
+        <section class="whats-new" aria-label="BondSmith v1.3.0 release highlights">
+          <div class="steps-title">What Ships in BondSmith v1.3.0</div>
           <div class="whats-new-grid">
             <div class="wn-card">
               <div class="wn-head">
+                <h3>Home Task Launcher &amp; Offline Open Lookup</h3>
+                <span class="wn-tag">New in v1.3</span>
+              </div>
+              <p>
+                Instrument-style Home / Task Hub (<code>⇧⌘H</code>) plus offline-first Open Lookup across 6 physically
+                isolated SQLite shards (optional <code>49.95 MiB</code> 648,553-record Bench Pack: USPTO, ORD, ChEMBL,
+                SureChEMBL, BMRB NMR &amp; OpenAlex DOIs), reaction-center privacy blur, and verified SI→ORD export.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>Live AI Thinking, Model Handoff &amp; 1-Click Sign-In</h3>
+                <span class="wn-tag">New in v1.3</span>
+              </div>
+              <p>
+                Real-time streaming thinking traces across Claude, Codex, Gemini, Ollama, and direct APIs, in-composer
+                model/provider switching with grounded <code>/compact</code> Chemistry Handoff Capsules, and zero-click
+                detection / 1-click browser sign-in for existing Claude, ChatGPT, and Gemini subscriptions.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
+                <h3>Streaming .mzML, Chiral %ee &amp; 3D PDA Homogeneity</h3>
+                <span class="wn-tag">New in v1.3</span>
+              </div>
+              <p>
+                Constant-memory streaming <code>.mzML</code> via <code>osi-ms-core</code> (including combined
+                <code>zlib+Numpress</code>), racemate-verified Chiral HPLC <code>%ee</code> with Exponential Tangent Skim
+                &amp; USP <code>&lt;621&gt;</code> / Ph.&nbsp;Eur. / Foley–Dorsey conventions, and 3D PDA homogeneity with
+                <code>&gt;1.2 AU</code> Beer–Lambert saturation guards.
+              </p>
+            </div>
+            <div class="wn-card">
+              <div class="wn-head">
                 <h3>2D NUS IST-S, Spin Hamiltonians &amp; Bench NMR</h3>
-                <span class="wn-tag">New in v1.2</span>
+                <span class="wn-tag">v1.3.0</span>
               </div>
               <p>
                 Iterative soft-thresholding (<code>IST-S</code>) 2D NUS reconstruction, quantum spin Hamiltonian 1D/2D
                 simulation, VT Eyring kinetics, NOE buildup, D₂O exchange, and <code>PSYCHE</code> pure-shift alongside
                 120&nbsp;fps multi-vendor 1D/2D NMR (Bruker, Varian, JEOL, Magritek, NMRPipe), Voigt deconvolution, Fulmer
-                impurities, qNMR, heteronuclei, and <code>.mzML</code> LC-MS/HRMS.
+                impurities, and qNMR.
               </p>
             </div>
             <div class="wn-card">
               <div class="wn-head">
-                <h3>Smart Schemes, &gt;60-Atom Naming &amp; Vector Capture</h3>
-                <span class="wn-tag">New in v1.2</span>
+                <h3>Smart Schemes, Vector Capture, SI PDF &amp; CASE</h3>
+                <span class="wn-tag">v1.3.0</span>
               </div>
               <p>
-                Smart multi-step reaction schemes, &gt;60-atom polycyclic IUPAC naming, and pure-Rust PDF/SVG vector
-                structure capture join ACS/RSC/Wiley/Nature/Slide HD drawing (0 overlaps), bidirectional
-                <code>.cdx</code>/<code>.cdxml</code>/<code>.mol</code>/<code>.sdf</code>, offline 1,087-compound Name/CAS
-                + 64 templates, ETKDGv3 3D conformers, and lossless round-trip SVG, PDF 1.4, and 600-DPI PNG.
-              </p>
-            </div>
-            <div class="wn-card">
-              <div class="wn-head">
-                <h3>Pure-Rust AI Tools, Live Streaming &amp; Resizable Panes</h3>
-                <span class="wn-tag">New in v1.2</span>
-              </div>
-              <p>
-                Pure-Rust fallback for AI drawing and analysis tools, live Claude CLI token streaming &amp; thinking UX,
-                and drag-resizable sidebars and inspector panes alongside 28 local <code>bondsmith-mcp</code> tools and
-                the headless <code>bondsmith</code> PhD Vault CLI &amp; deterministic macro engine.
-              </p>
-            </div>
-            <div class="wn-card">
-              <div class="wn-head">
-                <h3>DFT-GIAO DP4+, Adductomics &amp; 25-Gate RDKit CASE</h3>
-                <span class="wn-tag">v1.2.0</span>
-              </div>
-              <p>
-                ORCA 6 / Gaussian 16 GIAO decks &amp; xTB/CREST conformers, Boltzmann averaging, CHESHIRE scaling, and DP4+
-                stereochemical scoring; covalent DNA/RNA/protein/GSH adduct builder &amp; tiered <code>.mzML</code> MS1/MS2
-                screener; multimodal CASE referee, 25-Gate RDKit verifier (<code>G01</code>-<code>G25</code>), and 3D
-                forward NMR.
-              </p>
-            </div>
-            <div class="wn-card">
-              <div class="wn-head">
-                <h3>SI PDF, .docx, NMReData v2.0, TLC &amp; HELM</h3>
-                <span class="wn-tag">v1.2.0</span>
-              </div>
-              <p>
-                Multi-page Supporting Information PDF 1.4, OOXML Experimental <code>.docx</code>, FAIR NMReData v2.0
-                <code>.sdf</code>, LaTeX <code>chemfig</code> &amp; standalone TikZ, organometallics &amp;
-                polymers/S-groups/Markush, TLC plate builder (7 stains), HELM 1.0 peptide/oligo builder, and curved-arrow
-                mechanism checker.
+                Smart multi-step schemes, &gt;60-atom polycyclic IUPAC naming, pure-Rust PDF/SVG vector structure capture,
+                bidirectional <code>.cdx</code>/<code>.mol</code>/<code>.sdf</code>, ORCA/Gaussian DFT-GIAO DP4+, 25-Gate
+                RDKit CASE, covalent adductomics, and multi-page SI PDF 1.4 / <code>.docx</code> / NMReData v2.0 export.
               </p>
             </div>
             <div class="wn-card">
               <div class="wn-head">
                 <h3>Compact WASM App, Zero-PII Updates &amp; Hardened .chemz</h3>
-                <span class="wn-tag">New in v1.2</span>
+                <span class="wn-tag">v1.3.0</span>
               </div>
               <p>
                 Launch the <code>wasm-opt -Oz</code> Rust engine directly in the browser with zero install, or stay local
-                with zero-PII OSI update checks (plus offline/zero-egress lock), hardened CIP/PDF/<code>.chemz</code>
-                security boundaries, and atomic <code>.chem/</code> packages with SHA-256 FID provenance.
+                with <code>BONDSMITH_ZERO_EGRESS=1</code> air-gap enforcement, hardened CIP/PDF/<code>.chemz</code>
+                security boundaries, 28 local <code>bondsmith-mcp</code> tools, and atomic SHA-256 FID provenance.
               </p>
             </div>
           </div>
@@ -929,7 +927,7 @@
             <path d="M8 11V7a4 4 0 0 1 8 0v4" />
           </svg>
           <span>
-            <strong>100% Local-First &amp; Self-Contained:</strong> Every <code>v1.2.0</code> installer bundles
+            <strong>100% Local-First &amp; Self-Contained:</strong> Every <code>v1.3.0</code> installer bundles
             <code>libchem_rdkit</code> (RDKit + CoordGen + InChI), offline IUPAC + 1,087 curated compounds/CAS, 64
             templates, 5 permissive <code>OFL-1.1</code> font families, 5 publisher styles, and 4 CC0 Bruker 1D NMR
             samples. Open <code>.chem</code>, <code>.chemz</code>, <code>.cdx</code>, <code>.cdxml</code>,
@@ -942,7 +940,7 @@
     </main>
 
     <footer>
-      <span id="release-status">BondSmith v1.2.0 · Offline Chemistry &amp; NMR · MIT Open Source</span>
+      <span id="release-status">BondSmith v1.3.0 · Offline Chemistry &amp; NMR · MIT Open Source</span>
       <span>
         <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> ·
         <a href="https://github.com/jameshyojaelee/BondSmith/releases/latest">Release Notes</a> ·
@@ -1033,7 +1031,7 @@
             },
             {
               title: 'Launch BondSmith',
-              body: 'Open from the Start Menu. BondSmith v1.2.0 bundles <code>chem_rdkit.dll</code>, 64 templates, 5 journal styles, and 4 sample Bruker 1D spectra.',
+              body: 'Open from the Start Menu. BondSmith v1.3.0 bundles <code>chem_rdkit.dll</code>, 64 templates, 5 journal styles, and 4 sample Bruker 1D spectra.',
             },
           ],
           cmdLabel: 'Verify SHA-256 Checksum in PowerShell (Optional)',
@@ -1181,7 +1179,7 @@
         const detectedCfg = CONFIGS[detectedOS] || CONFIGS['macos-arm64'];
 
         document.getElementById('detected-text').textContent =
-          detectedCfg.detectedLabel + (releaseData ? ` · ${releaseData.tag_name}` : ' · v1.2.0');
+          detectedCfg.detectedLabel + (releaseData ? ` · ${releaseData.tag_name}` : ' · v1.3.0');
 
         document.querySelectorAll('.os-tab').forEach((btn) => {
           const isActive = btn.dataset.os === activeOS;

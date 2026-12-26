@@ -99,7 +99,29 @@ import { TitleBar, type AppMode } from "./components/TitleBar";
 import type { TlcPlateResult } from "./components/TlcPlateModal";
 import type { OpenLookupInitialContext } from "./components/OpenLookupDrawer";
 
+const HOME_STARTUP_STORAGE_KEY = "bondsmith:show-home-on-startup:v1";
+function readShowHomeOnStartup(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const raw = window.localStorage.getItem(HOME_STARTUP_STORAGE_KEY);
+    return raw !== "false" && raw !== "0";
+  } catch {
+    return true;
+  }
+}
+function writeShowHomeOnStartup(show: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(HOME_STARTUP_STORAGE_KEY, show ? "true" : "false");
+  } catch {
+    // Ignore storage quota / private browsing restrictions.
+  }
+}
+
 // Lazy-loaded secondary modals (0 always-mounted hidden modals; split out of main bundle)
+const HomeView = lazy(() =>
+  import("./components/HomeView").then((m) => ({ default: m.HomeView })),
+);
 const AdductomicsModal = lazy(() =>
   import("./components/AdductomicsModal").then((m) => ({ default: m.AdductomicsModal })),
 );
@@ -393,7 +415,7 @@ const SAMPLE_STRUCTURES: readonly SampleStructure[] = [
   { label: "Naphthalene", smiles: "c1ccc2ccccc2c1" },
 ];
 
-const APP_VERSION_FALLBACK = "1.2.0";
+const APP_VERSION_FALLBACK = "1.3.0";
 
 const INITIAL_SPECTRA_STATE: SpectraState = {
   ppmLeft: 12.2,
@@ -1560,6 +1582,8 @@ export const App: React.FC = () => {
   const [lookupOpen, setLookupOpen] = useState<boolean>(false);
   const [lookupContext, setLookupContext] = useState<OpenLookupInitialContext | null>(null);
   const [lookupWidthPx, setLookupWidthPx] = useState<number>(440);
+  const [showHomeOnStartup, setShowHomeOnStartup] = useState<boolean>(readShowHomeOnStartup);
+  const [homeOpen, setHomeOpen] = useState<boolean>(() => !isPhoneMobile && readShowHomeOnStartup());
   const lookupSeqRef = useRef<number>(0);
   const [activeMzmlMeta, setActiveMzmlMeta] = useState<{
     readonly name: string;
@@ -1802,6 +1826,30 @@ export const App: React.FC = () => {
     });
     setAiOpen(true);
   }, []);
+
+  useEffect(() => {
+    const onGlobalHomeShortcut = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        setHomeOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onGlobalHomeShortcut);
+    return () => window.removeEventListener("keydown", onGlobalHomeShortcut);
+  }, []);
+
+  const handleToggleShowHomeOnStartup = useCallback((next: boolean) => {
+    setShowHomeOnStartup(next);
+    writeShowHomeOnStartup(next);
+  }, []);
+
+  const handleChangeModeFromBar = useCallback(
+    (mode: AppMode) => {
+      setHomeOpen(false);
+      setActiveMode(mode);
+    },
+    [setActiveMode],
+  );
 
   // ------------------------------------------------------------------ scene + study
   const refreshScene = useCallback(async (styleId?: StyleSheetId) => {
@@ -2742,6 +2790,7 @@ export const App: React.FC = () => {
 
   const openStudyFromPath = useCallback(
     async (path: string) => {
+      setHomeOpen(false);
       spectraLoadSeqRef.current += 1;
       try {
         await openStudyDocument(path);
@@ -3500,6 +3549,7 @@ export const App: React.FC = () => {
 
   const handleImportPath = useCallback(
     async (path: string) => {
+      setHomeOpen(false);
       spectraLoadSeqRef.current += 1;
       try {
         applyImport(await importBrukerPath(path));
@@ -4154,6 +4204,7 @@ export const App: React.FC = () => {
   // ------------------------------------------------------------------ v0.5-v1.0 Crash Recovery
   const handleRestoreAutosave = useCallback(async () => {
     if (recoveryBusy) return;
+    setHomeOpen(false);
     setRecoveryBusy(true);
     try {
       const restored = await restoreAutosaveRecovery();
@@ -8564,7 +8615,7 @@ export const App: React.FC = () => {
           showInspector={showInspector}
           theme={theme}
           themePreference={themePreference}
-          onChangeMode={setActiveMode}
+          onChangeMode={handleChangeModeFromBar}
           onChangeStyle={(id) => void handleChangeStyle(id)}
           onTogglePrintPreview={() => setPrintPreviewLock((v) => !v)}
           onToggleStudyTree={() => setShowStudyTree((v) => !v)}
@@ -8589,6 +8640,8 @@ export const App: React.FC = () => {
             }
           }}
           lookupOpen={lookupOpen}
+          onOpenHome={() => setHomeOpen((v) => !v)}
+          homeOpen={homeOpen}
           canvasEmpty={canvasEmpty}
         />
       )}
@@ -8632,6 +8685,89 @@ export const App: React.FC = () => {
       )}
 
       <main className="workspace-body">
+        {homeOpen && (
+          <Suspense fallback={null}>
+            <HomeView
+              appVersion={appVersion}
+              studyName={studyName}
+              compoundLabel={activeCompound?.label ?? properties.label}
+              dirty={dirty}
+              canvasEmpty={canvasEmpty}
+              rdkitAvailable={capabilities.rdkit}
+              capabilities={capabilities}
+              showHomeOnStartup={showHomeOnStartup}
+              exampleLoadingId={exampleLoadingId}
+              onToggleShowHomeOnStartup={handleToggleShowHomeOnStartup}
+              onResumeWorkspace={() => setHomeOpen(false)}
+              onStartDrawNew={() => {
+                setHomeOpen(false);
+                setActiveMode("draw");
+              }}
+              onOpenStudyOrStructure={() => {
+                setHomeOpen(false);
+                handleOpen();
+              }}
+              onOpenQuickInsert={() => {
+                setHomeOpen(false);
+                setActiveMode("draw");
+                setQuickInsertOpen(true);
+              }}
+              onStartSpectraMode={() => {
+                setHomeOpen(false);
+                setActiveMode("spectra");
+              }}
+              onOpenSpectrumDialog={() => {
+                setHomeOpen(false);
+                setActiveMode("spectra");
+                void handleOpenMultiVendorSpectrum();
+              }}
+              onOpenBatchNmr={() => {
+                setHomeOpen(false);
+                setActiveMode("spectra");
+                setBatchNmrOpen(true);
+              }}
+              onOpenMzml={() => {
+                setHomeOpen(false);
+                setActiveMode("spectra");
+                void handleOpenMzmlPicker();
+              }}
+              onOpenLookupReactions={() => {
+                setHomeOpen(false);
+                openLookupWithMode("reactions");
+              }}
+              onOpenLookupCompound={() => {
+                setHomeOpen(false);
+                openLookupWithMode("compound");
+              }}
+              onStartAssignMode={() => {
+                setHomeOpen(false);
+                setActiveMode("assign");
+              }}
+              onOpenCaseReferee={() => {
+                setHomeOpen(false);
+                setActiveMode("assign");
+                void handleOpenCaseReferee();
+              }}
+              onOpenSupportingInfo={() => {
+                setHomeOpen(false);
+                handleOpenSiModalFromExport();
+              }}
+              onOpenAiCopilot={() => {
+                setHomeOpen(false);
+                setAiOpen(true);
+              }}
+              onOpenGuideBook={() => setGuideOpen(true)}
+              onOpenExamplesModal={() => {
+                setHomeOpen(false);
+                setExamplesOpen(true);
+              }}
+              onOpenExample={(id) => {
+                setHomeOpen(false);
+                void requestOpen({ kind: "open_example", id });
+              }}
+            />
+          </Suspense>
+        )}
         {mobileScrimVisible && (
           <div
             className="osi-drawer-scrim"

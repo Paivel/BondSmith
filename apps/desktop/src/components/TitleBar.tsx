@@ -46,6 +46,8 @@ export interface TitleBarProps {
   readonly onOpenConformer3D?: () => void;
   readonly onOpenLookup?: () => void;
   readonly lookupOpen?: boolean;
+  readonly onOpenHome?: () => void;
+  readonly homeOpen?: boolean;
   readonly canvasEmpty?: boolean;
 }
 
@@ -150,6 +152,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onOpenConformer3D,
   onOpenLookup,
   lookupOpen = false,
+  onOpenHome,
+  homeOpen = false,
   canvasEmpty = false,
 }) => {
   const [openMenu, setOpenMenu] = useState<"none" | "style" | "export">("none");
@@ -198,6 +202,19 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
         >
           <SidebarIcon />
         </button>
+        {onOpenHome && (
+          <button
+            type="button"
+            className={`chrome-icon-btn ${homeOpen ? "is-active" : ""}`}
+            onClick={onOpenHome}
+            title="Home / Task Launcher (⇧⌘H)"
+            aria-label="Home / Task Launcher"
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" aria-hidden="true">
+              <path d="M2.5 7.5 8 2.8l5.5 4.7v6h-3.8V9.8H6.3v3.7H2.5v-6Z" />
+            </svg>
+          </button>
+        )}
         <div className="study-breadcrumb" data-tauri-drag-region title={dirty ? `${studyName} (unsaved changes)` : studyName}>
           {dirty && <span className="dirty-indicator" aria-label="Unsaved changes">●</span>}
           <span className="study-filename">{studyName}</span>
