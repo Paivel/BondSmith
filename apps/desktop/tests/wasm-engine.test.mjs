@@ -506,7 +506,7 @@ test("computes stoichiometry, isotopes and a conformer", async () => {
 });
 
 test("every command the client sends exists in the engine or belongs to the native apps", async () => {
-  const native = /^(ai_|app_|mcp_)|_dialog$/;
+  const native = /^(ai_|app_|lookup_|mcp_)|_dialog$/;
   // Reached only when no Open Science Infra host is present, or replaced for the browser.
   const replaced = ["clipboard_copy", "document_open", "document_save", "export_structure_with_options", "spectra_pick_bruker_folder"];
   // Exact set of desktop-only commands invoked via `desktopOnlyInvoke(...)` in `client.ts`
