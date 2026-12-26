@@ -872,12 +872,12 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
             title={
               zeroEgressLocked
                 ? "Locked to StrictOffline by BONDSMITH_ZERO_EGRESS"
-                : "Hardcoded HTTPS allowlist: PubChem, EBI/ChEMBL, OpenAlex, ChemRxiv"
+                : "Opt-in live HTTPS search: PubChem (120M+), EMBL-EBI ChEMBL (2.5M), OpenAlex (250M+) & ChemRxiv"
             }
             className={`bs-lookup-mode-pill ${privacyMode === "federated_open_allowlist" ? "is-active" : ""}`}
             onClick={() => setPrivacyMode("federated_open_allowlist")}
           >
-            Federated Allowlist
+            Online (PubChem · OpenAlex)
           </button>
         </div>
 
@@ -1233,14 +1233,37 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                   )}
                 </div>
 
-                {/* Secondary Literature Strip (Strictly CC0 OpenAlex + OrgSynth External DOI Links) */}
+                {/* Live Online Federated Audit Strip (when k-Anon or Online Allowlist ran) */}
+                {rxnResult.federated_audit &&
+                  (rxnResult.federated_audit.live_queried ||
+                    rxnResult.federated_audit.notes.length > 0) && (
+                    <div className="bs-lookup-card" aria-label="Live online lookup audit">
+                      <div className="bs-lookup-shield-row">
+                        <strong style={{ fontSize: 11.5 }}>
+                          Live Online Search ({rxnResult.federated_audit.live_hit_count} added)
+                        </strong>
+                        <span className="bs-lookup-badge is-green">
+                          {rxnResult.federated_audit.sources_queried.join(" · ") || "Allowlist"}
+                        </span>
+                      </div>
+                      {rxnResult.federated_audit.notes.map((n, i) => (
+                        <div key={i} className="bs-lookup-meta-line">
+                          {n}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                {/* Secondary Literature Strip (Strictly CC0 OpenAlex + ChemRxiv + OrgSynth External DOI Links) */}
                 {rxnResult.secondary_literature_strip.length > 0 && (
                   <section className="bs-lookup-lit-strip" aria-label="Secondary literature metadata strip">
                     <div className="bs-lookup-shield-row">
-                      <strong style={{ fontSize: 11 }}>Secondary Literature (CC0 Metadata Links)</strong>
+                      <strong style={{ fontSize: 11 }}>
+                        Literature &amp; Preprints ({rxnResult.secondary_literature_strip.length})
+                      </strong>
                       <span className="bs-lookup-badge is-green">CC0-1.0</span>
                     </div>
-                    {rxnResult.secondary_literature_strip.slice(0, 6).map((ptr) => (
+                    {rxnResult.secondary_literature_strip.slice(0, 12).map((ptr) => (
                       <div key={ptr.doi} className="bs-lookup-lit-item">
                         <div className="bs-lookup-shield-row">
                           <a
@@ -1400,6 +1423,95 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* Live Online Results (Opt-in PubChem 120M+, EMBL-EBI ChEMBL 2.5M, OpenAlex 250M+) */}
+                {compoundResult.federated_audit &&
+                  (compoundResult.federated_audit.live_queried ||
+                    compoundResult.federated_audit.notes.length > 0 ||
+                    (compoundResult.federated_compounds?.length ?? 0) > 0 ||
+                    (compoundResult.federated_literature?.length ?? 0) > 0) && (
+                    <div className="bs-lookup-card" aria-label="Live online compound results">
+                      <div className="bs-lookup-shield-row">
+                        <strong style={{ fontSize: 12 }}>
+                          Live Online Lookup
+                          {compoundResult.federated_audit.k_anon_prefix_sent
+                            ? ` · k-Anon [${compoundResult.federated_audit.k_anon_prefix_sent}]`
+                            : ""}
+                        </strong>
+                        <span className="bs-lookup-badge is-green">
+                          {compoundResult.federated_audit.sources_queried.join(" · ") ||
+                            "Allowlist"}
+                        </span>
+                      </div>
+
+                      {compoundResult.federated_audit.notes.map((note, idx) => (
+                        <div key={idx} className="bs-lookup-meta-line">
+                          {note}
+                        </div>
+                      ))}
+
+                      {(compoundResult.federated_compounds ?? []).map((fc) => (
+                        <div key={`${fc.source}:${fc.identifier}`} className="bs-lookup-lit-item">
+                          <div className="bs-lookup-shield-row">
+                            <a
+                              href={fc.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="bs-lookup-link"
+                              style={{ fontWeight: 600 }}
+                            >
+                              {fc.title} ({fc.identifier}) ↗
+                            </a>
+                            <span className="bs-lookup-badge is-green">{fc.license_badge}</span>
+                          </div>
+                          <div className="bs-lookup-meta-line">
+                            {[
+                              fc.source,
+                              fc.molecular_formula,
+                              fc.molecular_weight ? `MW ${fc.molecular_weight}` : null,
+                              fc.max_phase != null ? `Phase ${fc.max_phase}` : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                          {fc.iupac_name && (
+                            <div className="bs-lookup-meta-line">IUPAC: {fc.iupac_name}</div>
+                          )}
+                          {fc.canonical_smiles && (
+                            <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)", wordBreak: "break-all" }}>
+                              SMILES: {fc.canonical_smiles}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+
+                      {(compoundResult.federated_literature ?? []).length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                          <div className="bs-lookup-shield-label">
+                            OpenAlex Live Papers ({compoundResult.federated_literature?.length ?? 0})
+                          </div>
+                          {(compoundResult.federated_literature ?? []).slice(0, 4).map((ptr) => (
+                            <div key={ptr.doi} className="bs-lookup-lit-item">
+                              <div className="bs-lookup-shield-row">
+                                <a
+                                  href={ptr.external_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="bs-lookup-link"
+                                >
+                                  {ptr.title}
+                                </a>
+                                <span className="bs-lookup-badge">{ptr.badge}</span>
+                              </div>
+                              <div className="bs-lookup-meta-line">
+                                {ptr.journal} ({ptr.year}) · DOI: {ptr.doi}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                 {/* Physically Isolated ChEMBL SAR Summary (CC BY-SA 3.0) */}
                 {compoundResult.chembl_summary && (

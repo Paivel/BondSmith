@@ -45,7 +45,7 @@
 ## Open Lookup (offline reaction, patent & reference NMR)
 
 - Search proven flask-scale reaction conditions (separated from nanomole HTE screens and quarantined prophetic patent claims), DOCDB patent novelty, and BMRB experimental `¹H`/`¹³C` reference NMR from a dedicated **Lookup (`⌘4`)** workspace.
-- Enforces an always-visible **Privacy Shield** (`StrictOffline · 0 B egress` by default, optional `k-Anon [0..4] + Blur`, or allowlisted open APIs) and physically isolated SQLite shards with zero CAS RNs.
+- Enforces an always-visible **Privacy Shield**: `StrictOffline (0 B egress)` by default (hard-locked when `BONDSMITH_ZERO_EGRESS=1`), opt-in **`k-Anon [0..4] + Blur`** (sends only a 4-char InChIKey prefix to EMBL-EBI ChEMBL and filters locally, or blurred reaction classes to OpenAlex), or opt-in **`Online (PubChem · OpenAlex)`** to query PubChem (`~120M+` compounds), EMBL-EBI ChEMBL (`~2.5M` bioactives), OpenAlex (`~250M+` papers), and ChemRxiv preprints live over a hardcoded HTTPS allowlist with zero CAS RNs.
 - Send clustered conditions directly to the Stoichiometry table, overlay reference spectra directly onto your active FID, or export peer-verified reactions to Open Reaction Database (ORD v0.3) JSON.
 - Install the optional **648,553-record Bench Pack** (`bondsmith-lookup-bench-pack-v1.3.tar.zst`, `49.95 MiB`, covering USPTO CC0, ORD, ChEMBL, SureChEMBL, BMRB, and OpenAlex) from [Releases](https://github.com/jameshyojaelee/BondSmith/releases) into `~/OSI-Vault/BondSmith/lookup-pack/`.
 

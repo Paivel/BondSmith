@@ -31,9 +31,9 @@ USAGE:
                              [--reactants <smi>] [--products <smi>]
                              [--scale <flask|hte|process>] [--green-only]
                              [--exclude-prophetic] [--max-temp <c>] [--metal <m>]
-                             [--blur] [--limit <n>] [--json]
+                             [--blur] [--k-anon|--online|--privacy-mode <m>] [--limit <n>] [--json]
   bondsmith lookup-compound [--smiles <smi>] [--inchikey <ik>] [--query <name>]
-                            [--connectivity-only] [--json]
+                            [--connectivity-only] [--k-anon|--online|--privacy-mode <m>] [--json]
   bondsmith lookup-nmr [--smiles <smi>] [--inchikey <ik>] [--query <name>]
                        [--nucleus <1H|13C>] [--solvent <solv>] [--limit <n>] [--json]
   bondsmith export-ord --title <title> --reaction-smiles <rxn> [--yield <pct>]
@@ -430,6 +430,11 @@ fn cmd_lookup_reactions(args: &[String]) -> Result<u8, String> {
                 req.metal_filter = Some(next_val(args, &mut i, "--metal")?.to_owned());
             }
             "--blur" => req.use_blurred_center = Some(true),
+            "--k-anon" => req.privacy_mode = Some("k_anonymity_and_blurred".to_owned()),
+            "--online" => req.privacy_mode = Some("federated_open_allowlist".to_owned()),
+            "--privacy-mode" => {
+                req.privacy_mode = Some(next_val(args, &mut i, "--privacy-mode")?.to_owned());
+            }
             "--limit" => {
                 let raw = next_val(args, &mut i, "--limit")?;
                 let lim: usize = raw
@@ -502,6 +507,11 @@ fn cmd_lookup_compound(args: &[String]) -> Result<u8, String> {
             }
             "--connectivity-only" => req.connectivity_layer_only = Some(true),
             "--exact-only" => req.connectivity_layer_only = Some(false),
+            "--k-anon" => req.privacy_mode = Some("k_anonymity_and_blurred".to_owned()),
+            "--online" => req.privacy_mode = Some("federated_open_allowlist".to_owned()),
+            "--privacy-mode" => {
+                req.privacy_mode = Some(next_val(args, &mut i, "--privacy-mode")?.to_owned());
+            }
             "--json" => json_out = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option `{flag}` for `lookup-compound`"));

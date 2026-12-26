@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LookupError;
+use crate::federated::FederatedLookupSummary;
 use crate::license_firewall::DataLicense;
 use crate::privacy::{LookupPrivacyMode, blur_reaction_center};
 use crate::shards::{IsolatedShardManager, SHARD_ORD_CC_BY_SA_4, SHARD_USPTO_CC0};
@@ -265,6 +266,8 @@ pub struct ReactionLookupResponse {
     pub total_after_docdb_dedup: usize,
     pub secondary_literature_strip: Vec<OpenAlexMetaPointer>,
     pub privacy_mode_used: LookupPrivacyMode,
+    #[serde(default)]
+    pub federated_audit: Option<FederatedLookupSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -666,6 +669,7 @@ pub fn lookup_reaction_precedents(
         total_after_docdb_dedup,
         secondary_literature_strip,
         privacy_mode_used: shards.privacy_mode(),
+        federated_audit: None,
     })
 }
 

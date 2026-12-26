@@ -37,12 +37,13 @@ pub use bondsmith_lookup::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use bondsmith_lookup::{
-    CompoundLookupQuery, IsolatedShardManager, LookupPrivacyMode, NmrRefLookupQuery,
-    OrdCharacterizationInput, OrdComponentInput, OrdComponentRole, OrdConditionInput,
-    OrdDepositLicense, OrdDepositRequest as CoreOrdDepositRequest, ReactionLookupQuery, ScaleClass,
-    ShardPaths, blur_reaction_center, export_verified_ord_deposit, lookup_compound_novelty,
-    lookup_reaction_precedents, lookup_reference_nmr, open_in_memory_seed_pack,
-    resolve_privacy_mode, validate_inchikey,
+    CompoundLookupQuery, EgressLruCache, FederatedGateway, FederatedQueryMode, HostRateLimiter,
+    IsolatedShardManager, LookupPrivacyMode, NmrRefLookupQuery, OrdCharacterizationInput,
+    OrdComponentInput, OrdComponentRole, OrdConditionInput, OrdDepositLicense,
+    OrdDepositRequest as CoreOrdDepositRequest, ReactionLookupQuery, ReqwestFederatedTransport,
+    ScaleClass, ShardPaths, blur_reaction_center, enrich_compound_with_federated,
+    enrich_reactions_with_federated, export_verified_ord_deposit, lookup_compound_novelty,
+    lookup_reaction_precedents, lookup_reference_nmr, open_in_memory_seed_pack, validate_inchikey,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use uuid::Uuid;
@@ -744,6 +745,7 @@ mod native_lookup {
     }
 
     static LOOKUP_CACHE: OnceLock<Mutex<Option<CachedLookupRuntime>>> = OnceLock::new();
+    static FEDERATED_GATEWAY_CACHE: OnceLock<Mutex<Option<FederatedGateway>>> = OnceLock::new();
 
     fn privacy_mode_label(mode: LookupPrivacyMode) -> String {
         match mode {
@@ -752,15 +754,61 @@ mod native_lookup {
         }
     }
 
+    fn resolve_federated_mode(raw: Option<&str>) -> FederatedQueryMode {
+        let zero_egress = crate::capabilities::is_zero_egress_enforced();
+        FederatedQueryMode::resolve(raw, zero_egress)
+    }
+
     fn parse_requested_privacy_mode(raw: Option<&str>) -> LookupPrivacyMode {
-        let opt_in_hybrid = raw.is_some_and(|s| {
-            matches!(
-                s.trim().to_ascii_lowercase().replace('-', "_").as_str(),
-                "k_anonymity_and_blurred" | "hybrid" | "blurred" | "k_anonymity"
-            )
-        });
-        // Always enforces `BONDSMITH_ZERO_EGRESS=1` -> `StrictOffline`.
-        resolve_privacy_mode(!opt_in_hybrid, opt_in_hybrid)
+        resolve_federated_mode(raw).as_lookup_privacy_mode()
+    }
+
+    fn resolve_egress_audit_path() -> Option<PathBuf> {
+        let home = std::env::var("HOME")
+            .ok()
+            .or_else(|| std::env::var("USERPROFILE").ok())?;
+        Some(
+            PathBuf::from(home)
+                .join("OSI-Vault")
+                .join("BondSmith")
+                .join("egress_audit.jsonl"),
+        )
+    }
+
+    /// Lazily constructs and runs the shared opt-in [`FederatedGateway`].
+    /// In `StrictOffline` (or when `BONDSMITH_ZERO_EGRESS=1`), returns immediately without
+    /// instantiating any HTTP client or opening any network socket.
+    fn with_federated_gateway(
+        mode: FederatedQueryMode,
+        f: impl FnOnce(&FederatedGateway),
+    ) {
+        if mode == FederatedQueryMode::StrictOffline {
+            let offline = FederatedGateway::strict_offline(None);
+            f(&offline);
+            return;
+        }
+        let lock = FEDERATED_GATEWAY_CACHE.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+        if guard.is_none() {
+            let Ok(transport) = ReqwestFederatedTransport::new() else {
+                return;
+            };
+            let Ok(cache) = EgressLruCache::open_in_memory(256, 900) else {
+                return;
+            };
+            let limiter = HostRateLimiter::new(5, std::time::Duration::from_secs(1));
+            *guard = Some(FederatedGateway::hybrid_opt_in(
+                Box::new(transport),
+                cache,
+                limiter,
+                resolve_egress_audit_path(),
+            ));
+        }
+        if let Some(gw) = guard.as_ref() {
+            f(gw);
+        }
     }
 
     fn has_all_six_shards(dir: &Path) -> bool {
@@ -974,10 +1022,15 @@ mod native_lookup {
             limit_clusters: req.max_results,
         };
 
-        with_lookup_shards(req.privacy_mode.as_deref(), |shards, _| {
+        let federated_mode = resolve_federated_mode(req.privacy_mode.as_deref());
+        let mut resp = with_lookup_shards(req.privacy_mode.as_deref(), |shards, _| {
             lookup_reaction_precedents(shards, &query)
                 .map_err(|e| format!("reaction precedent lookup failed: {e}"))
-        })
+        })?;
+        with_federated_gateway(federated_mode, |gw| {
+            enrich_reactions_with_federated(gw, federated_mode, &query, &mut resp);
+        });
+        Ok(resp)
     }
 
     /// Queries SureChEMBL (`CC BY 4.0`), USPTO (`CC0`), isolated ChEMBL (`CC BY-SA 3.0`), and
@@ -1025,7 +1078,8 @@ mod native_lookup {
             include_chembl_share_alike,
         };
 
-        with_lookup_shards(req.privacy_mode.as_deref(), |shards, _| {
+        let federated_mode = resolve_federated_mode(req.privacy_mode.as_deref());
+        let mut resp = with_lookup_shards(req.privacy_mode.as_deref(), |shards, _| {
             let mut resp = lookup_compound_novelty(shards, &primary_query)
                 .map_err(|e| format!("compound novelty lookup failed: {e}"))?;
             // If only `query` was supplied and no name match was found, try matching `query` as SMILES.
@@ -1049,7 +1103,11 @@ mod native_lookup {
                 }
             }
             Ok(resp)
-        })
+        })?;
+        with_federated_gateway(federated_mode, |gw| {
+            enrich_compound_with_federated(gw, federated_mode, &primary_query, &mut resp);
+        });
+        Ok(resp)
     }
 
     /// Queries `open_nmr_cc0_ccby.sqlite` (BMRB PD / CC BY 4.0) for reference `1H`/`13C` NMR

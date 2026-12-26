@@ -39,7 +39,7 @@ uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-bondsmith-lookup = { path = "../bondsmith-lookup" }
+bondsmith-lookup = { path = "../bondsmith-lookup", features = ["federated-http"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

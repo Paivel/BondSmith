@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::byoc::ByocCatalogEntry;
 use crate::error::LookupError;
+use crate::federated::{FederatedCompoundHit, FederatedLookupSummary};
 use crate::license_firewall::DataLicense;
 use crate::privacy::{LookupPrivacyMode, validate_inchikey};
+use crate::reactions::OpenAlexMetaPointer;
 use crate::shards::IsolatedShardManager;
 
 /// Query for [`lookup_compound_novelty`].
@@ -109,6 +111,12 @@ pub struct CompoundLookupResponse {
     pub byoc_hits: Vec<ByocCatalogEntry>,
     pub external_links: Vec<ExternalCompoundLink>,
     pub privacy_mode_used: LookupPrivacyMode,
+    #[serde(default)]
+    pub federated_compounds: Vec<FederatedCompoundHit>,
+    #[serde(default)]
+    pub federated_literature: Vec<OpenAlexMetaPointer>,
+    #[serde(default)]
+    pub federated_audit: Option<FederatedLookupSummary>,
 }
 
 /// Lookup compound novelty, patent family priority, USPTO reaction occurrences, ChEMBL bioactivity
@@ -309,6 +317,9 @@ pub fn lookup_compound_novelty(
         byoc_hits,
         external_links: link_set.into_iter().collect(),
         privacy_mode_used: shards.privacy_mode(),
+        federated_compounds: Vec::new(),
+        federated_literature: Vec::new(),
+        federated_audit: None,
     })
 }
 

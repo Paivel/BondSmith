@@ -23,6 +23,7 @@
 pub mod byoc;
 pub mod compounds;
 pub mod error;
+pub mod federated;
 pub mod license_firewall;
 pub mod nmr_ref;
 pub mod ord_export;
@@ -37,6 +38,13 @@ pub use compounds::{
     NoveltyStatus, PatentCompoundHit, lookup_compound_novelty,
 };
 pub use error::LookupError;
+#[cfg(feature = "federated-http")]
+pub use federated::ReqwestFederatedTransport;
+pub use federated::{
+    FederatedCompoundHit, FederatedLookupSummary, FederatedQueryMode,
+    enrich_compound_with_federated, enrich_reactions_with_federated, parse_chembl_molecules,
+    parse_openalex_works, parse_pubchem_properties,
+};
 pub use license_firewall::{
     DataLicense, FirewallDecision, IdentifierStripAudit, ProvenanceRecord, ShardIsolationTier,
     enforce_ingestion_policy, looks_like_cas_rn, strip_banned_identifiers,

@@ -8298,6 +8298,30 @@ export interface OpenAlexMetaPointerDto {
   readonly license: DataLicenseDto;
 }
 
+export interface FederatedCompoundHitDto {
+  readonly source: string;
+  readonly identifier: string;
+  readonly title: string;
+  readonly iupac_name: string | null;
+  readonly molecular_formula: string | null;
+  readonly molecular_weight: string | null;
+  readonly canonical_smiles: string | null;
+  readonly inchikey: string | null;
+  readonly max_phase: number | null;
+  readonly license_badge: string;
+  readonly url: string;
+}
+
+export interface FederatedLookupSummaryDto {
+  readonly requested_mode: LookupPrivacyModeDto;
+  readonly effective_mode: LookupPrivacyModeDto;
+  readonly live_queried: boolean;
+  readonly sources_queried: readonly string[];
+  readonly live_hit_count: number;
+  readonly k_anon_prefix_sent: string | null;
+  readonly notes: readonly string[];
+}
+
 export interface ReactionLookupResponseDto {
   readonly clusters: readonly TransformationClusterCardDto[];
   readonly flask_prep_clusters: readonly TransformationClusterCardDto[];
@@ -8307,6 +8331,7 @@ export interface ReactionLookupResponseDto {
   readonly total_after_docdb_dedup: number;
   readonly secondary_literature_strip: readonly OpenAlexMetaPointerDto[];
   readonly privacy_mode_used: LookupPrivacyModeDto;
+  readonly federated_audit?: FederatedLookupSummaryDto | null;
 }
 
 export interface CompoundLookupQueryDto {
@@ -8381,6 +8406,9 @@ export interface CompoundLookupResponseDto {
   readonly byoc_hits: readonly ByocCatalogEntryDto[];
   readonly external_links: readonly ExternalCompoundLinkDto[];
   readonly privacy_mode_used: LookupPrivacyModeDto;
+  readonly federated_compounds?: readonly FederatedCompoundHitDto[];
+  readonly federated_literature?: readonly OpenAlexMetaPointerDto[];
+  readonly federated_audit?: FederatedLookupSummaryDto | null;
 }
 
 export interface LitNmrPeakDto {
@@ -8656,6 +8684,17 @@ function normalizeReactionResponse(
     total_after_docdb_dedup: asNum(raw?.total_after_docdb_dedup, 0),
     secondary_literature_strip: asArray<OpenAlexMetaPointerDto>(raw?.secondary_literature_strip),
     privacy_mode_used: raw?.privacy_mode_used ?? "strict_offline",
+    federated_audit: raw?.federated_audit
+      ? {
+          requested_mode: raw.federated_audit.requested_mode ?? "strict_offline",
+          effective_mode: raw.federated_audit.effective_mode ?? "strict_offline",
+          live_queried: Boolean(raw.federated_audit.live_queried),
+          sources_queried: asArray<string>(raw.federated_audit.sources_queried),
+          live_hit_count: asNum(raw.federated_audit.live_hit_count, 0),
+          k_anon_prefix_sent: raw.federated_audit.k_anon_prefix_sent ?? null,
+          notes: asArray<string>(raw.federated_audit.notes),
+        }
+      : null,
   };
 }
 
@@ -8675,6 +8714,19 @@ function normalizeCompoundResponse(
     byoc_hits: asArray<ByocCatalogEntryDto>(raw?.byoc_hits),
     external_links: asArray<ExternalCompoundLinkDto>(raw?.external_links),
     privacy_mode_used: raw?.privacy_mode_used ?? "strict_offline",
+    federated_compounds: asArray<FederatedCompoundHitDto>(raw?.federated_compounds),
+    federated_literature: asArray<OpenAlexMetaPointerDto>(raw?.federated_literature),
+    federated_audit: raw?.federated_audit
+      ? {
+          requested_mode: raw.federated_audit.requested_mode ?? "strict_offline",
+          effective_mode: raw.federated_audit.effective_mode ?? "strict_offline",
+          live_queried: Boolean(raw.federated_audit.live_queried),
+          sources_queried: asArray<string>(raw.federated_audit.sources_queried),
+          live_hit_count: asNum(raw.federated_audit.live_hit_count, 0),
+          k_anon_prefix_sent: raw.federated_audit.k_anon_prefix_sent ?? null,
+          notes: asArray<string>(raw.federated_audit.notes),
+        }
+      : null,
   };
 }
 
