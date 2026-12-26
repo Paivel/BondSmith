@@ -23,20 +23,9 @@
     <img src="https://img.shields.io/badge/v1.2.0-1D%2F2D%20NMR%20%2B%20Interop%20%2B%20SI-c81e32?style=flat-square&labelColor=111318" alt="Version 1.2.0" />
   </p>
   <p>
-    <sub><a href="https://jameshyojaelee.github.io/BondSmith/guide/">Guide book</a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases">All releases</a> · <a href="https://openscienceinfra.com">Open Science Infra</a></sub>
+    <sub><a href="https://jameshyojaelee.github.io/BondSmith/guide/">Guide book</a> · <a href="https://jameshyojaelee.github.io/BondSmith/download/">All downloads</a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases">Releases</a> · <a href="https://openscienceinfra.com">Open Science Infra</a></sub>
   </p>
 </div>
-
-## Install
-
-| Platform | Download |
-| :--- | :--- |
-| macOS (Apple Silicon) | [BondSmith-macOS-arm64.dmg](https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-arm64.dmg) |
-| macOS (Intel) | [BondSmith-macOS-x64.dmg](https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-macOS-x64.dmg) |
-| Windows (x64) | [BondSmith-Windows-x64-Setup.exe](https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Windows-x64-Setup.exe) |
-| Linux (x64) | [.deb](https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.deb) or [.AppImage](https://github.com/jameshyojaelee/BondSmith/releases/latest/download/BondSmith-Linux-x64.AppImage) |
-
-The [download page](https://jameshyojaelee.github.io/BondSmith/download/) has first-launch steps for each system. To try it without installing, open the [web app](https://jameshyojaelee.github.io/BondSmith/app/).
 
 ## Drawing
 
