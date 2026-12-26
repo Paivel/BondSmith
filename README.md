@@ -105,6 +105,14 @@ cargo test --workspace --locked -- --test-threads=1
 (cd apps/desktop && pnpm dlx @tauri-apps/cli@2 dev)
 ```
 
+## Citation
+
+If you use BondSmith in your research, please cite it:
+
+> Lee, J. H., & BondSmith Contributors. *BondSmith* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25662206
+
+This DOI covers all versions. To cite the exact version you used, take its DOI from the [Zenodo page](https://doi.org/10.5281/zenodo.25662206).
+
 ## License
 
 [MIT](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a patch.
