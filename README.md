@@ -1,8 +1,8 @@
 <div align="center">
   <img src="assets/bondsmith-icon.svg" alt="BondSmith" width="88" height="88" />
   <h1>BondSmith</h1>
-  <p><strong>Chemical drawing and NMR processing in one open-source desktop app.</strong><br/>
-  Draw a scheme, process the spectra, check that they agree, and export the Supporting Information. It works offline on macOS, Windows, and Linux.</p>
+  <p><strong>Chemical drawing, 1D/2D NMR, offline precedent lookup, and live AI in one open-source desktop app.</strong><br/>
+  Start from the Home Task Hub across five dedicated workspaces — Draw, Spectra, Assign, Open Lookup, and AI — and export publication-ready Supporting Information. Works offline on macOS, Windows, Linux, and WebAssembly.</p>
 
   <p>
     <a href="https://jameshyojaelee.github.io/BondSmith/app/"><img src="assets/btn-web.svg" alt="Launch Web App" height="46" /></a>&nbsp;
@@ -14,7 +14,7 @@
 
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/bondsmith-commercial-poster.png" />
-    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.3.0 demo: drawing a reaction scheme, processing 1D and 2D NMR, ranking candidate structures, and exporting Supporting Information" width="100%" />
+    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.3.0 demo: Home Task Hub, ACS/RSC/Nature chemical drawing, 648,553-record offline Open Lookup, 1D/2D NMR, live-thinking AI copilot, and 90-second JACS Supporting Information" width="100%" />
   </picture>
 
   <p>
@@ -37,10 +37,17 @@
 ## NMR and mass spectrometry
 
 - Open raw spectra without vendor software, and process them with TopSpin-style commands if you already know them.
-- Phase, baseline-correct, integrate, stack, and deconvolve 1D spectra. HSQC, HMBC, COSY, NOESY, ROESY, TOCSY, and DOSY open as 2D contour plots.
-- Predict ¹H and ¹³C shifts, assign peaks automatically, and rank candidate regioisomers or diastereomers against your data.
-- Flag common solvent impurities and calculate qNMR purity.
-- Read `.mzML` LC-MS/HRMS files and simulate isotope patterns.
+- Phase, baseline-correct, integrate, stack, and deconvolve 1D spectra. HSQC, HMBC, COSY, NOESY, ROESY, TOCSY, and DOSY open as 2D contour plots, including non-uniform sampling (`IST-S`).
+- Predict ¹H and ¹³C shifts, assign peaks automatically, overlay BMRB experimental reference NMR spectra, and rank candidate regioisomers or diastereomers against your data (25-gate RDKit CASE + DFT-GIAO DP4+).
+- Flag Fulmer (2010) solvent impurities and calculate qNMR purity.
+- Stream `.mzML` LC-MS/HRMS files, simulate isotope patterns, run small-molecule chiral HPLC `%ee` (racemate-verified) and 3D PDA homogeneity checks, and screen covalent adducts.
+
+## Open Lookup (offline reaction, patent & reference NMR)
+
+- Search proven flask-scale reaction conditions (separated from nanomole HTE screens and quarantined prophetic patent claims), DOCDB patent novelty, and BMRB experimental `¹H`/`¹³C` reference NMR from a dedicated **Lookup (`⌘4`)** workspace.
+- Enforces an always-visible **Privacy Shield** (`StrictOffline · 0 B egress` by default, optional `k-Anon [0..4] + Blur`, or allowlisted open APIs) and physically isolated SQLite shards with zero CAS RNs.
+- Send clustered conditions directly to the Stoichiometry table, overlay reference spectra directly onto your active FID, or export peer-verified reactions to Open Reaction Database (ORD v0.3) JSON.
+- Install the optional **648,553-record Bench Pack** (`bondsmith-lookup-bench-pack-v1.3.tar.zst`, `49.95 MiB`, covering USPTO CC0, ORD, ChEMBL, SureChEMBL, BMRB, and OpenAlex) from [Releases](https://github.com/jameshyojaelee/BondSmith/releases) into `~/OSI-Vault/BondSmith/lookup-pack/`.
 
 ## File formats
 
@@ -64,7 +71,7 @@ All 6,589 PubChem test molecules pass the structure checks and lay out with no o
 
 ## AI and automation
 
-AI is optional. The app has a chat drawer for Claude, Codex, Gemini, OpenRouter, Ollama, or LM Studio, and it includes an MCP server with 28 tools. The tools run locally and can only read and write inside the folder you set. If you connect a cloud model, it receives the results of the tools it calls.
+AI is optional and runs in either its own dedicated **AI (`⌘5`)** workspace or a side drawer (`⇧⌘I`) alongside Draw and Spectra. It streams live thinking and tool execution in real time across Claude Code CLI, Codex CLI, Gemini CLI, Ollama, Anthropic, OpenAI-compatible, and Gemini APIs — with 1-click CLI sign-in detection and `/compact` Chemistry Handoff Capsules to switch models mid-study without losing pinned structure or NMR context. It also bundles an MCP server with 28 local tools confined to `--workspace-root`. If you connect a cloud model, it receives the results of the tools it calls.
 
 ```json
 {
