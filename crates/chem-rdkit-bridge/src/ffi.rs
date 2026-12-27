@@ -281,7 +281,7 @@ mod desktop {
     /// group-write (`0o020`).
     pub(crate) fn validate_library_path_with_policy(
         path: &Path,
-        allow_bundle_relaxation: bool,
+        #[cfg_attr(not(unix), allow(unused_variables))] allow_bundle_relaxation: bool,
     ) -> Result<PathBuf, BridgeError> {
         if path.as_os_str().is_empty() || !path.is_absolute() {
             return Err(BridgeError::InvalidInput(format!(

@@ -2241,8 +2241,12 @@ mod v05_wiring_tests {
 
         let rel = resolve_doc_path("my-study.chemz").expect("clean relative path");
         assert!(rel.ends_with("my-study.chemz"));
-        let abs = resolve_doc_path("/tmp/bondsmith/clean.chemz").expect("clean absolute path");
-        assert_eq!(abs, PathBuf::from("/tmp/bondsmith/clean.chemz"));
+        #[cfg(windows)]
+        let sample_abs = r"C:\tmp\bondsmith\clean.chemz";
+        #[cfg(not(windows))]
+        let sample_abs = "/tmp/bondsmith/clean.chemz";
+        let abs = resolve_doc_path(sample_abs).expect("clean absolute path");
+        assert_eq!(abs, PathBuf::from(sample_abs));
     }
 
     #[test]

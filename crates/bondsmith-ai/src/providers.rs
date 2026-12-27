@@ -7907,18 +7907,57 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn spawn_single_http_response(response_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+    fn read_full_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
         use std::io::Read as _;
-        use std::net::TcpListener;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut data = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: usize = 0;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&data[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && data.len() >= end + content_len
+                    {
+                        break;
+                    }
+                    if data.len() >= 1024 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        data
+    }
+
+    fn spawn_single_http_response(response_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+        use std::net::{Shutdown, TcpListener};
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req_buf = [0u8; 8192];
-                let _ = stream.read(&mut req_buf);
+                let _ = read_full_http_request(&mut stream);
                 let _ = stream.write_all(&response_bytes);
                 let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
             }
         });
         (format!("http://{addr}"), handle)
@@ -8074,7 +8113,6 @@ mod tests {
 
     #[test]
     fn bh5_p2_1_non_streaming_openai_and_ollama_reject_malformed_tool_args_without_executing() {
-        use std::io::Read as _;
         use std::net::TcpListener;
         let _lock = BH5_PROVIDER_ENV_LOCK
             .lock()
@@ -8087,10 +8125,8 @@ mod tests {
                 let mut seen = Vec::new();
                 for body in [r1_body, r2_body] {
                     if let Ok((mut stream, _)) = listener.accept() {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 32768];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        let req_bytes = read_full_http_request(&mut stream);
+                        seen.push(String::from_utf8_lossy(&req_bytes).into_owned());
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
@@ -8098,6 +8134,7 @@ mod tests {
                         );
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                 }
                 seen
