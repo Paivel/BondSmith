@@ -31,6 +31,22 @@ fn documents_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join("Documents"))
 }
 
+fn ensure_allowed_extension(path: PathBuf, allowed_exts: &[&str], default_ext: &str) -> PathBuf {
+    let has_allowed = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| allowed_exts.iter().any(|a| a.eq_ignore_ascii_case(&ext)));
+    if has_allowed {
+        path
+    } else {
+        let mut os = path.into_os_string();
+        os.push(".");
+        os.push(default_ext);
+        PathBuf::from(os)
+    }
+}
+
 /// Outcome of a dialog-driven action; `cancelled` is a normal, non-error result.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DialogOutcome<T> {
@@ -78,14 +94,10 @@ pub fn study_save_dialog(
                 }
                 d.save_file()
             })?;
-            let Some(mut p) = picked else {
+            let Some(p) = picked else {
                 return Ok(DialogOutcome::cancelled("Save"));
             };
-            let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            if !matches!(ext.as_deref(), Some("chem" | "chemz")) {
-                p.set_extension("chemz");
-            }
-            p
+            ensure_allowed_extension(p, &["chem", "chemz"], "chemz")
         }
     };
     let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
@@ -145,7 +157,7 @@ pub fn study_open_dialog(
         .unwrap_or_default();
 
     match ext.as_str() {
-        "cdxml" | "mol" | "sdf" => {
+        "cdx" | "cdxml" | "mol" | "sdf" => {
             let mut engine = state
                 .engine
                 .lock()
@@ -251,13 +263,8 @@ pub fn export_structure_dialog(
         if crate::scheme_ops::fragment_is_empty(&engine.scene) {
             return Err("Canvas is empty: nothing to export".into());
         }
-        let label: String = engine
-            .properties
-            .label
-            .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        format!("{}.{ext}", label.trim_matches('_'))
+        let stem = sanitize_export_stem(&engine.properties.label, "structure");
+        format!("{stem}.{ext}")
     };
     let start_dir = documents_dir();
     let picked = run_on_main(&app, move || {
@@ -270,12 +277,10 @@ pub fn export_structure_dialog(
         }
         d.save_file()
     })?;
-    let Some(mut path) = picked else {
+    let Some(path) = picked else {
         return Ok(DialogOutcome::cancelled("Export"));
     };
-    if path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() != Some(ext) {
-        path.set_extension(ext);
-    }
+    let path = ensure_allowed_extension(path, &[ext], ext);
     let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
     let receipt = engine.export_structure(ext, &path)?;
     Ok(DialogOutcome {
@@ -421,7 +426,7 @@ pub fn chem_export_xyz_dialog(
         }
         d.save_file()
     })?;
-    let Some(mut path) = picked else {
+    let Some(path) = picked else {
         return Ok(crate::v04_dto::ChemicalExportDialogResult {
             ok: false,
             path: None,
@@ -429,15 +434,7 @@ pub fn chem_export_xyz_dialog(
             error: None,
         });
     };
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-        != Some("xyz")
-    {
-        path.set_extension("xyz");
-    }
+    let path = ensure_allowed_extension(path, &["xyz"], "xyz");
 
     match crate::v04_dto::symlink_safe_atomic_write(&path, &xyz_bytes) {
         Ok(()) => Ok(crate::v04_dto::ChemicalExportDialogResult {
@@ -495,7 +492,7 @@ pub fn chem_export_format_dialog(
         }
         d.save_file()
     })?;
-    let Some(mut path) = picked else {
+    let Some(path) = picked else {
         return Ok(crate::v04_dto::ChemicalExportDialogResult {
             ok: false,
             path: None,
@@ -503,15 +500,7 @@ pub fn chem_export_format_dialog(
             error: None,
         });
     };
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-        != Some(ext)
-    {
-        path.set_extension(ext);
-    }
+    let path = ensure_allowed_extension(path, &[ext], ext);
 
     match crate::v04_dto::symlink_safe_atomic_write(&path, &bytes) {
         Ok(()) => Ok(crate::v04_dto::ChemicalExportDialogResult {
@@ -646,6 +635,26 @@ pub fn spectra_pick_2d_dialog(
     Ok(picked.map(|p| p.to_string_lossy().into_owned()))
 }
 
+/// Native file picker for selecting an LC-HRMS/MS `.mzML` dataset.
+#[tauri::command]
+pub async fn spectra_pick_mzml_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let start_dir = documents_dir();
+        let picked = run_on_main(&app, move || {
+            let mut d = rfd::FileDialog::new()
+                .set_title("Open LC-HRMS/MS (.mzML)")
+                .add_filter("mzML LC-MS", &["mzml", "xml"]);
+            if let Some(dir) = start_dir {
+                d = d.set_directory(dir);
+            }
+            d.pick_file()
+        })?;
+        Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| format!("mzML dialog task failed: {e}"))?
+}
+
 /// Native folder picker for selecting the root directory of a batch NMR processing job.
 #[tauri::command(async)]
 pub fn spectra_pick_batch_folder_dialog(app: AppHandle) -> Result<Option<String>, String> {
@@ -714,4 +723,44 @@ pub fn export_pick_save_path_dialog(
         }
     }
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bh6_p2_4_dotted_filenames_preserve_stem_and_punctuation_labels_fallback() {
+        assert_eq!(
+            ensure_allowed_extension(
+                PathBuf::from("/tmp/Compound 1.2"),
+                &["chem", "chemz"],
+                "chemz"
+            ),
+            PathBuf::from("/tmp/Compound 1.2.chemz")
+        );
+        assert_eq!(
+            ensure_allowed_extension(PathBuf::from("/tmp/Compound 1.2"), &["pdf"], "pdf"),
+            PathBuf::from("/tmp/Compound 1.2.pdf")
+        );
+        assert_eq!(
+            ensure_allowed_extension(
+                PathBuf::from("/tmp/already.CHEMZ"),
+                &["chem", "chemz"],
+                "chemz"
+            ),
+            PathBuf::from("/tmp/already.CHEMZ")
+        );
+        assert_eq!(
+            ensure_allowed_extension(PathBuf::from("/tmp/conformer.1"), &["xyz"], "xyz"),
+            PathBuf::from("/tmp/conformer.1.xyz")
+        );
+        assert_eq!(sanitize_export_stem("***", "structure"), "structure");
+        assert_eq!(sanitize_export_stem("...", "structure"), "structure");
+        assert_eq!(sanitize_export_stem("   ", "structure"), "structure");
+        assert_eq!(
+            sanitize_export_stem("Aspirin 1a", "structure"),
+            "Aspirin_1a"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 [package]
 name = "bondsmith-lookup"
 description = "BondSmith v1.3 offline-first open precedent, patent/novelty, reference NMR lookup, and verified SI-to-ORD deposit exporter with strict license firewall and privacy guards"
-version = "1.3.0"
+version = "1.3.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"

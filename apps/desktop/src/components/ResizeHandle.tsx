@@ -1,9 +1,10 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 export interface PaneLayoutPrefs {
   readonly treeWidth: number;
   readonly inspectorWidth: number;
   readonly aiDrawerWidth: number;
+  readonly lookupDrawerWidth: number;
   readonly assignSplitPct: number;
 }
 
@@ -11,6 +12,7 @@ export const DEFAULT_PANE_LAYOUT: PaneLayoutPrefs = {
   treeWidth: 224,
   inspectorWidth: 292,
   aiDrawerWidth: 420,
+  lookupDrawerWidth: 440,
   assignSplitPct: 50,
 };
 
@@ -40,6 +42,10 @@ export function readPaneLayoutPrefs(): PaneLayoutPrefs {
         typeof parsed.aiDrawerWidth === "number"
           ? clamp(Math.round(parsed.aiDrawerWidth), 320, 860)
           : DEFAULT_PANE_LAYOUT.aiDrawerWidth,
+      lookupDrawerWidth:
+        typeof parsed.lookupDrawerWidth === "number"
+          ? clamp(Math.round(parsed.lookupDrawerWidth), 340, 680)
+          : DEFAULT_PANE_LAYOUT.lookupDrawerWidth,
       assignSplitPct:
         typeof parsed.assignSplitPct === "number"
           ? clamp(Math.round(parsed.assignSplitPct * 10) / 10, 25, 75)
@@ -100,6 +106,12 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = ({
     startValue: number;
     containerWidth: number;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      document.body.classList.remove("bs-is-resizing-col");
+    };
+  }, []);
 
   const finishDrag = useCallback((el: HTMLDivElement | null, pointerId?: number) => {
     dragRef.current = null;

@@ -49,6 +49,9 @@ struct NmrParityExport {
 }
 
 fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return f64::NAN;
+    }
     let n = a.len() as f64;
     let ma = a.iter().sum::<f64>() / n;
     let mb = b.iter().sum::<f64>() / n;
@@ -62,7 +65,12 @@ fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
         da += xa * xa;
         db += yb * yb;
     }
-    num / (da.sqrt() * db.sqrt())
+    let denom = da.sqrt() * db.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        f64::NAN
+    } else {
+        num / denom
+    }
 }
 
 fn export_bmrb_panel(
@@ -82,8 +90,20 @@ fn export_bmrb_panel(
         .ok_or_else(|| OracleError::Schema(format!("{fixture_id}: missing 1r")))?
         .real;
 
-    let n = proc.real.len().min(p1r.len());
-    let r = pearson_r(&proc.real[..n], &p1r[..n]);
+    if proc.real.len() != p1r.len() || proc.real.is_empty() {
+        return Err(OracleError::Schema(format!(
+            "{fixture_id}: spectrum length mismatch or empty (proc.real={} vs 1r={})",
+            proc.real.len(),
+            p1r.len()
+        )));
+    }
+    let n = proc.real.len();
+    let r = pearson_r(&proc.real, p1r);
+    if !r.is_finite() {
+        return Err(OracleError::Schema(format!(
+            "{fixture_id}: non-finite Pearson r ({r})"
+        )));
+    }
     let ppm: Vec<f64> = (0..n).map(|k| pr.ppm_at(k as f64)).collect();
 
     // Scale Rust spectrum linearly (zero-offset gain only) onto TopSpin 1r scale for residual visualization
@@ -224,4 +244,18 @@ pub fn export_verification_artifacts(repo_root: &Path, out_dir: &Path) -> Result
         source: e,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pearson_r;
+
+    #[test]
+    fn bh2_p1_6_figure_export_pearson_r_returns_nan_on_invalid_inputs() {
+        assert!(pearson_r(&[1.0, 2.0], &[1.0]).is_nan());
+        assert!(pearson_r(&[], &[]).is_nan());
+        assert!(pearson_r(&[2.0, 2.0, 2.0], &[1.0, 2.0, 3.0]).is_nan());
+        assert!(pearson_r(&[1.0, f64::NAN, 3.0], &[1.0, 2.0, 3.0]).is_nan());
+        assert!((pearson_r(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]) - 1.0).abs() < 1e-12);
+    }
 }

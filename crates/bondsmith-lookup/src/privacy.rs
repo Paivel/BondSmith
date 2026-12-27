@@ -33,6 +33,8 @@ pub enum LookupPrivacyMode {
     StrictOffline,
     /// Opt-in privacy-preserving hybrid: 4-char InChIKey k-anonymity prefix & blurred reaction center only.
     KAnonymityAndBlurred,
+    /// Explicit opt-in open-allowlist federated mode (PubChem, EMBL-EBI ChEMBL, OpenAlex).
+    FederatedOpenAllowlist,
 }
 
 /// Resolve the active [`LookupPrivacyMode`] using `BONDSMITH_ZERO_EGRESS` and the user's air-gap setting.
@@ -152,6 +154,34 @@ pub fn k_anonymity_inchikey_prefix(inchikey: &str) -> Result<KAnonymityPrefixQue
 // ============================================================================
 // Pure-Rust SMILES Graph Parser + Reaction-Center Blurring
 // ============================================================================
+
+/// Maximum allowed input length (in bytes) for pure-Rust SMILES parsing.
+pub const MAX_SMILES_BYTES: usize = 8_192;
+
+/// Maximum allowed atom count for pure-Rust SMILES parsing.
+pub const MAX_SMILES_ATOMS: usize = 2_048;
+
+/// Split a 2-part (`reactants>>products`) or 3-part (`reactants>agents>products`) reaction SMILES
+/// into `(reactants, products)`.
+pub(crate) fn split_reaction_smiles(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    if let Some((lhs, rhs)) = trimmed.split_once(">>") {
+        let l = lhs.trim();
+        let r = rhs.trim();
+        if !l.is_empty() && !r.is_empty() {
+            return Some((l, r));
+        }
+        return None;
+    }
+    let mut parts = trimmed.split('>');
+    let reactants = parts.next()?.trim();
+    let _agents = parts.next()?;
+    let products = parts.next()?.trim();
+    if parts.next().is_some() || reactants.is_empty() || products.is_empty() {
+        return None;
+    }
+    Some((reactants, products))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum BondOrder {
@@ -453,18 +483,119 @@ impl SmilesGraph {
         tags
     }
 
-    /// Extracts a blurred subgraph containing `retained` atoms and replacing every severed edge
-    /// to a stripped peripheral atom with a dummy attachment point `[*]`.
+    /// Expands `retained` so that whenever any atom of an aromatic ring is retained,
+    /// all atoms of that aromatic ring (2-edge-connected aromatic ring system) are retained,
+    /// preventing aromatic rings from being severed into unkekulizable open-chain lowercase `c` fragments.
+    fn expand_retained_aromatic_rings(&self, retained: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut expanded = retained.clone();
+        let n = self.atoms.len();
+        if n == 0 || !retained.iter().any(|&u| self.atoms[u].aromatic) {
+            return expanded;
+        }
+
+        // Build adjacency restricted to aromatic bonds between aromatic atoms.
+        let mut arom_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for u in 0..n {
+            if !self.atoms[u].aromatic {
+                continue;
+            }
+            for &(v, bo) in &self.adj[u] {
+                if self.atoms[v].aromatic && bo == BondOrder::Aromatic {
+                    arom_adj[u].push(v);
+                }
+            }
+        }
+
+        // Iterative Tarjan bridge-finding on the aromatic subgraph so non-cycle inter-ring
+        // bridges (e.g. `c1ccccc1c2ccccc2` written without `-`) do NOT merge distinct rings.
+        let mut disc = vec![0usize; n];
+        let mut low = vec![0usize; n];
+        let mut parent = vec![usize::MAX; n];
+        let mut bridges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut timer = 0usize;
+
+        for start in 0..n {
+            if arom_adj[start].is_empty() || disc[start] != 0 {
+                continue;
+            }
+            timer += 1;
+            disc[start] = timer;
+            low[start] = timer;
+            let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+            while let Some((u, idx)) = stack.last_mut() {
+                let u = *u;
+                if *idx < arom_adj[u].len() {
+                    let v = arom_adj[u][*idx];
+                    *idx += 1;
+                    if disc[v] == 0 {
+                        parent[v] = u;
+                        timer += 1;
+                        disc[v] = timer;
+                        low[v] = timer;
+                        stack.push((v, 0));
+                    } else if v != parent[u] && disc[v] < low[u] {
+                        low[u] = disc[v];
+                    }
+                } else {
+                    stack.pop();
+                    let p = parent[u];
+                    if p != usize::MAX {
+                        if low[u] < low[p] {
+                            low[p] = low[u];
+                        }
+                        if low[u] > disc[p] {
+                            let edge = if p < u { (p, u) } else { (u, p) };
+                            bridges.insert(edge);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Find connected components of non-bridge aromatic edges (2-edge-connected ring systems).
+        let mut seen = vec![false; n];
+        for start in 0..n {
+            if seen[start] || arom_adj[start].is_empty() {
+                continue;
+            }
+            let mut comp = Vec::new();
+            let mut q = VecDeque::new();
+            seen[start] = true;
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                comp.push(u);
+                for &v in &arom_adj[u] {
+                    let edge = if u < v { (u, v) } else { (v, u) };
+                    if !bridges.contains(&edge) && !seen[v] {
+                        seen[v] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+            if comp.len() >= 3 && comp.iter().any(|u| retained.contains(u)) {
+                for u in comp {
+                    expanded.insert(u);
+                }
+            }
+        }
+
+        expanded
+    }
+
+    /// Extracts a blurred subgraph containing `retained` atoms (completing any partially retained
+    /// aromatic rings) and replacing every severed edge to a stripped peripheral atom with a dummy
+    /// attachment point `[*]`.
     fn extract_blurred_subgraph(&self, retained: &BTreeSet<usize>) -> SmilesGraph {
+        let effective_retained = self.expand_retained_aromatic_rings(retained);
         let mut out = SmilesGraph::new();
         let mut old_to_new: HashMap<usize, usize> = HashMap::new();
 
-        for &u in retained {
+        for &u in &effective_retained {
             let new_id = out.add_atom(self.atoms[u].clone());
             old_to_new.insert(u, new_id);
         }
 
-        for &u in retained {
+        for &u in &effective_retained {
             let nu = old_to_new[&u];
             for &(v, bo) in &self.adj[u] {
                 if let Some(&nv) = old_to_new.get(&v) {
@@ -493,7 +624,8 @@ impl SmilesGraph {
         out
     }
 
-    /// Serializes this graph into clean SMILES (preserving rings, branches, aromaticity, and `[*]`).
+    /// Serializes this graph into clean SMILES (preserving rings, branches, aromaticity, and `[*]`)
+    /// using explicit iterative stacks so long chains never overflow the call stack.
     fn to_smiles(&self) -> String {
         if self.atoms.is_empty() {
             return String::new();
@@ -501,120 +633,131 @@ impl SmilesGraph {
         let comps = self.components();
         let mut comp_strings = Vec::with_capacity(comps.len());
 
+        fn format_atom(a: &SmilesAtom) -> String {
+            if a.is_dummy {
+                return "[*]".to_string();
+            }
+            if a.bracketed {
+                return a.raw_token.clone();
+            }
+            if a.aromatic {
+                a.element.to_ascii_lowercase()
+            } else {
+                a.element.clone()
+            }
+        }
+
+        fn format_ring(num: usize) -> String {
+            if num < 10 {
+                num.to_string()
+            } else {
+                format!("%{num}")
+            }
+        }
+
+        enum EmitOp {
+            Node(usize),
+            Text(&'static str),
+            CloseParen,
+        }
+
         for comp in comps {
-            // DFS spanning tree + ring-closure back-edges
+            // Iterative DFS spanning tree + ring-closure back-edges
             let start = comp[0];
             let mut visited = BTreeSet::new();
             let mut parent: HashMap<usize, usize> = HashMap::new();
             let mut children: HashMap<usize, Vec<(usize, BondOrder)>> = HashMap::new();
-            let mut ring_closures: HashMap<usize, Vec<(usize, BondOrder)>> = HashMap::new();
+            // Value: (ring_num, other_atom, bond_order, is_opening_end)
+            let mut ring_closures: HashMap<usize, Vec<(usize, usize, BondOrder, bool)>> =
+                HashMap::new();
             let mut recorded_back_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
             let mut next_ring_num: usize = 1;
 
-            #[allow(clippy::too_many_arguments)]
-            fn dfs(
-                g: &SmilesGraph,
-                u: usize,
-                visited: &mut BTreeSet<usize>,
-                parent: &mut HashMap<usize, usize>,
-                children: &mut HashMap<usize, Vec<(usize, BondOrder)>>,
-                ring_closures: &mut HashMap<usize, Vec<(usize, BondOrder)>>,
-                recorded_back_edges: &mut BTreeSet<(usize, usize)>,
-                next_ring_num: &mut usize,
-            ) {
-                visited.insert(u);
-                for &(v, bo) in &g.adj[u] {
-                    if !visited.contains(&v) {
-                        parent.insert(v, u);
-                        children.entry(u).or_default().push((v, bo));
-                        dfs(
-                            g,
-                            v,
-                            visited,
-                            parent,
-                            children,
-                            ring_closures,
-                            recorded_back_edges,
-                            next_ring_num,
-                        );
-                    } else if parent.get(&u).copied() != Some(v) {
-                        let edge = if u < v { (u, v) } else { (v, u) };
-                        if recorded_back_edges.insert(edge) {
-                            let rnum = *next_ring_num;
-                            *next_ring_num += 1;
-                            ring_closures.entry(u).or_default().push((rnum, bo));
-                            ring_closures.entry(v).or_default().push((rnum, bo));
-                        }
-                    }
+            visited.insert(start);
+            let mut dfs_stack: Vec<(usize, usize)> = vec![(start, 0)];
+            while let Some((u, idx)) = dfs_stack.last_mut() {
+                let u = *u;
+                if *idx >= self.adj[u].len() {
+                    dfs_stack.pop();
+                    continue;
                 }
-            }
-
-            dfs(
-                self,
-                start,
-                &mut visited,
-                &mut parent,
-                &mut children,
-                &mut ring_closures,
-                &mut recorded_back_edges,
-                &mut next_ring_num,
-            );
-
-            fn format_atom(a: &SmilesAtom) -> String {
-                if a.is_dummy {
-                    return "[*]".to_string();
-                }
-                if a.bracketed {
-                    return a.raw_token.clone();
-                }
-                if a.aromatic {
-                    a.element.to_ascii_lowercase()
-                } else {
-                    a.element.clone()
-                }
-            }
-
-            fn format_ring(num: usize) -> String {
-                if num < 10 {
-                    num.to_string()
-                } else {
-                    format!("%{num}")
-                }
-            }
-
-            fn emit(
-                g: &SmilesGraph,
-                u: usize,
-                children: &HashMap<usize, Vec<(usize, BondOrder)>>,
-                ring_closures: &HashMap<usize, Vec<(usize, BondOrder)>>,
-                out: &mut String,
-            ) {
-                out.push_str(&format_atom(&g.atoms[u]));
-                if let Some(rings) = ring_closures.get(&u) {
-                    for &(rnum, _bo) in rings {
-                        out.push_str(&format_ring(rnum));
-                    }
-                }
-                if let Some(ch) = children.get(&u) {
-                    let count = ch.len();
-                    for (idx, &(v, bo)) in ch.iter().enumerate() {
-                        let bond_sym = bo.symbol(g.atoms[u].aromatic, g.atoms[v].aromatic);
-                        let is_last = idx + 1 == count;
-                        if !is_last {
-                            out.push('(');
-                            out.push_str(bond_sym);
-                            emit(g, v, children, ring_closures, out);
-                            out.push(')');
-                        } else {
-                            out.push_str(bond_sym);
-                            emit(g, v, children, ring_closures, out);
-                        }
+                let (v, bo) = self.adj[u][*idx];
+                *idx += 1;
+                if !visited.contains(&v) {
+                    visited.insert(v);
+                    parent.insert(v, u);
+                    children.entry(u).or_default().push((v, bo));
+                    dfs_stack.push((v, 0));
+                } else if parent.get(&u).copied() != Some(v) {
+                    let edge = if u < v { (u, v) } else { (v, u) };
+                    if recorded_back_edges.insert(edge) {
+                        let rnum = next_ring_num;
+                        next_ring_num += 1;
+                        // `v` is an ancestor visited before `u`, so `v` is the opening end
+                        // emitted first in preorder; emit explicit ring-closure bond symbol there.
+                        ring_closures
+                            .entry(v)
+                            .or_default()
+                            .push((rnum, u, bo, true));
+                        ring_closures
+                            .entry(u)
+                            .or_default()
+                            .push((rnum, v, bo, false));
                     }
                 }
             }
 
             let mut s = String::new();
-            emit(self, start, &children, &ring_closures, &mut s);
+            let mut emit_stack: Vec<EmitOp> = vec![EmitOp::Node(start)];
+            while let Some(op) = emit_stack.pop() {
+                match op {
+                    EmitOp::CloseParen => s.push(')'),
+                    EmitOp::Text(t) => s.push_str(t),
+                    EmitOp::Node(u) => {
+                        s.push_str(&format_atom(&self.atoms[u]));
+                        if let Some(rings) = ring_closures.get(&u) {
+                            for &(rnum, other, bo, is_opening) in rings {
+                                if is_opening
+                                    && (matches!(bo, BondOrder::Double | BondOrder::Triple)
+                                        || (bo == BondOrder::Single
+                                            && self.atoms[u].aromatic
+                                            && self.atoms[other].aromatic))
+                                {
+                                    s.push_str(
+                                        bo.symbol(
+                                            self.atoms[u].aromatic,
+                                            self.atoms[other].aromatic,
+                                        ),
+                                    );
+                                }
+                                s.push_str(&format_ring(rnum));
+                            }
+                        }
+                        if let Some(ch) = children.get(&u) {
+                            let count = ch.len();
+                            for (idx, &(v, bo)) in ch.iter().enumerate().rev() {
+                                let bond_sym =
+                                    bo.symbol(self.atoms[u].aromatic, self.atoms[v].aromatic);
+                                let is_last = idx + 1 == count;
+                                if !is_last {
+                                    emit_stack.push(EmitOp::CloseParen);
+                                    emit_stack.push(EmitOp::Node(v));
+                                    if !bond_sym.is_empty() {
+                                        emit_stack.push(EmitOp::Text(bond_sym));
+                                    }
+                                    emit_stack.push(EmitOp::Text("("));
+                                } else {
+                                    emit_stack.push(EmitOp::Node(v));
+                                    if !bond_sym.is_empty() {
+                                        emit_stack.push(EmitOp::Text(bond_sym));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             comp_strings.push(s);
         }
 
@@ -631,6 +774,16 @@ fn parse_smiles_graph(input: &str) -> Result<SmilesGraph, LookupError> {
         return Err(LookupError::InvalidSmiles {
             value: input.to_string(),
             reason: "empty SMILES string".to_string(),
+        });
+    }
+    if trimmed.len() > MAX_SMILES_BYTES {
+        return Err(LookupError::InvalidSmiles {
+            value: format!(
+                "{}...(truncated, {} bytes)",
+                trimmed.chars().take(64).collect::<String>(),
+                trimmed.len()
+            ),
+            reason: format!("SMILES exceeds maximum length of {MAX_SMILES_BYTES} bytes"),
         });
     }
 
@@ -685,19 +838,17 @@ fn parse_smiles_graph(input: &str) -> Result<SmilesGraph, LookupError> {
             }
             '0'..='9' | '%' => {
                 let ring_num = if ch == '%' {
-                    if i + 2 >= bytes.len() {
+                    if i + 2 >= bytes.len()
+                        || !bytes[i + 1].is_ascii_digit()
+                        || !bytes[i + 2].is_ascii_digit()
+                    {
                         return Err(LookupError::InvalidSmiles {
                             value: input.to_string(),
-                            reason: "truncated %NN ring closure".to_string(),
+                            reason: "invalid or truncated %NN ring closure".to_string(),
                         });
                     }
-                    let num_str = &trimmed[i + 1..i + 3];
-                    let n = num_str
-                        .parse::<usize>()
-                        .map_err(|_| LookupError::InvalidSmiles {
-                            value: input.to_string(),
-                            reason: format!("invalid %NN ring closure '{num_str}'"),
-                        })?;
+                    let n = ((bytes[i + 1] - b'0') as usize) * 10
+                        + ((bytes[i + 2] - b'0') as usize);
                     i += 3;
                     n
                 } else {
@@ -725,6 +876,15 @@ fn parse_smiles_graph(input: &str) -> Result<SmilesGraph, LookupError> {
                 pending_bond = None;
             }
             '[' => {
+                if graph.atoms.len() >= MAX_SMILES_ATOMS {
+                    return Err(LookupError::InvalidSmiles {
+                        value: format!(
+                            "{}...(truncated)",
+                            trimmed.chars().take(64).collect::<String>()
+                        ),
+                        reason: format!("SMILES exceeds maximum atom count of {MAX_SMILES_ATOMS}"),
+                    });
+                }
                 let start = i;
                 let Some(rel_end) = trimmed[i..].find(']') else {
                     return Err(LookupError::InvalidSmiles {
@@ -758,6 +918,15 @@ fn parse_smiles_graph(input: &str) -> Result<SmilesGraph, LookupError> {
                 i = end + 1;
             }
             '*' => {
+                if graph.atoms.len() >= MAX_SMILES_ATOMS {
+                    return Err(LookupError::InvalidSmiles {
+                        value: format!(
+                            "{}...(truncated)",
+                            trimmed.chars().take(64).collect::<String>()
+                        ),
+                        reason: format!("SMILES exceeds maximum atom count of {MAX_SMILES_ATOMS}"),
+                    });
+                }
                 let id = graph.add_atom(SmilesAtom {
                     element: "*".to_string(),
                     aromatic: false,
@@ -776,6 +945,15 @@ fn parse_smiles_graph(input: &str) -> Result<SmilesGraph, LookupError> {
                 i += 1;
             }
             'A'..='Z' | 'a'..='z' => {
+                if graph.atoms.len() >= MAX_SMILES_ATOMS {
+                    return Err(LookupError::InvalidSmiles {
+                        value: format!(
+                            "{}...(truncated)",
+                            trimmed.chars().take(64).collect::<String>()
+                        ),
+                        reason: format!("SMILES exceeds maximum atom count of {MAX_SMILES_ATOMS}"),
+                    });
+                }
                 let (element, aromatic, advance) = if ch == 'C'
                     && i + 1 < bytes.len()
                     && bytes[i + 1] == b'l'
@@ -878,12 +1056,18 @@ fn parse_bracket_atom(inner: &str, raw_token: String) -> Result<SmilesAtom, Look
         });
     }
 
+    if !bytes[i].is_ascii_alphabetic() {
+        return Err(LookupError::InvalidSmiles {
+            value: raw_token,
+            reason: "invalid element symbol inside brackets".to_string(),
+        });
+    }
     let first = bytes[i] as char;
     let aromatic = first.is_ascii_lowercase();
     let mut element = String::new();
     element.push(first.to_ascii_uppercase());
     i += 1;
-    if !aromatic && i < bytes.len() && (bytes[i] as char).is_ascii_lowercase() {
+    if !aromatic && i < bytes.len() && bytes[i].is_ascii_lowercase() {
         element.push(bytes[i] as char);
         i += 1;
     }
@@ -1090,7 +1274,8 @@ pub fn blur_reaction_center(
     let blurred_reaction_smiles = format!("{}>>{}", blurred_r.to_smiles(), blurred_p.to_smiles());
     let original_reaction_smiles = format!("{}>>{}", reactant_smiles.trim(), product_smiles.trim());
 
-    let atoms_retained = r_retained.len() + p_retained.len();
+    let atoms_retained = blurred_r.atoms.iter().filter(|a| !a.is_dummy).count()
+        + blurred_p.atoms.iter().filter(|a| !a.is_dummy).count();
     let total_original = r_graph.atoms.len() + p_graph.atoms.len();
     let atoms_stripped = total_original.saturating_sub(atoms_retained);
 
@@ -1221,7 +1406,7 @@ impl HostRateLimiter {
 
     pub fn check_and_record(&self, host: &str) -> Result<(), LookupError> {
         let now = Instant::now();
-        let mut guard = self.buckets.lock().expect("rate limiter mutex poisoned");
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let q = guard.entry(host.to_ascii_lowercase()).or_default();
         while let Some(&front) = q.front() {
             if now.saturating_duration_since(front) >= self.window {
@@ -1286,7 +1471,7 @@ impl EgressLruCache {
     pub fn get(&self, key: &str) -> Result<Option<String>, LookupError> {
         let now_s = unix_now_secs() as i64;
         let now_ms = unix_now_millis() as i64;
-        let conn = self.conn.lock().expect("cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let row: Option<(String, i64)> = conn
             .query_row(
                 "SELECT response_body, created_unix_s FROM egress_lru_cache WHERE cache_key = ?1",
@@ -1312,7 +1497,7 @@ impl EgressLruCache {
     pub fn put(&self, key: &str, host: &str, body: &str) -> Result<(), LookupError> {
         let now_s = unix_now_secs() as i64;
         let now_ms = unix_now_millis() as i64;
-        let conn = self.conn.lock().expect("cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO egress_lru_cache (cache_key, host, response_body, created_unix_s, last_accessed_unix_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1342,7 +1527,7 @@ impl EgressLruCache {
     }
 
     pub fn len(&self) -> Result<usize, LookupError> {
-        let conn = self.conn.lock().expect("cache mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM egress_lru_cache", [], |r| r.get(0))?;
         Ok(count as usize)
@@ -1366,10 +1551,21 @@ pub struct EgressAuditEntry {
     pub cache_hit: bool,
 }
 
+/// Crate-internal helper to check whether a string parses as a valid SMILES graph.
+pub(crate) fn is_valid_smiles_graph(input: &str) -> bool {
+    parse_smiles_graph(input).is_ok()
+}
+
 /// Pluggable transport trait so `StrictOffline` never instantiates any HTTP stack and
 /// tests can verify zero-egress and hybrid allowlist behavior deterministically.
 pub trait FederatedTransport: std::fmt::Debug + Send + Sync {
     fn fetch_https_json(&self, url: &Url, payload_json: Option<&str>) -> Result<String, LookupError>;
+
+    /// POST `application/x-www-form-urlencoded` body and return JSON response text.
+    /// Defaults to [`Self::fetch_https_json`] so existing mock transports remain compatible.
+    fn fetch_https_form_json(&self, url: &Url, form_body: &str) -> Result<String, LookupError> {
+        self.fetch_https_json(url, Some(form_body))
+    }
 }
 
 /// Privacy-enforcing gateway for optional federated lookups.
@@ -1384,6 +1580,7 @@ pub struct FederatedGateway {
     rate_limiter: HostRateLimiter,
     cache: Option<EgressLruCache>,
     audit_log_path: Option<PathBuf>,
+    audit_lock: Mutex<()>,
     transport: Option<Box<dyn FederatedTransport>>,
 }
 
@@ -1396,6 +1593,7 @@ impl FederatedGateway {
             rate_limiter: HostRateLimiter::new(5, Duration::from_secs(1)),
             cache: None,
             audit_log_path,
+            audit_lock: Mutex::new(()),
             transport: None,
         }
     }
@@ -1408,12 +1606,51 @@ impl FederatedGateway {
         rate_limiter: HostRateLimiter,
         audit_log_path: Option<PathBuf>,
     ) -> Self {
+        Self::with_mode(
+            LookupPrivacyMode::KAnonymityAndBlurred,
+            transport,
+            cache,
+            rate_limiter,
+            audit_log_path,
+        )
+    }
+
+    /// Construct an opt-in `FederatedOpenAllowlist` gateway with allowlist, per-host rate limiter,
+    /// SQLite LRU cache, and append-only `egress_audit.jsonl`.
+    pub fn open_allowlist_opt_in(
+        transport: Box<dyn FederatedTransport>,
+        cache: EgressLruCache,
+        rate_limiter: HostRateLimiter,
+        audit_log_path: Option<PathBuf>,
+    ) -> Self {
+        Self::with_mode(
+            LookupPrivacyMode::FederatedOpenAllowlist,
+            transport,
+            cache,
+            rate_limiter,
+            audit_log_path,
+        )
+    }
+
+    /// Construct a gateway with an explicit [`LookupPrivacyMode`].
+    /// Passing [`LookupPrivacyMode::StrictOffline`] discards the transport and cache.
+    pub fn with_mode(
+        mode: LookupPrivacyMode,
+        transport: Box<dyn FederatedTransport>,
+        cache: EgressLruCache,
+        rate_limiter: HostRateLimiter,
+        audit_log_path: Option<PathBuf>,
+    ) -> Self {
+        if mode == LookupPrivacyMode::StrictOffline {
+            return Self::strict_offline(audit_log_path);
+        }
         Self {
-            mode: LookupPrivacyMode::KAnonymityAndBlurred,
+            mode,
             allowlist: FederatedAllowlist::default(),
             rate_limiter,
             cache: Some(cache),
             audit_log_path,
+            audit_lock: Mutex::new(()),
             transport: Some(transport),
         }
     }
@@ -1426,21 +1663,64 @@ impl FederatedGateway {
         self.transport.is_some()
     }
 
-    /// Executes a federated lookup if and only if privacy mode is `KAnonymityAndBlurred`,
-    /// the URL passes [`FederatedAllowlist::validate_url`], and the per-host rate limit allows it.
+    /// Executes a federated lookup under this gateway's configured [`LookupPrivacyMode`].
     pub fn execute_federated_json(
         &self,
         raw_url: &str,
         outbound_payload_json: Option<&str>,
     ) -> Result<String, LookupError> {
-        let payload_bytes = outbound_payload_json.map_or(0, str::len);
-        let payload_sha256 = sha256_hex(outbound_payload_json.unwrap_or(""));
+        self.execute_federated_json_with_mode(self.mode, raw_url, outbound_payload_json)
+    }
+
+    /// Executes a federated lookup while recording `request_mode` in `egress_audit.jsonl`.
+    /// If either the gateway or `request_mode` is `StrictOffline`, egress is hard-blocked.
+    pub fn execute_federated_json_with_mode(
+        &self,
+        request_mode: LookupPrivacyMode,
+        raw_url: &str,
+        outbound_payload_json: Option<&str>,
+    ) -> Result<String, LookupError> {
+        self.execute_federated_internal(request_mode, raw_url, outbound_payload_json, false)
+    }
+
+    /// Executes a federated `POST application/x-www-form-urlencoded` lookup through the same
+    /// StrictOffline, allowlist, LRU cache, rate limiter, and audit log pipeline.
+    pub fn execute_federated_form_json(
+        &self,
+        raw_url: &str,
+        outbound_form_body: &str,
+    ) -> Result<String, LookupError> {
+        self.execute_federated_form_json_with_mode(self.mode, raw_url, outbound_form_body)
+    }
+
+    /// Executes a federated `POST application/x-www-form-urlencoded` lookup while recording
+    /// `request_mode` in `egress_audit.jsonl`.
+    pub fn execute_federated_form_json_with_mode(
+        &self,
+        request_mode: LookupPrivacyMode,
+        raw_url: &str,
+        outbound_form_body: &str,
+    ) -> Result<String, LookupError> {
+        self.execute_federated_internal(request_mode, raw_url, Some(outbound_form_body), true)
+    }
+
+    fn execute_federated_internal(
+        &self,
+        request_mode: LookupPrivacyMode,
+        raw_url: &str,
+        outbound_payload: Option<&str>,
+        is_form_post: bool,
+    ) -> Result<String, LookupError> {
+        let payload_bytes = outbound_payload.map_or(0, str::len);
+        let payload_sha256 = sha256_hex(outbound_payload.unwrap_or(""));
 
         // 1. StrictOffline hard block — BEFORE URL parsing, cache, or transport.
-        if self.mode == LookupPrivacyMode::StrictOffline {
+        if self.mode == LookupPrivacyMode::StrictOffline
+            || request_mode == LookupPrivacyMode::StrictOffline
+        {
             self.append_audit(EgressAuditEntry {
                 timestamp_unix_ms: unix_now_millis(),
-                privacy_mode: self.mode,
+                privacy_mode: LookupPrivacyMode::StrictOffline,
                 decision: "blocked_offline".to_string(),
                 host: extract_host_best_effort(raw_url),
                 url_path: raw_url.to_string(),
@@ -1453,13 +1733,15 @@ impl FederatedGateway {
             });
         }
 
+        let effective_mode = request_mode;
+
         // 2. HTTPS + non-IP + allowlist check.
         let url = match self.allowlist.validate_url(raw_url) {
             Ok(u) => u,
             Err(err) => {
                 self.append_audit(EgressAuditEntry {
                     timestamp_unix_ms: unix_now_millis(),
-                    privacy_mode: self.mode,
+                    privacy_mode: effective_mode,
                     decision: "blocked_policy".to_string(),
                     host: extract_host_best_effort(raw_url),
                     url_path: raw_url.to_string(),
@@ -1472,11 +1754,19 @@ impl FederatedGateway {
         };
 
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        let cache_key = sha256_hex(&format!(
-            "{}|{}",
-            url.as_str(),
-            outbound_payload_json.unwrap_or("")
-        ));
+        let cache_key = if is_form_post {
+            sha256_hex(&format!(
+                "FORM|{}|{}",
+                url.as_str(),
+                outbound_payload.unwrap_or("")
+            ))
+        } else {
+            sha256_hex(&format!(
+                "{}|{}",
+                url.as_str(),
+                outbound_payload.unwrap_or("")
+            ))
+        };
 
         // 3. Check SQLite LRU cache before hitting rate limiter or network.
         if let Some(cache) = &self.cache
@@ -1484,7 +1774,7 @@ impl FederatedGateway {
         {
             self.append_audit(EgressAuditEntry {
                 timestamp_unix_ms: unix_now_millis(),
-                privacy_mode: self.mode,
+                privacy_mode: effective_mode,
                 decision: "cache_hit".to_string(),
                 host,
                 url_path: url.path().to_string(),
@@ -1499,10 +1789,17 @@ impl FederatedGateway {
         self.rate_limiter.check_and_record(&host)?;
 
         // 5. Execute via pluggable transport.
-        let transport = self.transport.as_ref().ok_or_else(|| LookupError::EgressBlockedOffline {
-            attempted_url: raw_url.to_string(),
-        })?;
-        let response = transport.fetch_https_json(&url, outbound_payload_json)?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or_else(|| LookupError::EgressBlockedOffline {
+                attempted_url: raw_url.to_string(),
+            })?;
+        let response = if is_form_post {
+            transport.fetch_https_form_json(&url, outbound_payload.unwrap_or(""))?
+        } else {
+            transport.fetch_https_json(&url, outbound_payload)?
+        };
 
         if let Some(cache) = &self.cache {
             cache.put(&cache_key, &host, &response)?;
@@ -1510,7 +1807,7 @@ impl FederatedGateway {
 
         self.append_audit(EgressAuditEntry {
             timestamp_unix_ms: unix_now_millis(),
-            privacy_mode: self.mode,
+            privacy_mode: effective_mode,
             decision: "allowed".to_string(),
             host,
             url_path: url.path().to_string(),
@@ -1526,10 +1823,48 @@ impl FederatedGateway {
         let Some(path) = &self.audit_log_path else {
             return Ok(());
         };
+        let _guard = self
+            .audit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(LookupError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to write egress audit log to symlink: {}",
+                            path.display()
+                        ),
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(LookupError::Io(e)),
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            opts.custom_flags(0x20000); // O_NOFOLLOW
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            opts.custom_flags(0x10000); // O_NOFOLLOW
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+        }
+        let mut file = opts.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         let line = serde_json::to_string(&entry)?;
         writeln!(file, "{line}")?;
         Ok(())
@@ -1567,4 +1902,135 @@ fn unix_now_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_ring_closure_with_multibyte_utf8_returns_error_not_panic() {
+        for bad in ["C%aé", "C%éa", "C%", "C%1", "C%1a", "[é]"] {
+            let err = parse_smiles_graph(bad).expect_err(&format!("expected error for '{bad}'"));
+            assert!(matches!(err, LookupError::InvalidSmiles { .. }));
+        }
+    }
+
+    #[test]
+    fn smiles_length_and_atom_limits_enforced_and_long_chains_do_not_overflow_stack() {
+        let too_many_bytes = "C".repeat(MAX_SMILES_BYTES + 1);
+        assert!(matches!(
+            parse_smiles_graph(&too_many_bytes),
+            Err(LookupError::InvalidSmiles { .. })
+        ));
+
+        let too_many_atoms = "C".repeat(MAX_SMILES_ATOMS + 1);
+        assert!(matches!(
+            parse_smiles_graph(&too_many_atoms),
+            Err(LookupError::InvalidSmiles { .. })
+        ));
+
+        // 1,800-atom chain fits within limits and serializes via iterative DFS/emit with no stack overflow.
+        let long_chain = "C".repeat(1_800);
+        let g = parse_smiles_graph(&long_chain).expect("1800-atom chain should parse");
+        assert_eq!(g.atoms.len(), 1_800);
+        let roundtrip = g.to_smiles();
+        let g2 = parse_smiles_graph(&roundtrip).expect("roundtrip long chain should parse");
+        assert_eq!(g2.atoms.len(), 1_800);
+    }
+
+    #[test]
+    fn to_smiles_preserves_double_and_triple_ring_closure_bonds_without_duplication() {
+        let g_double = parse_smiles_graph("C=1CCCCC1").expect("parse double ring closure");
+        let smi_double = g_double.to_smiles();
+        assert_eq!(
+            smi_double.matches('=').count(),
+            1,
+            "expected exactly one '=' bond symbol on ring closure, got '{smi_double}'"
+        );
+        let g_double_rt = parse_smiles_graph(&smi_double).expect("reparse double ring closure");
+        let double_edges = g_double_rt
+            .adj
+            .iter()
+            .flat_map(|nbs| nbs.iter())
+            .filter(|(_, bo)| *bo == BondOrder::Double)
+            .count();
+        assert_eq!(double_edges, 2, "expected 1 undirected double bond (2 half-edges)");
+
+        let g_triple = parse_smiles_graph("C#1CCCCCC1").expect("parse triple ring closure");
+        let smi_triple = g_triple.to_smiles();
+        assert_eq!(
+            smi_triple.matches('#').count(),
+            1,
+            "expected exactly one '#' bond symbol on ring closure, got '{smi_triple}'"
+        );
+        let g_triple_rt = parse_smiles_graph(&smi_triple).expect("reparse triple ring closure");
+        let triple_edges = g_triple_rt
+            .adj
+            .iter()
+            .flat_map(|nbs| nbs.iter())
+            .filter(|(_, bo)| *bo == BondOrder::Triple)
+            .count();
+        assert_eq!(triple_edges, 2, "expected 1 undirected triple bond (2 half-edges)");
+    }
+
+    #[test]
+    fn extract_blurred_subgraph_preserves_complete_aromatic_rings_without_merging_biaryl_rings() {
+        // Radius 1 from Br on 4-butylbromobenzene reaches only ipso/ortho carbons of benzene,
+        // but ring preservation must retain all 6 aromatic ring atoms while stripping the butyl chain.
+        let preview = blur_reaction_center("Brc1ccc(CCCC)cc1", "Clc1ccc(CCCC)cc1", 1)
+            .expect("blur aryl halide substitution");
+        let (lhs, rhs) = split_reaction_smiles(&preview.blurred_reaction_smiles)
+            .expect("blurred reaction smiles has >>");
+        let g_lhs = parse_smiles_graph(lhs).expect("blurred lhs parses cleanly");
+        let g_rhs = parse_smiles_graph(rhs).expect("blurred rhs parses cleanly");
+
+        let lhs_arom = g_lhs.atoms.iter().filter(|a| a.aromatic).count();
+        let rhs_arom = g_rhs.atoms.iter().filter(|a| a.aromatic).count();
+        assert_eq!(lhs_arom, 6, "full 6-atom aromatic ring must be retained: {lhs}");
+        assert_eq!(rhs_arom, 6, "full 6-atom aromatic ring must be retained: {rhs}");
+        assert!(lhs.contains("[*]"), "distal butyl chain must be replaced by [*]: {lhs}");
+
+        // Biaryl written without explicit `-` (`c1ccc(c2ccc(CCCC)cc2)cc1`): retaining ring 1 at radius 1
+        // must retain all 6 atoms of ring 1 and NOT pull in ring 2 across the non-cycle bridge.
+        let biaryl = parse_smiles_graph("Brc1ccc(c2ccc(CCCC)cc2)cc1").expect("parse biaryl");
+        let seeds = BTreeSet::from([0usize, 1usize]); // Br + ipso aromatic C of ring 1
+        let blurred = biaryl.extract_blurred_subgraph(&seeds);
+        let arom_count = blurred.atoms.iter().filter(|a| a.aromatic).count();
+        assert_eq!(
+            arom_count, 6,
+            "ring 1 must stay intact (6 arom atoms) without pulling in ring 2 across bridge: {}",
+            blurred.to_smiles()
+        );
+    }
+
+    #[test]
+    fn poisoned_mutexes_recover_without_panicking() {
+        use std::sync::Arc;
+
+        let limiter = Arc::new(HostRateLimiter::new(5, Duration::from_secs(60)));
+        let limiter_clone = Arc::clone(&limiter);
+        let _ = std::thread::spawn(move || {
+            let _guard = limiter_clone.buckets.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(limiter.check_and_record("api.openalex.org").is_ok());
+
+        let cache = Arc::new(EgressLruCache::open_in_memory(8, 600).expect("cache"));
+        let cache_clone = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = cache_clone.conn.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        cache
+            .put("k1", "api.openalex.org", r#"{"ok":true}"#)
+            .expect("put recovers from poison");
+        assert_eq!(
+            cache.get("k1").expect("get recovers from poison").as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+        assert_eq!(cache.len().expect("len recovers from poison"), 1);
+    }
 }

@@ -301,21 +301,51 @@ fn extract_pinned_chemistry_facts(ctx: &ToolContext) -> Vec<String> {
         facts.push(line);
     }
 
-    if let Some(v) = ctx.active_study_summary.as_ref()
-        && let Some(active_id) = v.get("active_compound_id").and_then(Value::as_str)
-        && let Some(compounds) = v.get("compounds").and_then(Value::as_array)
-    {
-        if let Some(active) = compounds
-            .iter()
-            .find(|c| c.get("id").and_then(Value::as_str) == Some(active_id))
-        {
+    if let Some(v) = ctx.active_study_summary.as_ref() {
+        let active_id = v
+            .get("active_compound_id")
+            .or_else(|| v.get("compound_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let compounds = v.get("compounds").and_then(Value::as_array);
+        let active_obj = active_id
+            .and_then(|id| {
+                compounds.and_then(|arr| {
+                    arr.iter().find(|c| {
+                        c.get("id")
+                            .or_else(|| c.get("compound_id"))
+                            .and_then(Value::as_str)
+                            == Some(id)
+                    })
+                })
+            })
+            .or_else(|| {
+                let has_top_level_identity = active_id.is_some()
+                    || v.get("label")
+                        .or_else(|| v.get("name"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || v.get("formula")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || v.get("smiles")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                has_top_level_identity.then_some(v)
+            });
+
+        if let Some(active) = active_obj {
             let label = active
                 .get("label")
                 .or_else(|| active.get("name"))
                 .and_then(Value::as_str)
-                .unwrap_or(active_id);
-            let formula = active.get("formula").and_then(Value::as_str);
-            let smiles = active.get("smiles").and_then(Value::as_str);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(active_id)
+                .unwrap_or("unnamed compound");
+            let formula = active.get("formula").and_then(Value::as_str).map(str::trim);
+            let smiles = active.get("smiles").and_then(Value::as_str).map(str::trim);
             let mw = active
                 .get("molecular_weight")
                 .or_else(|| active.get("mw"))
@@ -327,14 +357,18 @@ fn extract_pinned_chemistry_facts(ctx: &ToolContext) -> Vec<String> {
                     desc.push_str(&format!(", MW {m:.2}"));
                 }
                 desc.push(')');
+            } else if let Some(m) = mw {
+                desc.push_str(&format!(" (MW {m:.2})"));
             }
             if let Some(s) = smiles.filter(|s| !s.is_empty()) {
                 desc.push_str(&format!(", SMILES `{}`", truncate_chars(s, 96)));
             }
             facts.push(desc);
         }
-        if compounds.len() > 1 {
-            facts.push(format!("Study contains {} compounds total", compounds.len()));
+        if let Some(arr) = compounds
+            && arr.len() > 1
+        {
+            facts.push(format!("Study contains {} compounds total", arr.len()));
         }
     }
 
@@ -386,10 +420,38 @@ fn distill_older_turns(older: &[ChatMessage]) -> Vec<String> {
     }
 
     let mut bullets = Vec::new();
+    let mut omitted = 0usize;
+
     for msg in older {
-        if bullets.len() >= MAX_DISTILLED_HIGHLIGHTS {
-            break;
+        // Carry forward distilled highlights from prior handoff capsules across repeated `/compact`
+        // invocations instead of discarding the entire prior capsule.
+        if msg.role == ChatRole::User
+            && msg
+                .content
+                .trim_start()
+                .starts_with("[BondSmith Chemistry Handoff Capsule")
+        {
+            for raw_line in msg.content.lines() {
+                let trimmed = raw_line.trim();
+                let carried = trimmed
+                    .strip_prefix("- ")
+                    .filter(|rest| {
+                        rest.starts_with("User asked:") || rest.starts_with("Assistant noted:")
+                    });
+                if let Some(entry) = carried {
+                    let entry_str = truncate_chars(entry.trim(), MAX_HIGHLIGHT_CHARS + 24);
+                    if bullets.len() < MAX_DISTILLED_HIGHLIGHTS {
+                        if !bullets.iter().any(|b| b == &entry_str) {
+                            bullets.push(entry_str);
+                        }
+                    } else {
+                        omitted += 1;
+                    }
+                }
+            }
+            continue;
         }
+
         let prefix = match msg.role {
             ChatRole::User => "User asked",
             ChatRole::Assistant => "Assistant noted",
@@ -399,17 +461,17 @@ fn distill_older_turns(older: &[ChatMessage]) -> Vec<String> {
         if snippet.is_empty() {
             continue;
         }
-        // Avoid duplicating previous handoff wrappers verbatim when compacting repeatedly.
-        if snippet.starts_with("[BondSmith Chemistry Handoff Capsule")
-            || snippet.starts_with("Context handoff received")
-        {
+        if snippet.starts_with("Context handoff received") {
             continue;
         }
-        bullets.push(format!("{prefix}: {snippet}"));
+        if bullets.len() < MAX_DISTILLED_HIGHLIGHTS {
+            bullets.push(format!("{prefix}: {snippet}"));
+        } else {
+            omitted += 1;
+        }
     }
 
-    if older.len() > bullets.len() && bullets.len() >= MAX_DISTILLED_HIGHLIGHTS {
-        let omitted = older.len() - bullets.len();
+    if omitted > 0 {
         bullets.push(format!("({omitted} additional earlier turns condensed)"));
     }
     bullets
@@ -574,6 +636,138 @@ mod tests {
         assert_eq!(
             capsule.compacted_messages[2].content,
             "Compute HRMS [M+H]+ for 3a."
+        );
+    }
+
+    #[test]
+    fn fix3_handoff_pins_compound_id_and_top_level_fields() {
+        // 1. Flat study summary with `compound_id` and top-level `label`/`formula`/`smiles`
+        let mut ctx_flat = ToolContext::new();
+        ctx_flat.active_study_summary = Some(serde_json::json!({
+            "compound_id": "cmpd_aspirin",
+            "label": "Aspirin (2a)",
+            "formula": "C9H8O4",
+            "mw": 180.16,
+            "smiles": "CC(=O)Oc1ccccc1C(=O)O"
+        }));
+        let facts_flat = extract_pinned_chemistry_facts(&ctx_flat);
+        assert!(
+            facts_flat.iter().any(|f| {
+                f.contains("Active compound: Aspirin (2a)")
+                    && f.contains("C9H8O4")
+                    && f.contains("MW 180.16")
+                    && f.contains("CC(=O)Oc1ccccc1C(=O)O")
+            }),
+            "flat study summary with compound_id must pin active compound: {facts_flat:?}"
+        );
+
+        // 2. `compound_id` matching an entry inside `compounds` array
+        let mut ctx_arr = ToolContext::new();
+        ctx_arr.active_study_summary = Some(serde_json::json!({
+            "compound_id": "cmpd_2",
+            "compounds": [
+                { "id": "cmpd_1", "label": "SM", "formula": "C6H6", "smiles": "c1ccccc1" },
+                { "id": "cmpd_2", "label": "Product 4b", "formula": "C7H8O", "smiles": "COc1ccccc1" }
+            ]
+        }));
+        let facts_arr = extract_pinned_chemistry_facts(&ctx_arr);
+        assert!(
+            facts_arr.iter().any(|f| {
+                f.contains("Active compound: Product 4b")
+                    && f.contains("C7H8O")
+                    && f.contains("COc1ccccc1")
+            }),
+            "compound_id must match entry inside compounds array: {facts_arr:?}"
+        );
+        assert!(
+            facts_arr
+                .iter()
+                .any(|f| f.contains("Study contains 2 compounds total")),
+            "expected compound count fact: {facts_arr:?}"
+        );
+    }
+
+    #[test]
+    fn bh5_p1_6_repeated_compact_preserves_prior_capsule_highlights() {
+        let initial_messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "Check the 1H NMR singlet at δ 3.82 ppm for methoxy compound 2a.".into(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Confirmed 3H singlet at δ 3.82 ppm matches the Ar-OCH3 group (MW 198.22).".into(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "Verify HRMS [M+H]+ for 2a.".into(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "HRMS [M+H]+ calculated 199.0965, found 199.0968.".into(),
+            },
+        ];
+
+        let first = build_chemistry_handoff_capsule(
+            &HandoffRequest {
+                from_provider: ProviderKind::ClaudeCli,
+                from_model: "claude-sonnet-5-5".into(),
+                to_provider: ProviderKind::ClaudeCli,
+                to_model: "claude-sonnet-5-5".into(),
+                messages: initial_messages,
+                keep_recent_turns: Some(2),
+                note: None,
+            },
+            None,
+        );
+        assert!(first.summary_markdown.contains("δ 3.82 ppm"));
+
+        // Append more turns and compact a SECOND time so the first capsule is now in `older`.
+        let mut second_input = first.compacted_messages.clone();
+        second_input.push(ChatMessage {
+            role: ChatRole::User,
+            content: "Assign the 13C NMR carbonyl peak at δ 167.4 ppm.".into(),
+        });
+        second_input.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: "Assigned δ 167.4 ppm to the ester carbonyl carbon C=O.".into(),
+        });
+        second_input.push(ChatMessage {
+            role: ChatRole::User,
+            content: "Export ACS Supporting Information PDF.".into(),
+        });
+        second_input.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: "Exported ACS Supporting Information PDF cleanly.".into(),
+        });
+
+        let second = build_chemistry_handoff_capsule(
+            &HandoffRequest {
+                from_provider: ProviderKind::ClaudeCli,
+                from_model: "claude-sonnet-5-5".into(),
+                to_provider: ProviderKind::ClaudeCli,
+                to_model: "claude-sonnet-5-5".into(),
+                messages: second_input,
+                keep_recent_turns: Some(2),
+                note: None,
+            },
+            None,
+        );
+
+        assert!(
+            second.summary_markdown.contains("δ 3.82 ppm"),
+            "second /compact must carry forward prior capsule highlights, got:\n{}",
+            second.summary_markdown
+        );
+        assert!(
+            second.summary_markdown.contains("Ar-OCH3"),
+            "second /compact must carry forward prior assistant highlights, got:\n{}",
+            second.summary_markdown
+        );
+        assert!(
+            second.summary_markdown.contains("δ 167.4 ppm"),
+            "second /compact must also include newly compacted turns, got:\n{}",
+            second.summary_markdown
         );
     }
 }

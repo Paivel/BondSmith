@@ -13,7 +13,7 @@ use num_complex::Complex64;
 use serde_json::Value;
 use spectra_io::{BRUKER_DSPFVS_TABLE, Bruker1D, ByteOrder, SampleType, dspfvs_group_delay};
 
-use crate::{OracleError, SuiteReport};
+use crate::{OracleError, SuiteReport, update_max_err};
 
 fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or_else(|| panic!("expected f64: {v}"))
@@ -32,6 +32,9 @@ fn rel_err(a: f64, b: f64) -> f64 {
 }
 
 fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return f64::NAN;
+    }
     let n = a.len() as f64;
     let ma = a.iter().sum::<f64>() / n;
     let mb = b.iter().sum::<f64>() / n;
@@ -45,7 +48,12 @@ fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
         da += xa * xa;
         db += yb * yb;
     }
-    num / (da.sqrt() * db.sqrt())
+    let denom = da.sqrt() * db.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        f64::NAN
+    } else {
+        num / denom
+    }
 }
 
 /// Run V4 offline deterministic `nmrglue` golden suite across all 7 BMRB fixtures & 75 DSPFVS rows.
@@ -126,16 +134,17 @@ pub fn run_v4_nmrglue_golden(oracle_root: &Path) -> Result<SuiteReport, OracleEr
         for cp in fx["ppm_axis"]["nmrglue_uc_checkpoints"].as_array().unwrap() {
             let idx = cp["idx"].as_f64().unwrap();
             let err = (uc.ppm(idx) - f(&cp["ppm"])).abs();
-            max_ppm_err = max_ppm_err.max(err);
-            if err >= tol_ppm {
+            update_max_err(&mut max_ppm_err, err);
+            if !(err < tol_ppm) {
                 failures.push(format!("{id}: ppm drift {err:.2e} >= {tol_ppm:.2e} at {idx}"));
             }
             assertions += 1;
         }
         let first_err = (pr.ppm_at(0.0) - f(&fx["ppm_axis"]["procs_si_first_ppm"])).abs();
         let last_err = (pr.ppm_at((pr.si - 1) as f64) - f(&fx["ppm_axis"]["procs_si_last_ppm"])).abs();
-        max_ppm_err = max_ppm_err.max(first_err).max(last_err);
-        if first_err >= tol_ppm || last_err >= tol_ppm {
+        update_max_err(&mut max_ppm_err, first_err);
+        update_max_err(&mut max_ppm_err, last_err);
+        if !(first_err < tol_ppm) || !(last_err < tol_ppm) {
             failures.push(format!("{id}: procs ppm endpoint drift"));
         }
         assertions += 2;
@@ -150,8 +159,8 @@ pub fn run_v4_nmrglue_golden(oracle_root: &Path) -> Result<SuiteReport, OracleEr
             ("rdf_exact", &rdf_e, &fx["remove_digital_filter"]["truncate_false"]),
         ] {
             let e = rel_err(l2_complex(got), f(&node["l2_norm"]));
-            max_rel_l2 = max_rel_l2.max(e);
-            if e >= tol_l2 {
+            update_max_err(&mut max_rel_l2, e);
+            if !(e < tol_l2) {
                 failures.push(format!("{id} {lbl} L2 rel err {e:.2e} >= {tol_l2:.2e}"));
             }
             let norm_w = f(&node["l2_norm"]).max(1.0);
@@ -159,8 +168,8 @@ pub fn run_v4_nmrglue_golden(oracle_root: &Path) -> Result<SuiteReport, OracleEr
                 let i = cp["idx"].as_u64().unwrap() as usize;
                 let want = Complex64::new(f(&cp["re"]), f(&cp["im"]));
                 let ce = (got[i] - want).norm() / norm_w;
-                max_rel_l2 = max_rel_l2.max(ce);
-                if ce >= tol_l2 {
+                update_max_err(&mut max_rel_l2, ce);
+                if !(ce < tol_l2) {
                     failures.push(format!("{id} {lbl}[{i}] err {ce:.2e}"));
                 }
                 assertions += 2;
@@ -172,30 +181,30 @@ pub fn run_v4_nmrglue_golden(oracle_root: &Path) -> Result<SuiteReport, OracleEr
         let mut fid_work = rdf_t;
         let _ = remove_dc_offset(&mut fid_work, false);
         let dc_e = rel_err(l2_complex(&fid_work), f(&dsp["dc_tail_eighth"]["l2_norm"]));
-        max_rel_l2 = max_rel_l2.max(dc_e);
-        if dc_e >= tol_l2 {
+        update_max_err(&mut max_rel_l2, dc_e);
+        if !(dc_e < tol_l2) {
             failures.push(format!("{id} dc L2 err {dc_e:.2e}"));
         }
 
         let lb_hz = f(&dsp["em_apodize"]["lb_hz"]);
         apply_apodization(&mut fid_work, exp.acqus.sw_hz, Apodization::Em { lb_hz });
         let em_e = rel_err(l2_complex(&fid_work), f(&dsp["em_apodize"]["l2_norm"]));
-        max_rel_l2 = max_rel_l2.max(em_e);
-        if em_e >= tol_l2 {
+        update_max_err(&mut max_rel_l2, em_e);
+        if !(em_e < tol_l2) {
             failures.push(format!("{id} em L2 err {em_e:.2e}"));
         }
 
         let si = dsp["zf_fft_nmrglue"]["si"].as_u64().unwrap() as usize;
         let ng_fft = fft.nmrglue_spectrum(&fid_work, si);
         let ng_e = rel_err(l2_complex(&ng_fft), f(&dsp["zf_fft_nmrglue"]["l2_norm"]));
-        max_rel_l2 = max_rel_l2.max(ng_e);
-        if ng_e >= tol_l2 {
+        update_max_err(&mut max_rel_l2, ng_e);
+        if !(ng_e < tol_l2) {
             failures.push(format!("{id} ng_fft L2 err {ng_e:.2e}"));
         }
         let br_ifft = fft.bruker_spectrum(&fid_work, si);
         let br_e = rel_err(l2_complex(&br_ifft), f(&dsp["zf_ifft_bruker_ordered"]["l2_norm"]));
-        max_rel_l2 = max_rel_l2.max(br_e);
-        if br_e >= tol_l2 {
+        update_max_err(&mut max_rel_l2, br_e);
+        if !(br_e < tol_l2) {
             failures.push(format!("{id} bruker_ifft L2 err {br_e:.2e}"));
         }
         assertions += 4;
@@ -297,8 +306,10 @@ print(json.dumps(out))
         let e_fid = rel_err(l2_complex(&exp.fid), f(&row["fid_l2"]));
         let e_rdf = rel_err(l2_complex(&rdf), f(&row["rdf_l2"]));
         let e_1r = rel_err(l2_real(p1r), f(&row["p1r_l2"]));
-        max_rel_l2 = max_rel_l2.max(e_fid).max(e_rdf).max(e_1r);
-        if e_fid >= 1e-12 || e_rdf >= 1e-12 || e_1r >= 1e-12 {
+        update_max_err(&mut max_rel_l2, e_fid);
+        update_max_err(&mut max_rel_l2, e_rdf);
+        update_max_err(&mut max_rel_l2, e_1r);
+        if !(e_fid < 1e-12) || !(e_rdf < 1e-12) || !(e_1r < 1e-12) {
             failures.push(format!(
                 "{id}: live nmrglue L2 drift fid={e_fid:.2e} rdf={e_rdf:.2e} 1r={e_1r:.2e}"
             ));
@@ -343,17 +354,26 @@ pub fn run_v5_bmrb_topspin(oracle_root: &Path) -> Result<SuiteReport, OracleErro
         let proc = pipe.process_bruker(&exp, &recipe)?;
 
         let p1r = &exp.processed.as_ref().unwrap().real;
+        if proc.real.len() != p1r.len() || proc.real.is_empty() {
+            failures.push(format!(
+                "{id}: spectrum length mismatch or empty (proc.real={} vs 1r={})",
+                proc.real.len(),
+                p1r.len()
+            ));
+        }
+        assertions += 1;
+
         let r = pearson_r(&proc.real, p1r);
         let want_r = f(&fx["dsp_reference_pipeline"]["topspin_mode_b_efp_vs_1r"]["pearson_r"]);
         metrics.insert(format!("r_{id}"), format!("{r:.7}"));
 
-        if (r - want_r).abs() >= 1e-10 {
+        if !((r - want_r).abs() < 1e-10) {
             failures.push(format!("{id}: Pearson r={r:.9} != golden {want_r:.9}"));
         }
         assertions += 1;
 
         if matches!(id, "bmse000001_13C" | "bmse000427_1H") {
-            if r <= 0.999_99 {
+            if !(r > 0.999_99) {
                 failures.push(format!("{id}: expected TopSpin 1r r > 0.99999, got {r:.9}"));
             }
             assertions += 1;
@@ -362,7 +382,7 @@ pub fn run_v5_bmrb_topspin(oracle_root: &Path) -> Result<SuiteReport, OracleErro
             if exp.acqus.dtypa != SampleType::F64
                 || exp.acqus.digmod != 3
                 || proc.digital_filter.baseopt_already_shifted
-                || (proc.digital_filter.effective_grpdly - 76.0).abs() > 1e-12
+                || !((proc.digital_filter.effective_grpdly - 76.0).abs() <= 1e-12)
             {
                 failures.push(format!("{id}: baseopt DIGMOD=3 / DTYPA=2 guard check failed"));
             }
@@ -373,9 +393,10 @@ pub fn run_v5_bmrb_topspin(oracle_root: &Path) -> Result<SuiteReport, OracleErro
             auto_recipe.manual_phase = None;
             let ap_proc = pipe.process_bruker(&exp, &auto_recipe)?;
             let method = ap_proc.auto_phase.map(|a| a.method);
+            let all_finite = ap_proc.real.iter().all(|v| v.is_finite());
             let mn = ap_proc.real.iter().copied().fold(f64::INFINITY, f64::min);
             let mx = ap_proc.real.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if method != Some(AutoPhaseMethod::WingSymmetry) || mn >= -0.10 * mx {
+            if method != Some(AutoPhaseMethod::WingSymmetry) || !all_finite || !(mn < -0.10 * mx) {
                 failures.push(format!(
                     "{id}: DEPT-135 WingSymmetry polarity check failed (method={method:?}, min={mn}, max={mx})"
                 ));
@@ -404,4 +425,29 @@ pub fn run_v5_bmrb_topspin(oracle_root: &Path) -> Result<SuiteReport, OracleErro
         failures,
         metrics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pearson_r;
+
+    #[test]
+    fn bh2_p1_6_pearson_r_returns_nan_on_invalid_inputs_and_fails_closed() {
+        // Mismatched lengths -> NaN
+        assert!(pearson_r(&[1.0, 2.0, 3.0], &[1.0, 2.0]).is_nan());
+        // Empty slices -> NaN
+        assert!(pearson_r(&[], &[]).is_nan());
+        // Constant (zero-variance) vector -> NaN
+        assert!(pearson_r(&[5.0, 5.0, 5.0], &[1.0, 2.0, 3.0]).is_nan());
+        // Non-finite input -> NaN
+        assert!(pearson_r(&[1.0, f64::INFINITY, 3.0], &[1.0, 2.0, 3.0]).is_nan());
+        assert!(pearson_r(&[1.0, f64::NAN, 3.0], &[1.0, 2.0, 3.0]).is_nan());
+        // Fail-closed comparisons reject NaN.
+        let r = pearson_r(&[1.0, 2.0], &[1.0]);
+        assert!(!(r > 0.999_99));
+        assert!(!((r - 1.0).abs() < 1e-10));
+        // Valid identical trend -> +1.0
+        let exact = pearson_r(&[1.0, 2.0, 3.0, 4.0], &[2.0, 4.0, 6.0, 8.0]);
+        assert!((exact - 1.0).abs() < 1e-12);
+    }
 }

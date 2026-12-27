@@ -24,6 +24,7 @@ import {
   type WarningSeverity,
 } from "../ipc/client";
 import { isSchemeHitKind, type DecodedDisplayScene, type DecodedHitEntry, type SchemeHitKind } from "../ipc/wire";
+import type { ExtendedChemistryTool } from "../components/DrawToolRail";
 import { setEphemeralHover, setEphemeralTelemetry } from "../state/ephemeral";
 import { canvasPalette, themeBackdrop, themeInk, type ResolvedTheme } from "../theme";
 import { isCurvedArrowKind, ReadOnlyHitCache, type LayoutUnit, type SnapGuideResult } from "./hitCache";
@@ -130,6 +131,7 @@ export interface DrawCanvasProps {
   readonly arrowKind: ArrowKind;
   readonly shapeTool: ShapeTool;
   readonly stampKind: StampKind;
+  readonly activeExtendedTool?: ExtendedChemistryTool | null;
   /** Canonical scene JSON (inline editors & curved arrow hit/handles). */
   readonly sceneJson: SceneJson | null;
   readonly printPreviewLock: boolean;
@@ -517,7 +519,7 @@ type FloatEditor =
   | { readonly kind: "arrow"; readonly arrowId: string; readonly sx: number; readonly sy: number };
 
 interface ContextMenuState {
-  readonly kind: "atom" | "bond" | "arrow" | "empty";
+  readonly kind: "atom" | "bond" | "arrow" | "textbox" | "shape" | "stamp" | "empty";
   readonly targetId: string | null;
   readonly wx: number;
   readonly wy: number;
@@ -1284,6 +1286,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     arrowKind,
     shapeTool,
     stampKind,
+    activeExtendedTool = null,
     sceneJson,
     printPreviewLock,
     spacePanHeld,
@@ -1346,6 +1349,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const arrowKindRef = useRef<ArrowKind>(arrowKind);
   const shapeToolRef = useRef<ShapeTool>(shapeTool);
   const stampKindRef = useRef<StampKind>(stampKind);
+  const extendedToolRef = useRef<ExtendedChemistryTool | null>(activeExtendedTool);
   const sceneJsonRef = useRef<SceneJson | null>(sceneJson);
   sceneJsonRef.current = sceneJson;
   const printLockRef = useRef<boolean>(printPreviewLock);
@@ -1645,14 +1649,25 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     setBelowDraft(below);
   };
 
+  const clampEditorPos = (sx: number, sy: number, widthPx: number, heightPx: number): readonly [number, number] => {
+    const rect = cachedRectRef.current;
+    const maxW = rect.width > 0 ? rect.width : 800;
+    const maxH = rect.height > 0 ? rect.height : 600;
+    const cx = Math.max(10, Math.min(sx, Math.max(10, maxW - widthPx - 10)));
+    const cy = Math.max(10, Math.min(sy, Math.max(10, maxH - heightPx - 10)));
+    return [cx, cy];
+  };
+
   const openEditorAt = (atomId: string | null, wx: number, wy: number): void => {
-    const [sx, sy] = worldToLocalPx(wx, wy);
+    const [rawSx, rawSy] = worldToLocalPx(wx, wy);
+    const [sx, sy] = clampEditorPos(rawSx, rawSy, 236, 118);
     beginDraft("");
     setEditor({ kind: "label", atomId, wx, wy, sx, sy });
   };
 
   const openTextEditorAt = (textId: string | null, wx: number, wy: number): void => {
-    const [sx, sy] = worldToLocalPx(wx, wy);
+    const [rawSx, rawSy] = worldToLocalPx(wx, wy);
+    const [sx, sy] = clampEditorPos(rawSx, rawSy, 280, 168);
     const existing = textId ? sceneJsonRef.current?.text_boxes?.find((t) => t.id === textId) : undefined;
     beginDraft(existing ? richTextToMarkup(existing.content) : "");
     setEditor({ kind: "text", textId, wx, wy, sx, sy });
@@ -1661,7 +1676,8 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
   const openArrowEditor = (arrowId: string): void => {
     const hit = hitCacheRef.current.object(arrowId);
     if (!hit) return;
-    const [sx, sy] = worldToLocalPx(0.5 * (hit.anchorX + hit.auxX), 0.5 * (hit.anchorY + hit.auxY));
+    const [rawSx, rawSy] = worldToLocalPx(0.5 * (hit.anchorX + hit.auxX), 0.5 * (hit.anchorY + hit.auxY));
+    const [sx, sy] = clampEditorPos(rawSx, rawSy, 280, 180);
     const arrow = sceneJsonRef.current?.arrows?.find((a) => a.id === arrowId);
     beginDraft(richTextToMarkup(arrow?.above_label), richTextToMarkup(arrow?.below_label));
     setEditor({ kind: "arrow", arrowId, sx, sy });
@@ -1842,11 +1858,12 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     arrowKindRef.current = arrowKind;
     shapeToolRef.current = shapeTool;
     stampKindRef.current = stampKind;
+    extendedToolRef.current = activeExtendedTool;
     previewRef.current = { key: null, data: null, offX: 0, offY: 0 };
     wantedPreviewRef.current = null;
     refreshHoverRef.current();
     markDirty();
-  }, [activeTool, bondPreset, ringKind, arrowKind, shapeTool, stampKind]);
+  }, [activeTool, bondPreset, ringKind, arrowKind, shapeTool, stampKind, activeExtendedTool]);
 
   useEffect(() => {
     printLockRef.current = printPreviewLock;
@@ -3664,7 +3681,11 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         ctx.strokeStyle = pal.ghost;
         ctx.lineWidth = 1.5;
         ctx.setLineDash([5, 3]);
-        const shTool = shapeToolRef.current;
+        const extShape = extendedToolRef.current;
+        const shTool =
+          extShape === "polymer_bracket" || extShape === "transition_state_bracket"
+            ? "arc_bracket"
+            : shapeToolRef.current;
         if (shTool === "arc_bracket") {
           const r = 0.5 * Math.max(rw, rh);
           ctx.beginPath();
@@ -3870,6 +3891,19 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 250))),
           sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 160))),
           label: "Reaction Arrow",
+        });
+      } else if (hit?.kind === "textbox" || hit?.kind === "shape" || hit?.kind === "stamp") {
+        setCtxMenu({
+          kind: hit.kind,
+          targetId: hit.id,
+          wx: hit.kind === "textbox" ? hit.minX : world.x,
+          wy: hit.kind === "textbox" ? hit.minY : world.y,
+          rawX: localX,
+          rawY: localY,
+          sx: Math.max(8, Math.min(localX, Math.max(8, rect.width - 210))),
+          sy: Math.max(8, Math.min(localY, Math.max(8, rect.height - 120))),
+          label:
+            hit.kind === "textbox" ? "Text Box" : hit.kind === "shape" ? "Frame / Bracket" : "Chemistry Stamp",
         });
       } else {
         setCtxMenu({
@@ -4088,12 +4122,25 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           emitSelection();
           return;
         }
-        case "bond":
-          if (isAtomish(hit)) emit({ op: "bond_from_atom", atom_id: hit.id, preset });
-          else if (hit?.kind === "bond") emit({ op: "bond_click", bond_id: hit.id, preset });
-          else emit({ op: "bond_at_point", x: p.startX, y: p.startY, preset });
+        case "bond": {
+          const extBond = extendedToolRef.current;
+          if (
+            hit?.kind === "bond" &&
+            (extBond === "wavy" || extBond === "front_undercut" || extBond === "dative")
+          ) {
+            const act =
+              extBond === "dative" ? "bond.set_style.dashed" : `bond.set_style.${extBond}`;
+            callbacksRef.current.onAction?.(act, hit.id);
+          } else if (isAtomish(hit)) {
+            emit({ op: "bond_from_atom", atom_id: hit.id, preset });
+          } else if (hit?.kind === "bond") {
+            emit({ op: "bond_click", bond_id: hit.id, preset });
+          } else {
+            emit({ op: "bond_at_point", x: p.startX, y: p.startY, preset });
+          }
           if (isTouchOrPen(p.pointerType)) triggerOsiHaptic("light");
           return;
+        }
         case "ring":
           if (isAtomish(hit)) emit({ op: "ring_on_atom", ring, atom_id: hit.id });
           else if (hit?.kind === "bond") emit({ op: "fuse_ring", ring, bond_id: hit.id });
@@ -4163,12 +4210,12 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
     const beginDrag = (p: Press): void => {
       if (readOnlyRef.current) {
         p.mode = "pan";
+        setIsDraggingOverlay(true);
         return;
       }
       const tool = toolRef.current;
       const hit = p.hit;
       wantPreview(null, null);
-      setIsDraggingOverlay(true);
       if (tool === "bond") {
         if (hit?.kind === "bond") return;
         p.mode = "bond";
@@ -4204,6 +4251,9 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
           p.mode = tool === "lasso" ? "lasso" : "marquee";
           p.lasso = [[p.startX, p.startY]];
         }
+      }
+      if (p.mode !== "pending") {
+        setIsDraggingOverlay(true);
       }
     };
 
@@ -4497,7 +4547,19 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
         }
       } else if (p.mode === "shape") {
         if (Math.abs(p.curX - p.startX) >= 2 && Math.abs(p.curY - p.startY) >= 2) {
-          const shTool = shapeToolRef.current;
+          const extShape = extendedToolRef.current;
+          const shTool: ShapeTool =
+            extShape === "polymer_bracket" || extShape === "transition_state_bracket"
+              ? "arc_bracket"
+              : shapeToolRef.current;
+          const title =
+            extShape === "polymer_bracket"
+              ? "n"
+              : extShape === "transition_state_bracket"
+                ? "‡"
+                : shTool === "header_bar"
+                  ? "**Header**"
+                  : null;
           emit({
             op: "add_shape",
             shape: shTool,
@@ -4505,7 +4567,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
             y1: p.startY,
             x2: p.curX,
             y2: p.curY,
-            title: shTool === "header_bar" ? "**Header**" : null,
+            title,
           });
         }
       }
@@ -4866,7 +4928,7 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
       pressRef.current = null;
       if (p.mode === "pending") commitClick(p);
       else if (p.mode !== "pan") finishDrag(p);
-      else setIsDraggingOverlay(false);
+      setIsDraggingOverlay(false);
       scheduler.markDirty();
       refreshHover();
     };
@@ -5972,6 +6034,52 @@ export const DrawCanvas = forwardRef<DrawCanvasHandle, DrawCanvasProps>(function
               </button>
             </>
           )}
+
+          {(ctxMenu.kind === "textbox" || ctxMenu.kind === "shape" || ctxMenu.kind === "stamp") &&
+            ctxMenu.targetId && (
+              <>
+                <div className="ctx-section-label">{ctxMenu.label}</div>
+                {ctxMenu.kind === "textbox" && (
+                  <>
+                    <button
+                      type="button"
+                      className="ctx-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        const id = ctxMenu.targetId!;
+                        const { wx, wy } = ctxMenu;
+                        setCtxMenu(null);
+                        openTextEditorAt(id, wx, wy);
+                      }}
+                    >
+                      <span>Edit Text…</span>
+                      <kbd>↩</kbd>
+                    </button>
+                    <div className="ctx-divider" />
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="ctx-menu-item danger"
+                  role="menuitem"
+                  onClick={() => {
+                    const id = ctxMenu.targetId!;
+                    onEdit({
+                      op: "delete_selection",
+                      atom_ids: [],
+                      bond_ids: [],
+                      text_ids: ctxMenu.kind === "textbox" ? [id] : [],
+                      shape_ids: ctxMenu.kind === "shape" ? [id] : [],
+                      stamp_ids: ctxMenu.kind === "stamp" ? [id] : [],
+                    });
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span>Delete</span>
+                  <kbd>⌫</kbd>
+                </button>
+              </>
+            )}
 
           {ctxMenu.kind === "empty" && (
             <>

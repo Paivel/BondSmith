@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -386,6 +387,11 @@ fn import_as_new_study(engine: &mut EngineCore, path: &Path, ext: &str) -> Resul
     fresh.dirty = false;
     fresh.canvas_clipboard = engine.canvas_clipboard.take();
     fresh.last_os_copy_scene_hash = engine.last_os_copy_scene_hash;
+    fresh.snapshots = Arc::clone(&engine.snapshots);
+    fresh.v05 = engine.v05.clone();
+    fresh.v05.clear_study_session();
+    fresh.invalidate_bsds_snapshot();
+    fresh.sync_nmr1_snapshot();
     *engine = fresh;
     Ok(())
 }
@@ -450,4 +456,57 @@ pub fn clipboard_payload(
         cdx_base64: ios.cdx_base64,
         cdxml_string: ios.cdxml_string,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bh6_p1_1_import_as_new_study_preserves_snapshots_arc_and_clears_v05() {
+        let mut engine = EngineCore::new();
+        let saved_snapshots = Arc::clone(&engine.snapshots);
+
+        // Populate Study A's v05 session cache.
+        {
+            let mut guard = engine.v05.inner.lock().unwrap();
+            guard.store_conformer_ensemble(
+                "old_study_conf".to_owned(),
+                chem_rdkit_bridge::conformer_etkdg::ConformerEnsemble {
+                    smiles: "C".to_owned(),
+                    conformers: Vec::new(),
+                    temperature_k: 298.15,
+                    method: "test".to_owned(),
+                },
+            );
+        }
+
+        // Write a minimal valid V2000 .mol file (methane).
+        let mol_path = std::env::temp_dir().join(format!(
+            "bondsmith_bh6_p1_1_{}.mol",
+            Uuid::now_v7().simple()
+        ));
+        let mol_v2000 = "\
+Methane
+  BondSmith
+
+  1  0  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+M  END
+";
+        fs::write(&mol_path, mol_v2000).expect("write temp .mol");
+
+        open_study(&mut engine, &mol_path).expect("open_study .mol");
+
+        assert!(
+            Arc::ptr_eq(&saved_snapshots, &engine.snapshots),
+            "import_as_new_study must preserve the shared Arc<ViewportSnapshots> pointer"
+        );
+        assert!(
+            engine.v05.inner.lock().unwrap().conformer_cache.is_empty(),
+            "import_as_new_study must clear v05 session cache"
+        );
+
+        let _ = fs::remove_file(&mol_path);
+    }
 }

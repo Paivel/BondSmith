@@ -913,9 +913,10 @@ ppm\treal\timag\t
 
 #[test]
 fn jcamp_unsigned_scientific_notation_shift_reference_and_link_blocks() {
-    // 1. Unsigned scientific notation (`1.23E5`, `4.56e2`, `100E3`) without breaking SQZ `E5`.
+    // 1. Signed scientific notation (`1.23E+5`, `4.56e+2`, `100E+3`) in ASDF XYDATA without
+    //    breaking SQZ `E5` (unsigned `[Ee]<digits>` in ASDF XYDATA is reserved for SQZ `+5`/`-5`).
     let sci_jdx = "\
-##TITLE= Unsigned Scientific Notation
+##TITLE= Signed Scientific Notation in XYDATA
 ##DATA TYPE= NMR SPECTRUM
 ##.OBSERVE FREQUENCY= 500.0
 ##.OBSERVE NUCLEUS= ^1H
@@ -925,16 +926,33 @@ fn jcamp_unsigned_scientific_notation_shift_reference_and_link_blocks() {
 ##XFACTOR= 1.0
 ##YFACTOR= 1.0
 ##XYDATA= (X++(Y..Y))
-10.0 1.23E5 4.56e2 100E3
+10.0 1.23E+5 4.56e+2 100E+3
 2.0 E5
 ##END=
 ";
-    let sp_sci = parse_jcamp_1d(sci_jdx).expect("parse unsigned scientific notation");
+    let sp_sci = parse_jcamp_1d(sci_jdx).expect("parse signed scientific notation");
     assert_eq!(sp_sci.real.len(), 4);
     assert!(approx_eq(sp_sci.real[0], 123_000.0, 1e-9));
     assert!(approx_eq(sp_sci.real[1], 456.0, 1e-9));
     assert!(approx_eq(sp_sci.real[2], 100_000.0, 1e-9));
     assert!(approx_eq(sp_sci.real[3], 55.0, 1e-9), "standalone SQZ E5 must still be +55");
+
+    // Unsigned scientific notation (`1.23E5`, `4.56e2`, `100E3`) works in non-ASDF XYPOINTS.
+    let sci_pts = "\
+##TITLE= Unsigned Scientific Notation in XYPOINTS
+##DATA TYPE= NMR SPECTRUM
+##.OBSERVE FREQUENCY= 500.0
+##.OBSERVE NUCLEUS= ^1H
+##XUNITS= PPM
+##XYPOINTS= (XY..XY)
+10.0, 1.23E5; 6.0, 4.56e2; 2.0, 100E3
+##END=
+";
+    let sp_pts = parse_jcamp_1d(sci_pts).expect("parse unsigned scientific notation in XYPOINTS");
+    assert_eq!(sp_pts.real.len(), 3);
+    assert!(approx_eq(sp_pts.real[0], 123_000.0, 1e-9));
+    assert!(approx_eq(sp_pts.real[1], 456.0, 1e-9));
+    assert!(approx_eq(sp_pts.real[2], 100_000.0, 1e-9));
 
     // Closing single-point DIF/SQZ checkpoint line `0.0E5` must still decode X=0.0, Y=55.0.
     let ckpt_jdx = "\

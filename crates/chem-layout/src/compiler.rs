@@ -580,7 +580,31 @@ pub fn compile_scene_with_options(
                 );
             }
             BondStereo::Wavy => {
-                emit_wavy_bond(s0, s1, plain_w, bold_w * 0.55, &all_label_rects, &mut lines);
+                if bond.order == BondOrder::Double {
+                    let half_n = left_n.scale(dbl_sep * 0.5);
+                    emit_trimmed_line(
+                        s0.add(half_n),
+                        s1.sub(half_n),
+                        plain_w,
+                        LineCap::Round,
+                        false,
+                        blockers,
+                        &all_label_rects,
+                        &mut lines,
+                    );
+                    emit_trimmed_line(
+                        s0.sub(half_n),
+                        s1.add(half_n),
+                        plain_w,
+                        LineCap::Round,
+                        false,
+                        blockers,
+                        &all_label_rects,
+                        &mut lines,
+                    );
+                } else {
+                    emit_wavy_bond(s0, s1, plain_w, bold_w * 0.55, &all_label_rects, &mut lines);
+                }
             }
             BondStereo::None | BondStereo::FrontUndercut => match bond.order {
                 BondOrder::Single => {
@@ -627,7 +651,7 @@ pub fn compile_scene_with_options(
                         &all_label_rects,
                         &mut lines,
                     );
-                    let side = choose_ring_inward_sign(
+                    let side = choose_aromatic_inward_sign(
                         bond,
                         p0,
                         p1,
@@ -1193,8 +1217,7 @@ fn build_bond_ring_lookup(rings: &[RingCycle]) -> BTreeMap<BondId, usize> {
     map
 }
 
-fn choose_ring_inward_sign(
-    bond: &SceneBond,
+fn choose_ring_inward_sign_geometry(
     p0: Vec2,
     p1: Vec2,
     left_n: Vec2,
@@ -1202,12 +1225,6 @@ fn choose_ring_inward_sign(
     rings: &[RingCycle],
     atom_pos: &BTreeMap<AtomId, Vec2>,
 ) -> f64 {
-    match bond.double_bond_offset {
-        DoubleBondOffset::Left => return 1.0,
-        DoubleBondOffset::Right => return -1.0,
-        DoubleBondOffset::Center => return 0.0,
-        DoubleBondOffset::Auto => {}
-    }
     if let Some(ridx) = ring_idx {
         let ring = &rings[ridx];
         let mut cx = 0.0;
@@ -1232,6 +1249,45 @@ fn choose_ring_inward_sign(
         }
     }
     1.0
+}
+
+fn choose_ring_inward_sign(
+    bond: &SceneBond,
+    p0: Vec2,
+    p1: Vec2,
+    left_n: Vec2,
+    ring_idx: Option<usize>,
+    rings: &[RingCycle],
+    atom_pos: &BTreeMap<AtomId, Vec2>,
+) -> f64 {
+    match bond.double_bond_offset {
+        DoubleBondOffset::Left => return 1.0,
+        DoubleBondOffset::Right => return -1.0,
+        DoubleBondOffset::Center => return 0.0,
+        DoubleBondOffset::Auto => {}
+    }
+    choose_ring_inward_sign_geometry(p0, p1, left_n, ring_idx, rings, atom_pos)
+}
+
+/// Offset sign for `BondOrder::Aromatic` dashed inner rails: always returns `+1.0` or `-1.0`
+/// (falling back to ring-inward geometry for `DoubleBondOffset::Center`) so the dashed rail
+/// never collapses onto the solid centerline.
+fn choose_aromatic_inward_sign(
+    bond: &SceneBond,
+    p0: Vec2,
+    p1: Vec2,
+    left_n: Vec2,
+    ring_idx: Option<usize>,
+    rings: &[RingCycle],
+    atom_pos: &BTreeMap<AtomId, Vec2>,
+) -> f64 {
+    match bond.double_bond_offset {
+        DoubleBondOffset::Left => 1.0,
+        DoubleBondOffset::Right => -1.0,
+        DoubleBondOffset::Auto | DoubleBondOffset::Center => {
+            choose_ring_inward_sign_geometry(p0, p1, left_n, ring_idx, rings, atom_pos)
+        }
+    }
 }
 
 struct PlacedAtomLabel<'a> {
@@ -1344,7 +1400,21 @@ fn build_bond_obstacles_and_rail_anchors(
                 segments.push((b.begin, b.end, p0, p1, bold_w * 0.5));
             }
             BondStereo::Wavy => {
-                segments.push((b.begin, b.end, p0, p1, bold_w * 0.55 + eff_plain_w * 0.5));
+                if b.order == BondOrder::Double {
+                    let half_n = left_n.scale(dbl_sep * 0.5);
+                    let a0 = p0.add(half_n);
+                    let a1 = p1.sub(half_n);
+                    let b0 = p0.sub(half_n);
+                    let b1 = p1.add(half_n);
+                    segments.push((b.begin, b.end, a0, a1, eff_plain_w * 0.5));
+                    segments.push((b.begin, b.end, b0, b1, eff_plain_w * 0.5));
+                    rail_anchors.entry(b.begin).or_default().push(a0);
+                    rail_anchors.entry(b.begin).or_default().push(b0);
+                    rail_anchors.entry(b.end).or_default().push(a1);
+                    rail_anchors.entry(b.end).or_default().push(b1);
+                } else {
+                    segments.push((b.begin, b.end, p0, p1, bold_w * 0.55 + eff_plain_w * 0.5));
+                }
             }
             BondStereo::Dashed => {
                 segments.push((b.begin, b.end, p0, p1, eff_plain_w * 0.5));
@@ -1391,7 +1461,7 @@ fn build_bond_obstacles_and_rail_anchors(
                 BondOrder::Aromatic => {
                     let ring_idx = bond_ring_map.get(&b.id).copied();
                     let side =
-                        choose_ring_inward_sign(b, p0, p1, left_n, ring_idx, rings, atom_pos);
+                        choose_aromatic_inward_sign(b, p0, p1, left_n, ring_idx, rings, atom_pos);
                     let off = left_n.scale(side * dbl_sep);
                     let a = p0.add(off);
                     let c = p1.add(off);
@@ -2054,9 +2124,15 @@ fn detect_crossing_blockers(
                         });
                         return;
                     }
-                    let side = choose_ring_inward_sign(
-                        front, fp0, fp1, left_n, ring_idx, rings, atom_pos,
-                    );
+                    let side = if front.order == BondOrder::Aromatic {
+                        choose_aromatic_inward_sign(
+                            front, fp0, fp1, left_n, ring_idx, rings, atom_pos,
+                        )
+                    } else {
+                        choose_ring_inward_sign(
+                            front, fp0, fp1, left_n, ring_idx, rings, atom_pos,
+                        )
+                    };
                     let off = left_n.scale(side * dbl_sep);
                     entry.push(CrossingBlocker {
                         p0: fp0,
@@ -3050,7 +3126,7 @@ fn emit_hashed_wedge(
         return;
     }
     let n = seg.normalized().left_normal();
-    let count = ((len / hash_step.max(0.8)).round() as usize).max(3);
+    let count = ((len / hash_step.max(0.8)).round() as usize).clamp(3, 512);
     for i in 0..=count {
         let t = (i as f64) / (count as f64);
         let center = s0.lerp(s1, t);
@@ -3082,7 +3158,7 @@ fn emit_wavy_bond(
         return;
     }
     let n = seg.normalized().left_normal();
-    let half_waves = ((len / 2.4).round() as usize).max(4);
+    let half_waves = ((len / 2.4).round() as usize).clamp(4, 512);
     let mut prev = s0;
     for i in 1..=half_waves {
         let t = (i as f64) / (half_waves as f64);
@@ -4939,4 +5015,125 @@ pub fn append_dative_bond_overlay(
 
     display.bounds = bounds.to_f32();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use chem_model::{
+        AtomId, BondId, BondOrder, BondStereo, DoubleBondOffset, JournalStyle, SceneAtom,
+        SceneBond, SceneGraph, load_styles_dir,
+    };
+
+    fn acs_style() -> JournalStyle {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let styles = load_styles_dir(&root.join("styles")).expect("load styles");
+        styles["acs_journal_14_4pt"].clone()
+    }
+
+    #[test]
+    fn wavy_double_bond_emits_crossed_x_lines_while_single_stays_wavy() {
+        let style = acs_style();
+        let mut fonts = FontRegistry::new();
+
+        // 1. Double bond with `BondStereo::Wavy` emits exactly 2 crossing lines (IUPAC crossed double bond).
+        let mut g_dbl = SceneGraph::new(&style.id);
+        g_dbl.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        g_dbl.atoms.push(SceneAtom::new(AtomId(2), "C", 14.4, 0.0));
+        let mut b_dbl = SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Double);
+        b_dbl.stereo = BondStereo::Wavy;
+        g_dbl.bonds.push(b_dbl);
+
+        let d_dbl = compile_scene(&g_dbl, &style, &mut fonts, LayoutOptions::default())
+            .expect("compile crossed double bond");
+        assert_eq!(
+            d_dbl.lines.len(),
+            2,
+            "crossed double bond must emit exactly 2 crossing lines, got {}",
+            d_dbl.lines.len()
+        );
+        // The two lines must cross from opposite y-offsets (+half_n -> -half_n and -half_n -> +half_n).
+        let l0 = &d_dbl.lines[0];
+        let l1 = &d_dbl.lines[1];
+        assert!((l0.y1 + l0.y2).abs() < 1e-3 && (l0.y1 - l0.y2).abs() > 0.5);
+        assert!((l1.y1 + l1.y2).abs() < 1e-3 && (l1.y1 - l1.y2).abs() > 0.5);
+        assert!(l0.y1 * l1.y1 < 0.0, "crossed rails must start on opposite sides");
+        assert!(l0.y1 * l0.y2 < 0.0, "each crossed rail must cross the bond axis");
+
+        // 2. Single bond with `BondStereo::Wavy` still uses multi-segment `emit_wavy_bond`.
+        let mut g_sgl = SceneGraph::new(&style.id);
+        g_sgl.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        g_sgl.atoms.push(SceneAtom::new(AtomId(2), "C", 14.4, 0.0));
+        let mut b_sgl = SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single);
+        b_sgl.stereo = BondStereo::Wavy;
+        g_sgl.bonds.push(b_sgl);
+
+        let d_sgl = compile_scene(&g_sgl, &style, &mut fonts, LayoutOptions::default())
+            .expect("compile single wavy bond");
+        assert!(
+            d_sgl.lines.len() >= 4,
+            "single wavy bond must emit >= 4 wave segments, got {}",
+            d_sgl.lines.len()
+        );
+    }
+
+    #[test]
+    fn hashed_wedge_and_wavy_bond_clamp_segment_counts_on_huge_lengths() {
+        let mut hashed_lines = Vec::new();
+        emit_hashed_wedge(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100_000.0, 0.0),
+            0.6,
+            2.4,
+            1.2,
+            &[],
+            &[],
+            &mut hashed_lines,
+        );
+        assert!(
+            hashed_lines.len() <= 513,
+            "hashed wedge bars must be clamped to <= 513 (0..=512), got {}",
+            hashed_lines.len()
+        );
+
+        let mut wavy_lines = Vec::new();
+        emit_wavy_bond(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100_000.0, 0.0),
+            0.6,
+            1.2,
+            &[],
+            &mut wavy_lines,
+        );
+        assert!(
+            wavy_lines.len() <= 512,
+            "wavy bond segments must be clamped to <= 512, got {}",
+            wavy_lines.len()
+        );
+    }
+
+    #[test]
+    fn aromatic_bond_with_center_offset_keeps_dashed_rail_separated_from_centerline() {
+        let style = acs_style();
+        let mut fonts = FontRegistry::new();
+        let mut g = SceneGraph::new(&style.id);
+        g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        g.atoms.push(SceneAtom::new(AtomId(2), "C", 14.4, 0.0));
+        let mut b = SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Aromatic);
+        b.double_bond_offset = DoubleBondOffset::Center;
+        g.bonds.push(b);
+
+        let d = compile_scene(&g, &style, &mut fonts, LayoutOptions::default())
+            .expect("compile aromatic bond with Center offset");
+        let solid = d.lines.iter().find(|l| !l.dashed).expect("solid centerline");
+        let dashed = d.lines.iter().find(|l| l.dashed).expect("dashed inner rail");
+        assert!(
+            (dashed.y1 - solid.y1).abs() > 0.5,
+            "dashed aromatic rail (y={}) must not overlap solid centerline (y={})",
+            dashed.y1,
+            solid.y1
+        );
+    }
 }

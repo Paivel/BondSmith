@@ -132,6 +132,9 @@ pub fn apply_apodization(fid: &mut [Complex64], sw_hz: f64, window: Apodization)
                 return;
             }
             let rate = -PI * lb_hz * dt;
+            if !rate.is_finite() {
+                return;
+            }
             for (i, z) in fid.iter_mut().enumerate() {
                 *z *= (rate * i as f64).clamp(-700.0, 700.0).exp();
             }
@@ -332,6 +335,20 @@ mod tests {
         // Extreme negative lb_hz in Em must clamp exponent rather than overflowing to Inf * 0.0 = NaN.
         let mut fid = orig;
         apply_apodization(&mut fid, 1.0, Apodization::Em { lb_hz: -1000.0 });
+        assert!(fid.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
+    }
+
+    #[test]
+    fn bh3_p1_4_em_overflow_rate_does_not_poison_fid_with_nan() {
+        let orig = vec![
+            Complex64::new(3.0, -1.5),
+            Complex64::new(1.0, 2.0),
+            Complex64::new(0.5, -0.25),
+        ];
+        let mut fid = orig.clone();
+        // rate = -PI * 1e308 * (1 / 1e-10) = -inf; previously rate * 0.0 produced NaN at index 0.
+        apply_apodization(&mut fid, 1e-10, Apodization::Em { lb_hz: 1e308 });
+        assert_eq!(fid, orig);
         assert!(fid.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
     }
 }

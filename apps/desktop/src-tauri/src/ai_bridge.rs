@@ -140,7 +140,6 @@ pub fn apply_settings_update(
     req: &AiSaveSettingsRequest,
 ) -> Result<(), String> {
     let model = non_empty(req.model.as_ref());
-    let base_url = non_empty(req.base_url.as_ref());
     match req.provider {
         ProviderKind::AnthropicApi => {
             let validated_model = model.as_deref().map(validate_model_name).transpose()?;
@@ -163,8 +162,10 @@ pub fn apply_settings_update(
             if let Some(m) = validated_model {
                 settings.openai_model = m;
             }
-            settings.openai_base_url =
-                base_url.unwrap_or_else(|| AiSettings::default().openai_base_url);
+            if let Some(raw_url) = req.base_url.as_ref() {
+                settings.openai_base_url = non_empty(Some(raw_url))
+                    .unwrap_or_else(|| AiSettings::default().openai_base_url);
+            }
             settings.openai_api_key = next_key(
                 settings.openai_api_key.take(),
                 req.api_key.as_ref(),
@@ -192,8 +193,10 @@ pub fn apply_settings_update(
             if let Some(m) = validated_model {
                 settings.ollama_model = m;
             }
-            settings.ollama_base_url =
-                base_url.unwrap_or_else(|| AiSettings::default().ollama_base_url);
+            if let Some(raw_url) = req.base_url.as_ref() {
+                settings.ollama_base_url = non_empty(Some(raw_url))
+                    .unwrap_or_else(|| AiSettings::default().ollama_base_url);
+            }
         }
         ProviderKind::ClaudeCli => {
             let validated = resolve_cli_model_override(model)?;
@@ -676,14 +679,15 @@ pub async fn ai_chat_stream(
                         json!({ "request_id": id_emit, "kind": "tool_start", "name": name }),
                     );
                 }
-                StreamEvent::ToolFinish { name, summary } => {
+                StreamEvent::ToolFinish { name, summary, ok } => {
                     let _ = app_emit.emit(
                         AI_STREAM_EVENT,
                         json!({
                             "request_id": id_emit,
                             "kind": "tool_finish",
                             "name": name,
-                            "summary": summary
+                            "summary": summary,
+                            "ok": ok
                         }),
                     );
                 }
@@ -911,20 +915,25 @@ pub fn discover_mcp_command(settings_override: Option<&str>) -> (String, Vec<Str
     if found {
         return (bin, Vec::new(), true);
     }
-    let running_in_appimage = std::env::var_os("APPIMAGE").is_some();
-    if let Ok(exe) = std::env::current_exe() {
-        let exe = exe.canonicalize().unwrap_or(exe);
-        let in_deps = exe
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("deps");
-        if !running_in_appimage && !is_ephemeral_appimage_mount(&exe) && !in_deps && exe.is_file() {
-            return (
-                exe.to_string_lossy().into_owned(),
-                vec!["--mcp".to_owned()],
-                true,
-            );
+    // Windows release builds use `windows_subsystem = "windows"`, which detaches stdio from
+    // `bondsmith-desktop.exe`; never fall back to running it with `--mcp` there.
+    #[cfg(not(all(windows, not(debug_assertions))))]
+    {
+        let running_in_appimage = std::env::var_os("APPIMAGE").is_some();
+        if let Ok(exe) = std::env::current_exe() {
+            let exe = exe.canonicalize().unwrap_or(exe);
+            let in_deps = exe
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("deps");
+            if !running_in_appimage && !is_ephemeral_appimage_mount(&exe) && !in_deps && exe.is_file() {
+                return (
+                    exe.to_string_lossy().into_owned(),
+                    vec!["--mcp".to_owned()],
+                    true,
+                );
+            }
         }
     }
     (bin, Vec::new(), false)
@@ -968,7 +977,7 @@ pub struct McpHubInfo {
     pub snippets: Vec<McpClientSnippet>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mcp_get_hub_info(state: State<'_, DesktopState>) -> Result<McpHubInfo, String> {
     let (settings, _) = load_settings_or_default();
     let (binary_path, binary_args, binary_found) =
@@ -1069,7 +1078,7 @@ pub struct McpInstallRequest {
     pub client_id: McpClientKind,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mcp_install_client_config(req: McpInstallRequest) -> Result<McpInstallResult, String> {
     let path = client_config_path(req.client_id)?;
     let (settings, _) = load_settings_or_default();
@@ -1140,19 +1149,23 @@ pub fn mcp_toggle_live_bridge(
 /// Receives a validated pushed scene; returns a human-readable commit message.
 pub type SceneSink = Arc<dyn Fn(SceneGraph) -> Result<String, String> + Send + Sync>;
 
-/// Type aliases for authenticated read closures backing `GET /api/{study,scene,selection,nmr}`.
+/// Type aliases for authenticated read/study closures backing `GET /api/{study,scene,selection,nmr}`
+/// and `POST /api/study/active-compound`.
 pub type StudyReader = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 pub type SceneReader = Arc<dyn Fn() -> Result<SceneGraph, String> + Send + Sync>;
 pub type SelectionReader = Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
 pub type NmrReader = Arc<dyn Fn() -> Result<Option<LiveNmrSnapshot>, String> + Send + Sync>;
+pub type CompoundSelector = Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>;
 
-/// Authenticated read handlers backing `GET /api/{study,scene,selection,nmr}`.
+/// Authenticated handlers backing `GET /api/{study,scene,selection,nmr}` and
+/// `POST /api/study/active-compound`.
 #[derive(Clone, Default)]
 pub struct LiveBridgeReadHandlers {
     pub get_study: Option<StudyReader>,
     pub get_scene: Option<SceneReader>,
     pub get_selection: Option<SelectionReader>,
     pub get_nmr: Option<NmrReader>,
+    pub select_compound: Option<CompoundSelector>,
 }
 
 /// Production read handlers querying live `DesktopState`.
@@ -1160,7 +1173,8 @@ fn app_read_handlers(app: AppHandle) -> LiveBridgeReadHandlers {
     let app_study = app.clone();
     let app_scene = app.clone();
     let app_sel = app.clone();
-    let app_nmr = app;
+    let app_nmr = app.clone();
+    let app_select = app;
     LiveBridgeReadHandlers {
         get_study: Some(Arc::new(move || {
             let state = app_study.state::<DesktopState>();
@@ -1196,6 +1210,31 @@ fn app_read_handlers(app: AppHandle) -> LiveBridgeReadHandlers {
                 .lock()
                 .map_err(|_| "engine lock poisoned".to_owned())?;
             Ok(engine.live_nmr_snapshot())
+        })),
+        select_compound: Some(Arc::new(move |compound_id: &str| {
+            let study_state = {
+                let state = app_select.state::<DesktopState>();
+                let mut engine = state
+                    .engine
+                    .lock()
+                    .map_err(|_| "engine lock poisoned".to_owned())?;
+                engine.select_compound(compound_id)?
+            };
+            let _ = app_select.emit(
+                SCENE_UPDATED_EVENT,
+                json!({
+                    "source": "mcp_live_bridge",
+                    "active_compound_id": study_state.active_id,
+                    "message": study_state.message,
+                }),
+            );
+            Ok(json!({
+                "ok": true,
+                "active_compound_id": study_state.active_id,
+                "compound_id": study_state.active_id,
+                "label": study_state.properties.label,
+                "message": study_state.message,
+            }))
         })),
     }
 }
@@ -1635,6 +1674,37 @@ fn finish(mut stream: TcpStream) {
     }
 }
 
+fn read_request_body(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    deadline: Instant,
+    max_bytes: usize,
+    too_large_msg: &'static str,
+) -> Result<Vec<u8>, (u16, &'static str)> {
+    let Some(len) = req
+        .header("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return Err((411, "Content-Length required"));
+    };
+    if len > max_bytes {
+        return Err((413, too_large_msg));
+    }
+    let mut body = req.body_start.clone();
+    body.truncate(len);
+    let mut chunk = [0u8; 16 * 1024];
+    while body.len() < len {
+        set_remaining_read_timeout(stream, deadline)?;
+        let want = (len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => return Err((400, "body shorter than Content-Length")),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err((408, "request timeout")),
+        }
+    }
+    Ok(body)
+}
+
 fn route(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -1723,30 +1793,49 @@ fn route(
             },
             None => (503, error_body("nmr reader unavailable")),
         },
-        ("POST", "/api/scene") => {
-            let Some(len) = req
-                .header("content-length")
-                .and_then(|v| v.parse::<usize>().ok())
-            else {
-                return (411, error_body("Content-Length required"));
+        ("POST", "/api/study/active-compound") => {
+            let Some(selector) = &readers.select_compound else {
+                return (503, error_body("compound selector unavailable"));
             };
-            if len > MAX_BODY_BYTES {
-                return (413, error_body("scene body exceeds 8 MiB"));
+            let body = match read_request_body(
+                stream,
+                req,
+                deadline,
+                64 * 1024,
+                "active-compound body exceeds 64 KiB",
+            ) {
+                Ok(b) => b,
+                Err((status, msg)) => return (status, error_body(msg)),
+            };
+            let payload: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return (400, error_body(&format!("invalid JSON: {e}"))),
+            };
+            let Some(compound_id) = payload
+                .get("compound_id")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return (400, error_body("missing non-empty `compound_id` field"));
+            };
+            match selector(compound_id) {
+                Ok(resp) => (200, resp.to_string()),
+                Err(e) => (404, error_body(&e)),
             }
-            let mut body = req.body_start.clone();
-            body.truncate(len);
-            let mut chunk = [0u8; 16 * 1024];
-            while body.len() < len {
-                if let Err((status, msg)) = set_remaining_read_timeout(stream, deadline) {
-                    return (status, error_body(msg));
-                }
-                let want = (len - body.len()).min(chunk.len());
-                match stream.read(&mut chunk[..want]) {
-                    Ok(0) => return (400, error_body("body shorter than Content-Length")),
-                    Ok(n) => body.extend_from_slice(&chunk[..n]),
-                    Err(_) => return (408, error_body("request timeout")),
-                }
-            }
+        }
+        ("POST", "/api/scene") => {
+            let body = match read_request_body(
+                stream,
+                req,
+                deadline,
+                MAX_BODY_BYTES,
+                "scene body exceeds 8 MiB",
+            ) {
+                Ok(b) => b,
+                Err((status, msg)) => return (status, error_body(msg)),
+            };
             let scene = match parse_scene_body(&body) {
                 Ok(s) => s,
                 Err(e) => return (400, error_body(&e)),
@@ -1761,7 +1850,12 @@ fn route(
         }
         (
             _,
-            "/health" | "/api/study" | "/api/scene" | "/api/selection" | "/api/nmr",
+            "/health"
+            | "/api/study"
+            | "/api/study/active-compound"
+            | "/api/scene"
+            | "/api/selection"
+            | "/api/nmr",
         ) => (405, error_body("method not allowed")),
         _ => (404, error_body("not found")),
     }
@@ -2061,6 +2155,7 @@ mod tests {
         let e_scene = Arc::clone(&engine);
         let sel_read = Arc::clone(&selection);
         let e_nmr = Arc::clone(&engine);
+        let e_select = Arc::clone(&engine);
         let readers = LiveBridgeReadHandlers {
             get_study: Some(Arc::new(move || {
                 let e = e_study.lock().map_err(|_| "poisoned".to_owned())?;
@@ -2077,6 +2172,17 @@ mod tests {
             get_nmr: Some(Arc::new(move || {
                 let e = e_nmr.lock().map_err(|_| "poisoned".to_owned())?;
                 Ok(e.live_nmr_snapshot())
+            })),
+            select_compound: Some(Arc::new(move |compound_id: &str| {
+                let mut e = e_select.lock().map_err(|_| "poisoned".to_owned())?;
+                let st = e.select_compound(compound_id)?;
+                Ok(json!({
+                    "ok": true,
+                    "active_compound_id": st.active_id,
+                    "compound_id": st.active_id,
+                    "label": st.properties.label,
+                    "message": st.message,
+                }))
             })),
         };
 
@@ -2122,6 +2228,28 @@ mod tests {
 
         let sel = bondsmith_ai::fetch_live_selection(&info).expect("fetch_live_selection");
         assert_eq!(sel, vec!["a_1".to_owned(), "b_1".to_owned()]);
+
+        // Add a second compound and verify POST /api/study/active-compound switches active_id.
+        let second_id = {
+            let mut e = engine.lock().unwrap();
+            let st = e.new_compound();
+            let id2 = st.active_id.clone();
+            e.select_compound("cmpd_001").unwrap();
+            id2
+        };
+        let switched = bondsmith_ai::tools::switch_live_compound(&info, &second_id)
+            .expect("POST /api/study/active-compound");
+        assert_eq!(switched["ok"], true);
+        assert_eq!(switched["active_compound_id"], second_id);
+        assert_eq!(engine.lock().unwrap().active_compound_id(), second_id);
+        let back = bondsmith_ai::tools::switch_live_compound(&info, "cmpd_001")
+            .expect("switch back to cmpd_001");
+        assert_eq!(back["active_compound_id"], "cmpd_001");
+        assert_eq!(engine.lock().unwrap().active_compound_id(), "cmpd_001");
+        assert!(
+            bondsmith_ai::tools::switch_live_compound(&info, "does_not_exist").is_err(),
+            "unknown compound_id must return error"
+        );
 
         // Push a pentavalent carbon, validate, and verify GET /api/study exposes live warnings.
         if chem_rdkit_bridge::bridge().is_ok() {
@@ -2339,12 +2467,70 @@ mod tests {
             "in-app AI ToolContext must bind allowed_workspace_root"
         );
 
-        // 2. apply_settings_update preserves custom proxy base_url when base_url is None.
+        // 2. apply_settings_update preserves custom proxy base_url when base_url is None
+        //    across all 4 API providers, and resets to default when explicitly Some("").
         let mut s = AiSettings {
             anthropic_base_url: Some("https://proxy.lab.internal/anthropic".to_owned()),
             gemini_base_url: Some("https://proxy.lab.internal/gemini".to_owned()),
+            openai_base_url: "https://proxy.lab.internal/v1".to_owned(),
+            ollama_base_url: "http://10.0.0.8:11434".to_owned(),
             ..AiSettings::default()
         };
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::OpenAiCompatibleApi,
+                model: Some("gpt-5.4-mini".to_owned()),
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+            },
+        )
+        .expect("apply openai api update");
+        assert_eq!(
+            s.openai_base_url, "https://proxy.lab.internal/v1",
+            "base_url: None must preserve existing openai_base_url"
+        );
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::OpenAiCompatibleApi,
+                model: None,
+                base_url: Some(String::new()),
+                api_key: None,
+                clear_api_key: false,
+            },
+        )
+        .expect("reset openai base_url on empty string");
+        assert_eq!(s.openai_base_url, AiSettings::default().openai_base_url);
+
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::OllamaLocal,
+                model: Some("qwen2.5:14b".to_owned()),
+                base_url: None,
+                api_key: None,
+                clear_api_key: false,
+            },
+        )
+        .expect("apply ollama update");
+        assert_eq!(
+            s.ollama_base_url, "http://10.0.0.8:11434",
+            "base_url: None must preserve existing ollama_base_url"
+        );
+        apply_settings_update(
+            &mut s,
+            &AiSaveSettingsRequest {
+                provider: ProviderKind::OllamaLocal,
+                model: None,
+                base_url: Some(String::new()),
+                api_key: None,
+                clear_api_key: false,
+            },
+        )
+        .expect("reset ollama base_url on empty string");
+        assert_eq!(s.ollama_base_url, AiSettings::default().ollama_base_url);
         apply_settings_update(
             &mut s,
             &AiSaveSettingsRequest {
@@ -2612,5 +2798,61 @@ mod tests {
                 "expected invalid model `{invalid}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn bh6_p1_5_apply_settings_update_preserves_all_four_provider_base_urls_on_none() {
+        let mut s = AiSettings {
+            anthropic_base_url: Some("https://proxy.lab.internal/anthropic".to_owned()),
+            openai_base_url: "https://proxy.lab.internal/openai/v1".to_owned(),
+            gemini_base_url: Some("https://proxy.lab.internal/gemini".to_owned()),
+            ollama_base_url: "http://10.0.0.5:11434".to_owned(),
+            ..AiSettings::default()
+        };
+        for provider in [
+            ProviderKind::AnthropicApi,
+            ProviderKind::OpenAiCompatibleApi,
+            ProviderKind::GeminiApi,
+            ProviderKind::OllamaLocal,
+        ] {
+            apply_settings_update(
+                &mut s,
+                &AiSaveSettingsRequest {
+                    provider,
+                    model: None,
+                    base_url: None,
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .expect("preserve custom base_url on None");
+        }
+        assert_eq!(
+            s.anthropic_base_url.as_deref(),
+            Some("https://proxy.lab.internal/anthropic")
+        );
+        assert_eq!(s.openai_base_url, "https://proxy.lab.internal/openai/v1");
+        assert_eq!(
+            s.gemini_base_url.as_deref(),
+            Some("https://proxy.lab.internal/gemini")
+        );
+        assert_eq!(s.ollama_base_url, "http://10.0.0.5:11434");
+
+        // Explicit Some("") resets OpenAI / Ollama back to defaults.
+        for provider in [ProviderKind::OpenAiCompatibleApi, ProviderKind::OllamaLocal] {
+            apply_settings_update(
+                &mut s,
+                &AiSaveSettingsRequest {
+                    provider,
+                    model: None,
+                    base_url: Some(String::new()),
+                    api_key: None,
+                    clear_api_key: false,
+                },
+            )
+            .expect("explicit reset base_url");
+        }
+        assert_eq!(s.openai_base_url, AiSettings::default().openai_base_url);
+        assert_eq!(s.ollama_base_url, AiSettings::default().ollama_base_url);
     }
 }

@@ -1,7 +1,8 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   msAnalyzeChiralCertified,
   msAnalyzePdaHomogeneity,
+  pickMzmlPath,
   type ChiralCertifiedResultDto,
   type ChiralPeakSplitModeDto,
   type PdaHomogeneityResultDto,
@@ -14,6 +15,7 @@ export interface ChiralPdaPanelProps {
   readonly defaultWindowStartMin?: number;
   readonly defaultWindowEndMin?: number;
   readonly onChiralResult?: (result: ChiralCertifiedResultDto) => void;
+  readonly onPickRacemateMzml?: () => Promise<string | null>;
 }
 
 const CONVENTIONS: readonly {
@@ -57,9 +59,12 @@ export const ChiralPdaPanel: React.FC<ChiralPdaPanelProps> = ({
   defaultWindowStartMin = 4.0,
   defaultWindowEndMin = 4.6,
   onChiralResult,
+  onPickRacemateMzml,
 }) => {
   const [convention, setConvention] = useState<PharmacopeiaConventionDto>("usp621_harmonized");
   const [splitMode, setSplitMode] = useState<ChiralPeakSplitModeDto>("auto");
+  const [racemateMzmlPath, setRacemateMzmlPath] = useState<string | null>(null);
+  const [pickingRacemate, setPickingRacemate] = useState(false);
   const [chiralBusy, setChiralBusy] = useState(false);
   const [chiralRes, setChiralRes] = useState<ChiralCertifiedResultDto | null>(null);
   const [chiralErr, setChiralErr] = useState<string | null>(null);
@@ -70,14 +75,46 @@ export const ChiralPdaPanel: React.FC<ChiralPdaPanelProps> = ({
   const [pdaRes, setPdaRes] = useState<PdaHomogeneityResultDto | null>(null);
   const [pdaErr, setPdaErr] = useState<string | null>(null);
 
+  const hasActiveMzml = Boolean(activeMzmlName && activeMzmlName.trim().length > 0);
+
+  useEffect(() => {
+    setChiralRes(null);
+    setChiralErr(null);
+    setPdaRes(null);
+    setPdaErr(null);
+    setRacemateMzmlPath(null);
+    setWinStart(defaultWindowStartMin.toFixed(2));
+    setWinEnd(defaultWindowEndMin.toFixed(2));
+  }, [activeMzmlName, defaultWindowStartMin, defaultWindowEndMin]);
+
+  const handlePickRacemate = useCallback(async () => {
+    if (pickingRacemate || chiralBusy) return;
+    setPickingRacemate(true);
+    setChiralErr(null);
+    try {
+      const picker = onPickRacemateMzml ?? pickMzmlPath;
+      const picked = await picker();
+      if (picked) setRacemateMzmlPath(picked);
+    } catch (err) {
+      setChiralErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickingRacemate(false);
+    }
+  }, [chiralBusy, onPickRacemateMzml, pickingRacemate]);
+
   const runChiral = useCallback(
     async (nextConv = convention, nextSplit = splitMode) => {
+      if (!hasActiveMzml) {
+        setChiralErr("Load an LC-MS / UV-DAD .mzML run first.");
+        return;
+      }
       setChiralBusy(true);
       setChiralErr(null);
       try {
         const res = await msAnalyzeChiralCertified({
           convention: nextConv,
           split_mode: nextSplit,
+          racemate_mzml_path: racemateMzmlPath || undefined,
           min_resolution_rs: 1.5,
           max_racemate_ee_pct: 2.0,
         });
@@ -89,10 +126,14 @@ export const ChiralPdaPanel: React.FC<ChiralPdaPanelProps> = ({
         setChiralBusy(false);
       }
     },
-    [convention, onChiralResult, splitMode],
+    [convention, hasActiveMzml, onChiralResult, racemateMzmlPath, splitMode],
   );
 
   const runPda = useCallback(async () => {
+    if (!hasActiveMzml) {
+      setPdaErr("Load a 3D PDA .mzML run first.");
+      return;
+    }
     const start = Number(winStart);
     const end = Number(winEnd);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
@@ -112,20 +153,60 @@ export const ChiralPdaPanel: React.FC<ChiralPdaPanelProps> = ({
     } finally {
       setPdaBusy(false);
     }
-  }, [winEnd, winStart]);
+  }, [hasActiveMzml, winEnd, winStart]);
 
   const activeConvObj = CONVENTIONS.find((c) => c.id === convention) ?? CONVENTIONS[0]!;
+  const racemateBaseName = racemateMzmlPath
+    ? racemateMzmlPath.split(/[/\\]/).pop() || racemateMzmlPath
+    : null;
 
   return (
     <div className="bs-spec-subcard" style={{ marginTop: 7, display: "flex", flexDirection: "column", gap: 8 }}>
-      {activeMzmlName && (
+      {hasActiveMzml ? (
         <div className="bs-spec-row" style={{ fontSize: 10 }}>
           <span className="muted">Active LC-MS / DAD</span>
-          <span className="mono" title={activeMzmlName}>
-            {activeMzmlName.length > 22 ? `${activeMzmlName.slice(0, 21)}…` : activeMzmlName}
+          <span className="mono" title={activeMzmlName ?? undefined}>
+            {activeMzmlName!.length > 22 ? `${activeMzmlName!.slice(0, 21)}…` : activeMzmlName}
           </span>
         </div>
+      ) : (
+        <div className="muted" style={{ fontSize: 10, lineHeight: 1.35 }}>
+          Load an LC-MS / UV-DAD <code>.mzML</code> run to enable Chiral %ee and 3D PDA analysis.
+        </div>
       )}
+
+      {/* Optional Paired Racemate .mzML Picker */}
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <span className="bs-spec-label">Paired Racemate .mzML (Optional)</span>
+        <div className="bs-spec-row" style={{ gap: 5 }}>
+          <button
+            type="button"
+            className="secondary-btn"
+            style={{ fontSize: 10, padding: "3px 7px", flex: 1 }}
+            disabled={!hasActiveMzml || pickingRacemate || chiralBusy}
+            onClick={() => void handlePickRacemate()}
+            title="Select a paired racemate .mzML chromatogram for USP/Ph. Eur. certification"
+          >
+            {pickingRacemate
+              ? "Selecting…"
+              : racemateBaseName
+                ? `Racemate: ${racemateBaseName.length > 16 ? `${racemateBaseName.slice(0, 15)}…` : racemateBaseName}`
+                : "Choose Racemate .mzML…"}
+          </button>
+          {racemateMzmlPath && (
+            <button
+              type="button"
+              className="secondary-btn"
+              style={{ fontSize: 10, padding: "3px 6px" }}
+              disabled={chiralBusy}
+              onClick={() => setRacemateMzmlPath(null)}
+              title="Clear paired racemate .mzML"
+            >
+              ×
+            </button>
+          )}
+        </div>
+      </div>
 
       {/* Pharmacopeia Method Convention Pill */}
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -180,7 +261,8 @@ export const ChiralPdaPanel: React.FC<ChiralPdaPanelProps> = ({
       <button
         type="button"
         className="primary-btn wide"
-        disabled={chiralBusy}
+        disabled={!hasActiveMzml || chiralBusy}
+        title={!hasActiveMzml ? "Load an LC-MS / UV-DAD .mzML run first" : undefined}
         onClick={() => void runChiral()}
       >
         {chiralBusy ? "Evaluating Chiral %ee…" : "Analyze Certified Chiral %ee"}
@@ -287,7 +369,8 @@ export const ChiralPdaPanel: React.FC<ChiralPdaPanelProps> = ({
           <button
             type="button"
             className="secondary-btn wide"
-            disabled={pdaBusy}
+            disabled={!hasActiveMzml || pdaBusy}
+            title={!hasActiveMzml ? "Load a 3D PDA .mzML run first" : undefined}
             onClick={() => void runPda()}
           >
             {pdaBusy ? "Checking PDA Matrix…" : "Check PDA Spectral Homogeneity"}

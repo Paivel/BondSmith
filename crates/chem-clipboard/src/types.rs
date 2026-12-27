@@ -341,7 +341,25 @@ pub fn validate_cdxml_str(xml: &str) -> Result<(), ClipboardError> {
         ));
     }
     let rest = &trimmed[after_name..];
-    let Some(open_close_rel) = rest.find('>') else {
+    let rest_bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut open_close_rel = None;
+    while i < rest_bytes.len() {
+        let b = rest_bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            open_close_rel = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(open_close_rel) = open_close_rel else {
         return Err(ClipboardError::InvalidPayload(
             "cdxml `<CDXML` opening tag is truncated".to_owned(),
         ));
@@ -358,13 +376,11 @@ pub fn validate_cdxml_str(xml: &str) -> Result<(), ClipboardError> {
 /// Returns `true` when `text` looks like an MDL CTfile MOL (`V2000` / `V3000`) or SDF record.
 #[must_use]
 pub fn is_mol_or_sdf_text(text: &str) -> bool {
-    let trimmed = text.trim_matches('\0');
-    if trimmed.trim().is_empty() || trimmed.len() > MAX_CHEM_TEXT_BYTES {
+    let trimmed = text.trim_end_matches('\0');
+    if trimmed.contains('\0') || trimmed.trim().is_empty() || trimmed.len() > MAX_CHEM_TEXT_BYTES {
         return false;
     }
-    let has_end = trimmed.contains("M  END");
-    let has_version = trimmed.contains("V2000") || trimmed.contains("V3000");
-    has_end && (has_version || trimmed.lines().count() >= 4)
+    trimmed.lines().count() >= 4 && trimmed.lines().any(|l| l.trim_end() == "M  END")
 }
 
 /// Decodes either plain UTF-8 MOL/SDF bytes or Windows binary length-prefixed `MDLCT` records into
@@ -375,7 +391,8 @@ pub(crate) fn decode_mdlct_or_mol_bytes(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let trimmed = trim_trailing_nul_bytes(bytes);
-    if let Ok(text) = std::str::from_utf8(trimmed)
+    if trimmed.contains(&b'\n')
+        && let Ok(text) = std::str::from_utf8(trimmed)
         && is_mol_or_sdf_text(text)
     {
         return Some(text.to_owned());
@@ -384,14 +401,14 @@ pub(crate) fn decode_mdlct_or_mol_bytes(bytes: &[u8]) -> Option<String> {
     // Fallback for Windows `MDLCT` clipboard format: sequence of `(u8 line_len, line_bytes...)`.
     let mut pos = 0usize;
     let mut lines: Vec<&str> = Vec::new();
-    while pos < trimmed.len() {
-        let line_len = usize::from(trimmed[pos]);
+    while pos < bytes.len() {
+        let line_len = usize::from(bytes[pos]);
         pos += 1;
         let end = pos.checked_add(line_len)?;
-        if end > trimmed.len() {
+        if end > bytes.len() {
             return None;
         }
-        let line = std::str::from_utf8(&trimmed[pos..end]).ok()?;
+        let line = std::str::from_utf8(&bytes[pos..end]).ok()?;
         lines.push(line);
         pos = end;
         if line.trim_end() == "M  END" {
@@ -1493,5 +1510,59 @@ mod tests {
         );
         assert!(!cleared_empty);
         assert!(!queried);
+    }
+
+    #[test]
+    fn bh2_p0_3_mdlct_binary_decodes_cleanly_and_mol_validator_rejects_nul_or_short_text() {
+        // Single-line text with V2000 + M  END must be rejected by is_mol_or_sdf_text.
+        assert!(!is_mol_or_sdf_text("V2000 M  END"));
+        // Embedded NUL inside text must be rejected.
+        assert!(!is_mol_or_sdf_text("line1\nline2\0\nline3\n  0  0  0  0  0  0            999 V2000\nM  END\n"));
+        // Leading NUL must be rejected.
+        assert!(!is_mol_or_sdf_text("\0line1\nline2\nline3\n  0  0  0  0  0  0            999 V2000\nM  END\n"));
+        // M  END embedded mid-line (not as its own line) must be rejected.
+        assert!(!is_mol_or_sdf_text("a\nb\nc\nV2000 M  END\n"));
+
+        // Windows length-prefixed MDLCT record with empty title & comment lines (0x00 length bytes).
+        let mdlct_lines = [
+            "",
+            "  BondSmith",
+            "",
+            "  1  0  0  0  0  0            999 V2000",
+            "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0",
+            "M  END",
+        ];
+        let mut mdlct = Vec::new();
+        for line in mdlct_lines {
+            mdlct.push(line.len() as u8);
+            mdlct.extend_from_slice(line.as_bytes());
+        }
+        // Append Win32 GlobalSize-style trailing zero padding.
+        mdlct.extend_from_slice(&[0u8; 4]);
+
+        let decoded = decode_mdlct_or_mol_bytes(&mdlct).expect("must decode binary MDLCT");
+        assert_eq!(decoded, mdlct_lines.join("\n"));
+        assert!(!decoded.contains('\0'));
+
+        // Valid plain-text MOL with trailing NUL still takes the plain-text path cleanly.
+        let mut plain = format!("{}\n", mdlct_lines.join("\n")).into_bytes();
+        plain.push(0);
+        let decoded_plain = decode_mdlct_or_mol_bytes(&plain).expect("must decode plain MOL");
+        assert!(decoded_plain.contains("M  END"));
+        assert!(decoded_plain.lines().count() >= 6);
+    }
+
+    #[test]
+    fn bh2_p2_3_validate_cdxml_ignores_slash_gt_inside_quoted_attributes() {
+        // Double-quoted `/>` inside attribute must not spoof self-closing tag.
+        assert!(validate_cdxml_str(r#"<CDXML note="a/>"><page id="1"/>"#).is_err());
+        // Single-quoted `/>` inside attribute must not spoof self-closing tag.
+        assert!(validate_cdxml_str("<CDXML note='a/>'><page id='1'/>").is_err());
+        // Properly closed document with `/>` inside attribute succeeds.
+        assert!(validate_cdxml_str(r#"<CDXML note="a/>"><page id="1"/></CDXML>"#).is_ok());
+        // Genuine self-closing CDXML with quoted `/>` inside attribute succeeds.
+        assert!(validate_cdxml_str(r#"<CDXML note="a/>"/>"#).is_ok());
+        // Unterminated quote inside opening tag fails.
+        assert!(validate_cdxml_str(r#"<CDXML note="unterminated></CDXML>"#).is_err());
     }
 }

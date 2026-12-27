@@ -123,6 +123,7 @@ const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+4": { scope: "Global", chord: "Mod+4", action: "mode.lookup", description: "Switch Mode: Open Lookup" },
   "Mod+5": { scope: "Global", chord: "Mod+5", action: "mode.ai", description: "Switch Mode: AI Copilot" },
   "Mod+K": { scope: "Global", chord: "Mod+K", action: "ui.command_palette", description: "Open Command Palette" },
+  "Shift+Mod+H": { scope: "Global", chord: "Shift+Mod+H", action: "ui.toggle_home", description: "Toggle Home / Task Launcher", keywords: "home launcher start welcome" },
   "Shift+Mod+I": { scope: "Global", chord: "Shift+Mod+I", action: "ui.toggle_ai", description: "AI Assistant & MCP Hub" },
   "Shift+Mod+P": { scope: "Global", chord: "Shift+Mod+P", action: "view.print_preview_lock", description: "Toggle Publication Print Preview Lock" },
   "Mod+\\": { scope: "Global", chord: "Mod+\\", action: "ui.toggle_inspector", description: "Toggle Inspector Panel" },
@@ -240,7 +241,7 @@ const DRAW_OPEN_SPACE_BINDINGS: Record<string, KeyBinding> = {
   "Mod+A": { scope: "DrawOpenSpace", chord: "Mod+A", action: "draw.select_all", description: "Select All" },
   Escape: { scope: "DrawOpenSpace", chord: "Escape", action: "draw.escape", description: "Clear Selection / Select Tool" },
   "Alt+Mod+Backspace": { scope: "DrawOpenSpace", chord: "Alt+Mod+Backspace", action: "structure.clear", description: "New Blank Canvas" },
-  "Shift+Mod+H": { scope: "DrawOpenSpace", chord: "Shift+Mod+H", action: "structure.flip_horizontal", description: "Flip Horizontal" },
+  "Alt+Shift+Mod+H": { scope: "DrawOpenSpace", chord: "Alt+Shift+Mod+H", action: "structure.flip_horizontal", description: "Flip Horizontal" },
   "Shift+Mod+V": { scope: "DrawOpenSpace", chord: "Shift+Mod+V", action: "structure.flip_vertical", description: "Flip Vertical" },
   "0": { scope: "DrawOpenSpace", chord: "0", action: "structure.insert_chair", description: "Insert Cyclohexane Chair", keywords: "chair cyclohexane conformer" },
   "Shift+F": { scope: "DrawOpenSpace", chord: "Shift+F", action: "structure.flip_chair_2d", description: "2D Cyclohexane Chair Flip", keywords: "chair flip ring invert conformer" },
@@ -377,6 +378,12 @@ export function dispatchKeyEvent(
       (chord === "Mod+C" || chord === "Mod+V" || chord === "Mod+Z" || chord === "Shift+Mod+Z")
     ) {
       return null;
+    }
+    if (chord === "Mod+C") {
+      if (ctx.mode === "lookup" || ctx.mode === "ai") return null;
+      if (typeof window !== "undefined" && (window.getSelection()?.toString().length ?? 0) > 0) {
+        return null;
+      }
     }
     return globalMatch;
   }

@@ -114,7 +114,23 @@ pub fn render_svg(
         // Legacy / hand-built DisplayScene fallback: flat paint-order layers.
         write_polygons_group(&mut svg, "backdrop-fills", &display.backdrop_polygons, ox, oy);
         write_lines_group(&mut svg, "backdrop-strokes", &display.backdrop_lines, ox, oy);
+        write_vector_paths_group(
+            &mut svg,
+            "backdrop-paths",
+            &display.vector_paths,
+            VectorPathLayer::Backdrop,
+            ox,
+            oy,
+        );
         write_lines_group(&mut svg, "bonds", &display.lines, ox, oy);
+        write_vector_paths_group(
+            &mut svg,
+            "front-paths",
+            &display.vector_paths,
+            VectorPathLayer::Front,
+            ox,
+            oy,
+        );
         write_polygons_group(&mut svg, "fills", &display.polygons, ox, oy);
 
         if options.outline_glyphs {
@@ -339,47 +355,39 @@ fn append_verbs_d(d: &mut String, verbs: &[PathVerb], ox: f32, oy: f32) {
     for &verb in verbs {
         match verb {
             PathVerb::MoveTo(p) => {
-                if !p[0].is_finite() || !p[1].is_finite() {
+                let (x, y) = (p[0] - ox, p[1] - oy);
+                if !x.is_finite() || !y.is_finite() {
                     continue;
                 }
-                let _ = write!(d, "M{:.2} {:.2}", p[0] - ox, p[1] - oy);
+                let _ = write!(d, "M{x:.2} {y:.2}");
             }
             PathVerb::LineTo(p) => {
-                if !p[0].is_finite() || !p[1].is_finite() {
+                let (x, y) = (p[0] - ox, p[1] - oy);
+                if !x.is_finite() || !y.is_finite() {
                     continue;
                 }
-                let _ = write!(d, "L{:.2} {:.2}", p[0] - ox, p[1] - oy);
+                let _ = write!(d, "L{x:.2} {y:.2}");
             }
             PathVerb::QuadTo(c, p) => {
-                if ![c[0], c[1], p[0], p[1]].iter().all(|v| v.is_finite()) {
+                let (cx, cy, px, py) = (c[0] - ox, c[1] - oy, p[0] - ox, p[1] - oy);
+                if ![cx, cy, px, py].iter().all(|v| v.is_finite()) {
                     continue;
                 }
-                let _ = write!(
-                    d,
-                    "Q{:.2} {:.2} {:.2} {:.2}",
-                    c[0] - ox,
-                    c[1] - oy,
-                    p[0] - ox,
-                    p[1] - oy
-                );
+                let _ = write!(d, "Q{cx:.2} {cy:.2} {px:.2} {py:.2}");
             }
             PathVerb::CurveTo(c1, c2, p) => {
-                if ![c1[0], c1[1], c2[0], c2[1], p[0], p[1]]
-                    .iter()
-                    .all(|v| v.is_finite())
-                {
-                    continue;
-                }
-                let _ = write!(
-                    d,
-                    "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                let (c1x, c1y, c2x, c2y, px, py) = (
                     c1[0] - ox,
                     c1[1] - oy,
                     c2[0] - ox,
                     c2[1] - oy,
                     p[0] - ox,
-                    p[1] - oy
+                    p[1] - oy,
                 );
+                if ![c1x, c1y, c2x, c2y, px, py].iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let _ = write!(d, "C{c1x:.2} {c1y:.2} {c2x:.2} {c2y:.2} {px:.2} {py:.2}");
             }
             PathVerb::Close => d.push('Z'),
         }
@@ -466,8 +474,9 @@ fn write_grouped_glyph_outlines(
 }
 
 fn write_glyph_run_elem(svg: &mut String, run: &DisplayGlyphRun, ox: f32, oy: f32) {
-    if !run.x.is_finite()
-        || !run.y.is_finite()
+    let (x, y) = (run.x - ox, run.y - oy);
+    if !x.is_finite()
+        || !y.is_finite()
         || !run.font_size_pt.is_finite()
         || run.font_size_pt <= 0.0
     {
@@ -487,20 +496,16 @@ fn write_glyph_run_elem(svg: &mut String, run: &DisplayGlyphRun, ox: f32, oy: f3
     let escaped = escape_xml(&run.text);
     let _ = writeln!(
         svg,
-        "    <text x=\"{:.2}\" y=\"{:.2}\" font-family=\"{family}\" font-size=\"{:.2}\" font-weight=\"{weight}\" font-style=\"{style}\" fill=\"{color}\" stroke=\"none\"{opacity} xml:space=\"preserve\">{escaped}</text>",
-        run.x - ox,
-        run.y - oy,
+        "    <text x=\"{x:.2}\" y=\"{y:.2}\" font-family=\"{family}\" font-size=\"{:.2}\" font-weight=\"{weight}\" font-style=\"{style}\" fill=\"{color}\" stroke=\"none\"{opacity} xml:space=\"preserve\">{escaped}</text>",
         run.font_size_pt,
     );
 }
 
 fn write_line_elem(svg: &mut String, line: &DisplayLine, ox: f32, oy: f32) {
+    let (x1, y1, x2, y2) = (line.x1 - ox, line.y1 - oy, line.x2 - ox, line.y2 - oy);
     if !line.width_pt.is_finite()
         || line.width_pt <= 0.0
-        || !line.x1.is_finite()
-        || !line.y1.is_finite()
-        || !line.x2.is_finite()
-        || !line.y2.is_finite()
+        || ![x1, y1, x2, y2].iter().all(|v| v.is_finite())
     {
         return;
     }
@@ -518,29 +523,31 @@ fn write_line_elem(svg: &mut String, line: &DisplayLine, ox: f32, oy: f32) {
     };
     let _ = writeln!(
         svg,
-        "    <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"{cap}\"{opacity}{dash_attr}/>",
-        line.x1 - ox,
-        line.y1 - oy,
-        line.x2 - ox,
-        line.y2 - oy,
+        "    <line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{color}\" stroke-width=\"{:.2}\" stroke-linecap=\"{cap}\"{opacity}{dash_attr}/>",
         line.width_pt,
     );
 }
 
 fn write_polygon_elem(svg: &mut String, poly: &DisplayPolygon, ox: f32, oy: f32) {
-    if poly.points.len() < 3
-        || !poly.points.iter().all(|p| p[0].is_finite() && p[1].is_finite())
-    {
+    if poly.points.len() < 3 {
         return;
+    }
+    let mut shifted = Vec::with_capacity(poly.points.len());
+    for p in &poly.points {
+        let (x, y) = (p[0] - ox, p[1] - oy);
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        shifted.push((x, y));
     }
     let color = rgba_to_hex(poly.color_rgba);
     let opacity = alpha_attr("fill-opacity", poly.color_rgba);
-    let mut pts = String::with_capacity(poly.points.len() * 12);
-    for (i, p) in poly.points.iter().enumerate() {
+    let mut pts = String::with_capacity(shifted.len() * 12);
+    for (i, (x, y)) in shifted.into_iter().enumerate() {
         if i > 0 {
             pts.push(' ');
         }
-        let _ = write!(pts, "{:.2},{:.2}", p[0] - ox, p[1] - oy);
+        let _ = write!(pts, "{x:.2},{y:.2}");
     }
     let _ = writeln!(
         svg,
@@ -548,14 +555,33 @@ fn write_polygon_elem(svg: &mut String, poly: &DisplayPolygon, ox: f32, oy: f32)
     );
 }
 
+fn write_vector_paths_group(
+    svg: &mut String,
+    id: &str,
+    paths: &[DisplayVectorPath],
+    layer: VectorPathLayer,
+    ox: f32,
+    oy: f32,
+) {
+    let mut inner = String::new();
+    for vp in paths.iter().filter(|vp| vp.layer == layer) {
+        write_vector_path_elem(&mut inner, vp, ox, oy);
+    }
+    if inner.is_empty() {
+        return;
+    }
+    let _ = writeln!(svg, "  <g id=\"{id}\">");
+    svg.push_str(&inner);
+    svg.push_str("  </g>\n");
+}
+
 fn write_lines_group(svg: &mut String, id: &str, lines: &[DisplayLine], ox: f32, oy: f32) {
     let valid_any = lines.iter().any(|line| {
         line.width_pt.is_finite()
             && line.width_pt > 0.0
-            && line.x1.is_finite()
-            && line.y1.is_finite()
-            && line.x2.is_finite()
-            && line.y2.is_finite()
+            && [line.x1 - ox, line.y1 - oy, line.x2 - ox, line.y2 - oy]
+                .iter()
+                .all(|v| v.is_finite())
     });
     if !valid_any {
         return;
@@ -574,13 +600,15 @@ fn write_polygons_group(
     ox: f32,
     oy: f32,
 ) {
-    if polygons.is_empty() {
+    let mut inner = String::new();
+    for poly in polygons {
+        write_polygon_elem(&mut inner, poly, ox, oy);
+    }
+    if inner.is_empty() {
         return;
     }
     let _ = writeln!(svg, "  <g id=\"{id}\" stroke=\"none\">");
-    for poly in polygons {
-        write_polygon_elem(svg, poly, ox, oy);
-    }
+    svg.push_str(&inner);
     svg.push_str("  </g>\n");
 }
 
@@ -834,5 +862,151 @@ mod tests {
 
         // Ensure `&amp;lt;` is NOT double-unescaped to `<`.
         assert_eq!(unescape_xml_text("&amp;lt;&#65;&#x42;&#X43;"), "&lt;ABC");
+    }
+
+    #[test]
+    fn bh2_p1_3_render_svg_fallback_emits_backdrop_and_front_vector_paths_in_order() {
+        let scene = SceneGraph::default();
+        let mut display = empty_display(RectF {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 100.0,
+            max_y: 50.0,
+        });
+        display.backdrop_lines.push(DisplayLine {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 10.0,
+            y2: 0.0,
+            width_pt: 1.0,
+            color_rgba: 0x0000_00FF,
+            cap: LineCap::Round,
+            dashed: false,
+        });
+        display.lines.push(DisplayLine {
+            x1: 10.0,
+            y1: 10.0,
+            x2: 30.0,
+            y2: 10.0,
+            width_pt: 1.0,
+            color_rgba: 0x0000_00FF,
+            cap: LineCap::Round,
+            dashed: false,
+        });
+        display.vector_paths.push(DisplayVectorPath {
+            group_id: "g1".to_owned(),
+            verbs: vec![
+                PathVerb::MoveTo([5.0, 5.0]),
+                PathVerb::LineTo([15.0, 5.0]),
+            ],
+            fill_rgba: None,
+            stroke_rgba: Some(0xFF00_00FF),
+            stroke_width_pt: 1.0,
+            stroke_cap: LineCap::Round,
+            dashed: false,
+            layer: VectorPathLayer::Backdrop,
+        });
+        display.vector_paths.push(DisplayVectorPath {
+            group_id: "g1".to_owned(),
+            verbs: vec![
+                PathVerb::MoveTo([20.0, 20.0]),
+                PathVerb::LineTo([40.0, 20.0]),
+            ],
+            fill_rgba: None,
+            stroke_rgba: Some(0x0000_FFFF),
+            stroke_width_pt: 1.2,
+            stroke_cap: LineCap::Round,
+            dashed: false,
+            layer: VectorPathLayer::Front,
+        });
+
+        let svg = render_svg(
+            &display,
+            &scene,
+            &SvgOptions {
+                outline_glyphs: true,
+                embed_scene_metadata: false,
+                background_white: false,
+            },
+        )
+        .expect("fallback SVG");
+
+        let pos_bstrokes = svg.find("id=\"backdrop-strokes\"").expect("backdrop-strokes");
+        let pos_bpaths = svg.find("id=\"backdrop-paths\"").expect("backdrop-paths");
+        let pos_bonds = svg.find("id=\"bonds\"").expect("bonds");
+        let pos_fpaths = svg.find("id=\"front-paths\"").expect("front-paths");
+        assert!(pos_bstrokes < pos_bpaths);
+        assert!(pos_bpaths < pos_bonds);
+        assert!(pos_bonds < pos_fpaths);
+        assert!(svg.contains("stroke=\"#ff0000\""));
+        assert!(svg.contains("stroke=\"#0000ff\""));
+    }
+
+    #[test]
+    fn bh2_p2_2_render_svg_skips_coordinates_that_overflow_after_origin_shift() {
+        let scene = SceneGraph::default();
+        let ox = -3.0e38_f32;
+        let oy = -3.0e38_f32;
+        let mut display = empty_display(RectF {
+            min_x: ox,
+            min_y: oy,
+            max_x: ox + 100.0,
+            max_y: oy + 50.0,
+        });
+        // Finite raw coords whose shifted values (x - ox) overflow f32 to +inf.
+        display.lines.push(DisplayLine {
+            x1: 3.0e38_f32,
+            y1: oy + 5.0,
+            x2: ox + 10.0,
+            y2: oy + 5.0,
+            width_pt: 1.0,
+            color_rgba: 0x0000_00FF,
+            cap: LineCap::Round,
+            dashed: false,
+        });
+        display.polygons.push(DisplayPolygon {
+            points: vec![[3.0e38_f32, oy], [ox + 5.0, oy + 5.0], [ox, oy + 5.0]],
+            color_rgba: 0x0000_00FF,
+        });
+        display.vector_paths.push(DisplayVectorPath {
+            group_id: "g1".to_owned(),
+            verbs: vec![
+                PathVerb::MoveTo([3.0e38_f32, oy]),
+                PathVerb::LineTo([3.0e38_f32, oy + 10.0]),
+            ],
+            fill_rgba: None,
+            stroke_rgba: Some(0x0000_00FF),
+            stroke_width_pt: 1.0,
+            stroke_cap: LineCap::Round,
+            dashed: false,
+            layer: VectorPathLayer::Front,
+        });
+        display.glyph_runs.push(DisplayGlyphRun {
+            text: "OH".to_owned(),
+            x: 3.0e38_f32,
+            y: oy + 10.0,
+            font_size_pt: 10.0,
+            font_family: FontFamilyId::Arimo,
+            bold: false,
+            italic: false,
+            color_rgba: 0x0000_00FF,
+            ink_width_pt: 10.0,
+        });
+
+        let svg = render_svg(
+            &display,
+            &scene,
+            &SvgOptions {
+                outline_glyphs: false,
+                embed_scene_metadata: false,
+                background_white: false,
+            },
+        )
+        .expect("SVG with overflowing shifted coords");
+        assert!(!svg.contains("inf") && !svg.contains("NaN"), "SVG must not contain non-finite coords: {svg}");
+        assert!(!svg.contains("<line "), "overflowing line must be skipped");
+        assert!(!svg.contains("<polygon "), "overflowing polygon must be skipped");
+        assert!(!svg.contains("<path "), "overflowing vector path must be skipped");
+        assert!(!svg.contains("<text "), "overflowing text run must be skipped");
     }
 }

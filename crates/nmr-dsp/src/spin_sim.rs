@@ -606,13 +606,18 @@ fn evaluate_lorentzian_into(transitions: &[SpinTransition], freq_hz: &[f64], fwh
     }
 }
 
+/// Maximum partner spin multiplicity expanded inside [`build_j_trees`].
+const MAX_J_TREE_PARTNER_MULTIPLICITY: usize = 20;
+/// Maximum total J-tree child branches generated per observed spin inside [`build_j_trees`].
+const MAX_J_TREE_BRANCHES_PER_SPIN: usize = 4096;
+
 /// Build structured graphical J-splitting trees ([`JTreeNode`]) for every observed spin group.
 #[must_use]
 pub fn build_j_trees(system: &SpinSystem) -> Vec<JTreeNode> {
     let g_count = system.spins.len();
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); g_count];
     for c in &system.couplings {
-        if c.i < g_count && c.j < g_count && c.i != c.j && c.j_hz.abs() > 1e-6 {
+        if c.i < g_count && c.j < g_count && c.i != c.j && c.j_hz.is_finite() && c.j_hz.abs() > 1e-6 {
             adj[c.i].push((c.j, c.j_hz.abs()));
             adj[c.j].push((c.i, c.j_hz.abs()));
         }
@@ -626,9 +631,11 @@ pub fn build_j_trees(system: &SpinSystem) -> Vec<JTreeNode> {
         .enumerate()
         .filter(|(_, sp)| sp.isotope == system.observe)
         .map(|(idx, sp)| {
+            let mut remaining_budget = MAX_J_TREE_BRANCHES_PER_SPIN;
             build_j_tree_recursive(
                 sp.label.clone(), sp.shift_ppm * system.sf_mhz, system.sf_mhz,
                 sp.multiplicity as f64, None, None, 0, &adj[idx], &system.spins,
+                &mut remaining_budget,
             )
         })
         .collect()
@@ -645,20 +652,36 @@ fn build_j_tree_recursive(
     depth: usize,
     remaining_couplings: &[(usize, f64)],
     spins: &[SpinGroup],
+    remaining_budget: &mut usize,
 ) -> JTreeNode {
     let mut children = Vec::new();
-    if let Some(&(partner_idx, j_hz)) = remaining_couplings.first() {
-        let n_partner = spins[partner_idx].multiplicity;
-        let p_label = spins[partner_idx].label.clone();
-        let denom = (1usize << n_partner) as f64;
+    let mut rest = remaining_couplings;
+    while let Some(&(partner_idx, j_hz)) = rest.first() {
+        rest = &rest[1..];
+        let Some(partner) = spins.get(partner_idx) else {
+            continue;
+        };
+        let n_partner = partner.multiplicity;
+        if n_partner == 0 || n_partner > MAX_J_TREE_PARTNER_MULTIPLICITY || !j_hz.is_finite() {
+            continue;
+        }
+        let num_children = n_partner + 1;
+        if *remaining_budget < num_children {
+            break;
+        }
+        *remaining_budget -= num_children;
+        let p_label = partner.label.clone();
+        let denom = 2.0_f64.powi(n_partner.min(62) as i32);
+        children.reserve(num_children);
         for r in 0..=n_partner {
             let offset = (0.5 * (n_partner as f64) - (r as f64)) * j_hz;
             let weight = (binomial(n_partner, r) as f64) / denom;
             children.push(build_j_tree_recursive(
                 format!("{label}[{r}]"), freq_hz + offset, sf_mhz, relative_intensity * weight,
-                Some(j_hz), Some(p_label.clone()), depth + 1, &remaining_couplings[1..], spins,
+                Some(j_hz), Some(p_label.clone()), depth + 1, rest, spins, remaining_budget,
             ));
         }
+        break;
     }
     JTreeNode { label, freq_hz, ppm: freq_hz / sf_mhz, relative_intensity, coupling_hz, partner_label, depth, children }
 }
@@ -707,30 +730,48 @@ fn resolve_param_groups(
     auto_tie: bool,
     are_equal: impl Fn(usize, usize) -> bool,
 ) -> Vec<Vec<usize>> {
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        let mut root = x;
+        while parent[root] != root {
+            root = parent[root];
+        }
+        while parent[x] != root {
+            let next = parent[x];
+            parent[x] = root;
+            x = next;
+        }
+        root
+    }
+
+    fn union(parent: &mut [usize], child: usize, master: usize) {
+        let rc = find(parent, child);
+        let rm = find(parent, master);
+        if rc != rm {
+            parent[rc] = rm;
+        }
+    }
+
     let mut parent: Vec<usize> = (0..n).collect();
     for &(child, master) in explicit_ties {
         if child < n && master < n {
-            parent[child] = master;
+            union(&mut parent, child, master);
         }
     }
     if auto_tie {
         for i in 0..n {
             for j in (i + 1)..n {
                 if are_equal(i, j) {
-                    parent[j] = parent[i];
+                    union(&mut parent, j, i);
                 }
             }
         }
     }
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (i, &is_act) in active.iter().enumerate() {
+    for (i, &is_act) in active.iter().enumerate().take(n) {
         if !is_act {
             continue;
         }
-        let mut r = parent[i];
-        while parent[r] != r {
-            r = parent[r];
-        }
+        let r = find(&mut parent, i);
         groups.entry(r).or_default().push(i);
     }
     let mut roots: Vec<usize> = groups.keys().copied().collect();
@@ -1005,6 +1046,19 @@ pub fn fit_spin_system(
     config: &SpinFitConfig,
 ) -> Result<SpinFitResult, NmrDspError> {
     initial.validate(true)?;
+    if !config.shift_bound_hz.is_finite() || config.shift_bound_hz < 0.0 {
+        return Err(inv_param("shift_bound_hz", "shift_bound_hz must be finite and >= 0"));
+    }
+    if !config.j_bound_hz.is_finite() || config.j_bound_hz < 0.0 {
+        return Err(inv_param("j_bound_hz", "j_bound_hz must be finite and >= 0"));
+    }
+    let (f_lo, f_hi) = config.fwhm_bounds_hz;
+    if !f_lo.is_finite() || !f_hi.is_finite() || f_lo <= 0.0 || f_hi <= 0.0 || f_lo > f_hi {
+        return Err(inv_param(
+            "fwhm_bounds_hz",
+            "fwhm_bounds_hz must be finite, strictly positive, and satisfy lo <= hi",
+        ));
+    }
     if freq_hz.is_empty() || target_spectrum.is_empty() {
         return Err(NmrDspError::EmptyInput { what: "freq_hz / target_spectrum" });
     }
@@ -1130,5 +1184,131 @@ mod tests {
                 assert!((av - evals[j] * evecs[i * 4 + j]).abs() < 1e-11);
             }
         }
+    }
+
+    #[test]
+    fn bh3_p0_2_cyclic_ties_and_auto_tie_never_infinite_loop() {
+        let active = [true, true, true, true];
+        let groups = resolve_param_groups(
+            4,
+            &active,
+            &[(0, 1), (1, 2), (2, 0), (3, 3)],
+            true,
+            |i, j| (i == 0 && j == 2) || (i == 1 && j == 3),
+        );
+        assert_eq!(groups, vec![vec![0, 1, 2, 3]]);
+
+        let sys = SpinSystem {
+            observe: SpinIsotope::H1,
+            sf_mhz: 400.0,
+            spins: vec![
+                SpinGroup::single("HA", SpinIsotope::H1, 3.0),
+                SpinGroup::single("HB", SpinIsotope::H1, 3.0),
+            ],
+            couplings: vec![SpinCoupling::new(0, 1, 7.0)],
+            fwhm_hz: 1.5,
+        };
+        let freq: Vec<f64> = (0..64).map(|k| 1160.0 + k as f64 * 1.25).collect();
+        let sim = simulate_spin_system(&sys, &freq).expect("simulate");
+        let cfg = SpinFitConfig {
+            max_iterations: 5,
+            shift_ties: vec![(0, 1), (1, 0)],
+            coupling_ties: vec![(0, 0)],
+            tie_identical_initial_params: true,
+            ..SpinFitConfig::default()
+        };
+        let fit = fit_spin_system(&sys, &freq, &sim.spectrum, &cfg).expect("cyclic ties fit");
+        assert!(fit.fitted_spectrum.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn bh3_p0_3_fit_spin_system_rejects_invalid_config_bounds() {
+        let sys = SpinSystem {
+            observe: SpinIsotope::H1,
+            sf_mhz: 400.0,
+            spins: vec![SpinGroup::single("H1", SpinIsotope::H1, 3.0)],
+            couplings: vec![],
+            fwhm_hz: 1.5,
+        };
+        let freq: Vec<f64> = (0..32).map(|k| 1180.0 + k as f64 * 1.25).collect();
+        let sim = simulate_spin_system(&sys, &freq).expect("simulate");
+
+        let bad_configs = [
+            SpinFitConfig { shift_bound_hz: -1.0, ..SpinFitConfig::default() },
+            SpinFitConfig { shift_bound_hz: f64::NAN, ..SpinFitConfig::default() },
+            SpinFitConfig { shift_bound_hz: f64::INFINITY, ..SpinFitConfig::default() },
+            SpinFitConfig { j_bound_hz: -0.5, ..SpinFitConfig::default() },
+            SpinFitConfig { j_bound_hz: f64::NAN, ..SpinFitConfig::default() },
+            SpinFitConfig { fwhm_bounds_hz: (5.0, 1.0), ..SpinFitConfig::default() },
+            SpinFitConfig { fwhm_bounds_hz: (0.0, 5.0), ..SpinFitConfig::default() },
+            SpinFitConfig { fwhm_bounds_hz: (-1.0, 5.0), ..SpinFitConfig::default() },
+            SpinFitConfig { fwhm_bounds_hz: (f64::NAN, 5.0), ..SpinFitConfig::default() },
+            SpinFitConfig { fwhm_bounds_hz: (0.1, f64::INFINITY), ..SpinFitConfig::default() },
+        ];
+        for cfg in bad_configs {
+            assert!(
+                matches!(
+                    fit_spin_system(&sys, &freq, &sim.spectrum, &cfg),
+                    Err(NmrDspError::InvalidParameter { .. })
+                ),
+                "expected InvalidParameter for {cfg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bh3_p0_4_build_j_trees_hardened_against_unvalidated_spin_system() {
+        fn count_nodes(node: &JTreeNode) -> usize {
+            1 + node.children.iter().map(count_nodes).sum::<usize>()
+        }
+
+        // Unvalidated system with huge multiplicity (100 -> would overflow 1usize << 100),
+        // zero multiplicity, out-of-range coupling indices, and non-finite J.
+        let extreme = SpinSystem {
+            observe: SpinIsotope::H1,
+            sf_mhz: 500.0,
+            spins: vec![
+                SpinGroup::single("H1", SpinIsotope::H1, 5.0),
+                SpinGroup::composite("H_HUGE", SpinIsotope::H1, 2.0, 100),
+                SpinGroup::composite("H_ZERO", SpinIsotope::H1, 3.0, 0),
+                SpinGroup::single("H_OK", SpinIsotope::H1, 4.0),
+            ],
+            couplings: vec![
+                SpinCoupling::new(0, 1, 7.0),
+                SpinCoupling::new(0, 2, 7.0),
+                SpinCoupling::new(0, 3, 7.0),
+                SpinCoupling::new(0, 99, 7.0),
+                SpinCoupling::new(0, 3, f64::INFINITY),
+            ],
+            fwhm_hz: 1.0,
+        };
+        let trees = build_j_trees(&extreme);
+        assert_eq!(trees.len(), 4);
+        // Spin 0 skips H_HUGE (>20), H_ZERO (0), out-of-range 99, and Inf J, keeping H_OK doublet.
+        assert_eq!(trees[0].children.len(), 2);
+
+        // Exponential fanout (14 coupled spin groups with multiplicity 2 -> 3^14 = 4.78M branches
+        // if uncapped) must stay bounded within MAX_J_TREE_BRANCHES_PER_SPIN + 1 nodes per spin.
+        let mut spins = vec![SpinGroup::single("Center", SpinIsotope::H1, 5.0)];
+        let mut couplings = Vec::new();
+        for idx in 1..=14 {
+            spins.push(SpinGroup::composite(
+                format!("P{idx}"),
+                SpinIsotope::F19,
+                idx as f64,
+                2,
+            ));
+            couplings.push(SpinCoupling::new(0, idx, 5.0 + idx as f64 * 0.1));
+        }
+        let fanout = SpinSystem {
+            observe: SpinIsotope::H1,
+            sf_mhz: 500.0,
+            spins,
+            couplings,
+            fwhm_hz: 1.0,
+        };
+        let fanout_trees = build_j_trees(&fanout);
+        assert_eq!(fanout_trees.len(), 1);
+        assert!(count_nodes(&fanout_trees[0]) <= MAX_J_TREE_BRANCHES_PER_SPIN + 1);
     }
 }

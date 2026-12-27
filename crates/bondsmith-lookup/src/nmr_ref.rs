@@ -1,3 +1,5 @@
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as SqlValue;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LookupError;
@@ -64,6 +66,52 @@ pub struct NmrRefLookupResponse {
     pub privacy_mode_used: LookupPrivacyMode,
 }
 
+/// Normalize a solvent token so Unicode subscripts/superscripts (`CDCl₃`, `DMSO-d₆`) match
+/// plain ASCII (`CDCl3`, `DMSO-d6`) regardless of whitespace or hyphens.
+pub fn normalize_solvent_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '₀' | '⁰' => '0',
+            '₁' | '¹' => '1',
+            '₂' | '²' => '2',
+            '₃' | '³' => '3',
+            '₄' | '⁴' => '4',
+            '₅' | '⁵' => '5',
+            '₆' | '⁶' => '6',
+            '₇' | '⁷' => '7',
+            '₈' | '⁸' => '8',
+            '₉' | '⁹' => '9',
+            c if c.is_whitespace() || matches!(c, '-' | '\u{2013}' | '\u{2014}') => continue,
+            c => c.to_ascii_lowercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn normalize_nucleus_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            '₀' | '⁰' => '0',
+            '₁' | '¹' => '1',
+            '₂' | '²' => '2',
+            '₃' | '³' => '3',
+            '₄' | '⁴' => '4',
+            '₅' | '⁵' => '5',
+            '₆' | '⁶' => '6',
+            '₇' | '⁷' => '7',
+            '₈' | '⁸' => '8',
+            '₉' | '⁹' => '9',
+            c if c.is_whitespace() => continue,
+            c => c.to_ascii_uppercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 /// Lookup open `¹H` / `¹³C` reference NMR peak overlays from `open_nmr_cc0_ccby.sqlite`
 /// (BMRB PD / CC BY 4.0 — strictly zero ODbL / NMRShiftDB2 / NP-MRD data!).
 pub fn lookup_reference_nmr(
@@ -74,6 +122,10 @@ pub fn lookup_reference_nmr(
         Some(raw) if !raw.trim().is_empty() => Some(validate_inchikey(raw)?),
         _ => None,
     };
+    let norm_ik_conn = norm_ik
+        .as_deref()
+        .and_then(|ik| ik.get(0..14))
+        .map(str::to_owned);
     let norm_name = query
         .compound_name
         .as_deref()
@@ -82,21 +134,69 @@ pub fn lookup_reference_nmr(
     let norm_nuc = query
         .nucleus
         .as_deref()
-        .map(|s| s.trim().to_ascii_uppercase())
+        .map(normalize_nucleus_token)
         .filter(|s| !s.is_empty());
     let norm_solv = query
         .solvent
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(normalize_solvent_token)
         .filter(|s| !s.is_empty());
 
-    let mut stmt = shards.open_nmr_cc0_ccby.prepare(
+    // Push indexed/selective predicates directly into SQLite so large reference tables
+    // are never loaded unconditionally.
+    let mut sql = String::from(
         "SELECT spectrum_id, compound_name, inchikey, connectivity_layer, nucleus, solvent,
                 frequency_mhz, peaks_json, source_id, source_doi, license, attribution_tasl
          FROM reference_nmr_spectra",
-    )?;
+    );
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind_vals: Vec<SqlValue> = Vec::new();
 
-    let rows = stmt.query_map([], |row| {
+    if let Some(ref ik) = norm_ik {
+        bind_vals.push(SqlValue::Text(ik.clone()));
+        let ik_idx = bind_vals.len();
+        if let Some(ref conn) = norm_ik_conn {
+            bind_vals.push(SqlValue::Text(conn.clone()));
+            let conn_idx = bind_vals.len();
+            clauses.push(format!(
+                "(inchikey = ?{ik_idx} OR connectivity_layer = ?{conn_idx})"
+            ));
+        } else {
+            clauses.push(format!("inchikey = ?{ik_idx}"));
+        }
+    } else if let Some(ref nm) = norm_name {
+        bind_vals.push(SqlValue::Text(nm.clone()));
+        let idx = bind_vals.len();
+        clauses.push(format!("INSTR(LOWER(compound_name), ?{idx}) > 0"));
+    }
+
+    if let Some(ref nuc) = norm_nuc {
+        bind_vals.push(SqlValue::Text(nuc.clone()));
+        let idx = bind_vals.len();
+        clauses.push(format!("UPPER(nucleus) = ?{idx}"));
+    }
+
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+
+    // Only push SQL LIMIT when neither Unicode solvent post-filtering nor peak-overlap
+    // re-ranking needs to inspect the full candidate set first.
+    if norm_solv.is_none()
+        && query.target_peaks_ppm.is_empty()
+        && let Some(limit) = query.limit
+    {
+        bind_vals.push(SqlValue::Integer(limit as i64));
+        let idx = bind_vals.len();
+        sql.push_str(&format!(
+            " ORDER BY compound_name ASC, nucleus ASC LIMIT ?{idx}"
+        ));
+    }
+
+    let mut stmt = shards.open_nmr_cc0_ccby.prepare(&sql)?;
+
+    let rows = stmt.query_map(params_from_iter(bind_vals), |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -130,24 +230,25 @@ pub fn lookup_reference_nmr(
             attribution,
         ) = r?;
 
-        if let Some(ref ik) = norm_ik
-            && inchikey != *ik
-            && conn_layer != ik[0..14]
-        {
-            continue;
-        }
-        if let Some(ref nm) = norm_name
+        if let Some(ref ik) = norm_ik {
+            let conn_matches = norm_ik_conn
+                .as_deref()
+                .is_some_and(|c| conn_layer == c);
+            if inchikey != *ik && !conn_matches {
+                continue;
+            }
+        } else if let Some(ref nm) = norm_name
             && !compound_name.to_ascii_lowercase().contains(nm)
         {
             continue;
         }
         if let Some(ref nuc) = norm_nuc
-            && nucleus.to_ascii_uppercase() != *nuc
+            && normalize_nucleus_token(&nucleus) != *nuc
         {
             continue;
         }
         if let Some(ref solv) = norm_solv
-            && !solvent.to_ascii_lowercase().contains(solv)
+            && !normalize_solvent_token(&solvent).contains(solv)
         {
             continue;
         }

@@ -22,6 +22,44 @@ fn median_ms(mut samples_ms: Vec<f64>) -> f64 {
     samples_ms[samples_ms.len() / 2]
 }
 
+fn validate_fft_output(buf: &[Complex64]) -> Result<f64, String> {
+    if buf.is_empty() || !buf.iter().all(|z| z.re.is_finite() && z.im.is_finite()) {
+        return Err("V8 64K FFT output contains non-finite values or is empty".into());
+    }
+    let l2 = buf.iter().map(Complex64::norm_sqr).sum::<f64>().sqrt();
+    if !l2.is_finite() || !(l2 > 0.0) {
+        return Err(format!("V8 64K FFT output L2 norm invalid ({l2})"));
+    }
+    Ok(l2)
+}
+
+fn validate_bins_output(bins: &[f32]) -> Result<f64, String> {
+    if bins.is_empty() || !bins.iter().all(|v| v.is_finite()) {
+        return Err("V8 256K drag-phase bins contain non-finite values or are empty".into());
+    }
+    let mn = bins.iter().copied().fold(f32::INFINITY, f32::min);
+    let mx = bins.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = f64::from(mx) - f64::from(mn);
+    if !span.is_finite() || !(span > 0.0) {
+        return Err(format!("V8 256K drag-phase bins span invalid ({span})"));
+    }
+    Ok(span)
+}
+
+fn validate_baseline_output(baseline: &[f64], expected_len: usize) -> Result<f64, String> {
+    if baseline.len() != expected_len || !baseline.iter().all(|v| v.is_finite()) {
+        return Err(format!(
+            "V8 64K arPLS baseline invalid len={} (want {expected_len}) or non-finite",
+            baseline.len()
+        ));
+    }
+    let l2 = baseline.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !l2.is_finite() || !(l2 > 0.0) {
+        return Err(format!("V8 64K arPLS baseline L2 norm invalid ({l2})"));
+    }
+    Ok(l2)
+}
+
 /// Execute the V8 performance gate runner.
 #[must_use]
 pub fn run_v8_latency_gates() -> SuiteReport {
@@ -51,7 +89,11 @@ pub fn run_v8_latency_gates() -> SuiteReport {
         fft_times.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     let fft_ms = median_ms(fft_times);
-    if enforce_strict && fft_ms >= 1.0 {
+    if let Err(msg) = validate_fft_output(&buf) {
+        failures.push(msg);
+    }
+    assertions += 1;
+    if enforce_strict && !(fft_ms < 1.0) {
         failures.push(format!("V8 64K FFT {fft_ms:.3} ms >= 1.0 ms"));
     }
     assertions += 1;
@@ -72,7 +114,11 @@ pub fn run_v8_latency_gates() -> SuiteReport {
         drag_times.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     let drag_ms = median_ms(drag_times);
-    if enforce_strict && drag_ms >= 1.0 {
+    if let Err(msg) = validate_bins_output(&bins) {
+        failures.push(msg);
+    }
+    assertions += 1;
+    if enforce_strict && !(drag_ms < 1.0) {
         failures.push(format!("V8 256K drag-phase {drag_ms:.3} ms >= 1.0 ms"));
     }
     assertions += 1;
@@ -89,14 +135,20 @@ pub fn run_v8_latency_gates() -> SuiteReport {
     let method = BaselineMethod::ArPls { lambda: None, ratio: 1e-3, max_iter: 10 };
     let _ = estimate_baseline(&y64, method);
     let mut arpls_times = Vec::with_capacity(5);
+    let mut last_baseline = Vec::new();
     for _ in 0..5 {
         let t0 = Instant::now();
         let res = estimate_baseline(black_box(&y64), method);
         black_box(res.baseline[0]);
         arpls_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        last_baseline = res.baseline;
     }
     let arpls_ms = median_ms(arpls_times);
-    if enforce_strict && arpls_ms >= 20.0 {
+    if let Err(msg) = validate_baseline_output(&last_baseline, n64) {
+        failures.push(msg);
+    }
+    assertions += 1;
+    if enforce_strict && !(arpls_ms < 20.0) {
         failures.push(format!("V8 64K arPLS {arpls_ms:.3} ms >= 20.0 ms"));
     }
     assertions += 1;
@@ -113,5 +165,42 @@ pub fn run_v8_latency_gates() -> SuiteReport {
         assertions,
         failures,
         metrics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bh2_p1_7_v8_output_validators_reject_nan_inf_and_zero_outputs() {
+        // FFT validator
+        assert!(validate_fft_output(&[]).is_err());
+        assert!(validate_fft_output(&[Complex64::new(0.0, 0.0); 4]).is_err());
+        assert!(validate_fft_output(&[Complex64::new(f64::NAN, 0.0)]).is_err());
+        assert!(validate_fft_output(&[Complex64::new(1.0, f64::INFINITY)]).is_err());
+        assert!(validate_fft_output(&[Complex64::new(3.0, 4.0)]).is_ok());
+
+        // Viewport bins validator
+        assert!(validate_bins_output(&[]).is_err());
+        assert!(validate_bins_output(&[1.0_f32; 8]).is_err());
+        assert!(validate_bins_output(&[0.0_f32, f32::NAN, 2.0]).is_err());
+        assert!(validate_bins_output(&[0.0_f32, f32::INFINITY]).is_err());
+        assert!(validate_bins_output(&[-1.5_f32, 2.5_f32]).is_ok());
+
+        // Baseline validator
+        assert!(validate_baseline_output(&[0.0; 4], 4).is_err());
+        assert!(validate_baseline_output(&[1.0, f64::NAN, 1.0, 1.0], 4).is_err());
+        assert!(validate_baseline_output(&[1.0, 2.0], 4).is_err());
+        assert!(validate_baseline_output(&[0.5, 1.0, 1.5, 2.0], 4).is_ok());
+
+        // Live runner exercises all 3 output checks + 3 latency checks = 6 assertions.
+        let report = run_v8_latency_gates();
+        assert_eq!(report.assertions, 6);
+        assert!(
+            report.failures.iter().all(|f| !f.contains("invalid")),
+            "real DSP outputs must be finite and non-zero: {:?}",
+            report.failures
+        );
     }
 }

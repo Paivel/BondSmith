@@ -1160,6 +1160,90 @@ pub fn contract_superatom(
         });
     }
 
+    // Validate every targeted expanded superatom BEFORE mutating `g`, so user edits or external
+    // attachments to internal atoms are never silently discarded or left as dangling bonds.
+    for &sup_idx in &indices {
+        let sup = &g.superatoms[sup_idx];
+        let att_id = sup.attachment_atom;
+        let member_atoms: BTreeSet<AtomId> =
+            sup.internal_subgraph.atoms.iter().map(|a| a.id).collect();
+        let remove_atoms: BTreeSet<AtomId> = member_atoms
+            .iter()
+            .copied()
+            .filter(|&id| id != att_id)
+            .collect();
+
+        for orig in &sup.internal_subgraph.atoms {
+            let Some(live) = g.atom(orig.id) else {
+                return Err(format!(
+                    "cannot contract superatom `{}`: internal atom {} was removed",
+                    sup.display_formula, orig.id
+                ));
+            };
+            if live.element != orig.element
+                || live.formal_charge != orig.formal_charge
+                || live.isotope != orig.isotope
+                || live.radical_electrons != orig.radical_electrons
+                || live.label_override != orig.label_override
+            {
+                return Err(format!(
+                    "cannot contract superatom `{}`: internal atom {} was modified after expansion",
+                    sup.display_formula, orig.id
+                ));
+            }
+        }
+
+        let order_key = |o: BondOrder| -> u8 {
+            match o {
+                BondOrder::Single => 1,
+                BondOrder::Double => 2,
+                BondOrder::Triple => 3,
+                BondOrder::Aromatic => 4,
+                BondOrder::Quadruple => 5,
+            }
+        };
+        let canonical_bond =
+            |b: &SceneBond| (b.begin.min(b.end), b.begin.max(b.end), order_key(b.order));
+        let expected_bonds: BTreeSet<(AtomId, AtomId, u8)> = sup
+            .internal_subgraph
+            .bonds
+            .iter()
+            .map(canonical_bond)
+            .collect();
+        let live_internal_bonds: BTreeSet<(AtomId, AtomId, u8)> = g
+            .bonds
+            .iter()
+            .filter(|b| member_atoms.contains(&b.begin) && member_atoms.contains(&b.end))
+            .map(canonical_bond)
+            .collect();
+        if live_internal_bonds != expected_bonds {
+            return Err(format!(
+                "cannot contract superatom `{}`: internal bonds were modified after expansion",
+                sup.display_formula
+            ));
+        }
+
+        if g.bonds.iter().any(|b| {
+            (remove_atoms.contains(&b.begin) && !member_atoms.contains(&b.end))
+                || (remove_atoms.contains(&b.end) && !member_atoms.contains(&b.begin))
+        }) {
+            return Err(format!(
+                "cannot contract superatom `{}`: an external bond attaches to an internal atom",
+                sup.display_formula
+            ));
+        }
+
+        if g.ring_crossing_bonds.iter().any(|rc| {
+            remove_atoms.contains(&rc.external_atom)
+                || rc.ring_atom_ids.iter().any(|id| remove_atoms.contains(id))
+        }) {
+            return Err(format!(
+                "cannot contract superatom `{}`: a ring-crossing bond attaches to an internal atom",
+                sup.display_formula
+            ));
+        }
+    }
+
     let mut contracted_labels = Vec::new();
     for sup_idx in indices {
         let sup = g.superatoms[sup_idx].clone();
@@ -1550,5 +1634,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bh4_p1_4_prune_and_merge_maintain_scene_groups() {
+        use crate::draw_ops;
+        use crate::scheme_ops::{self, SchemeSelection};
+
+        let mut g = SceneGraph::new("acs_journal_14_4pt");
+        let a1 = AtomId(1);
+        let a2 = AtomId(2);
+        let a3 = AtomId(3);
+        g.atoms.push(SceneAtom::new(a1, "C", 0.0, 0.0));
+        g.atoms.push(SceneAtom::new(a2, "C", 0.1, 0.0));
+        g.atoms.push(SceneAtom::new(a3, "O", 20.0, 0.0));
+
+        scheme_ops::group_selection(
+            &mut g,
+            &SchemeSelection {
+                atom_ids: vec![a2.to_string()],
+                ..Default::default()
+            },
+            Some("MergedGroup".to_owned()),
+        )
+        .unwrap();
+        scheme_ops::group_selection(
+            &mut g,
+            &SchemeSelection {
+                atom_ids: vec![a3.to_string()],
+                ..Default::default()
+            },
+            Some("DeletedGroup".to_owned()),
+        )
+        .unwrap();
+
+        // Merging a2 into a1 must rewrite a2 -> a1 inside MergedGroup.
+        let (kept, dropped) = draw_ops::merge_atoms(&mut g, a1, a2).expect("merge a2 into a1");
+        assert_eq!((kept, dropped), (a1, a2));
+        let groups = scheme_ops::list_groups(&g);
+        let merged_grp = groups
+            .iter()
+            .find(|grp| grp.name.as_deref() == Some("MergedGroup"))
+            .expect("MergedGroup preserved");
+        assert_eq!(merged_grp.selection.atom_ids, vec![a1.to_string()]);
+
+        // Deleting a3 and pruning dangling must drop empty DeletedGroup.
+        g.atoms.retain(|a| a.id != a3);
+        scheme_ops::prune_scheme_dangling(&mut g);
+        let groups_after = scheme_ops::list_groups(&g);
+        assert_eq!(groups_after.len(), 1);
+        assert_eq!(groups_after[0].name.as_deref(), Some("MergedGroup"));
+    }
+
+    #[test]
+    fn bh4_p1_5_contract_superatom_rejects_edits_and_merge_blocks_expanded_internal_atoms() {
+        use crate::draw_ops;
+
+        // Build ethane-like scene with a collapsed Et superatom on atom 2.
+        let mut g = SceneGraph::new("acs_journal_14_4pt");
+        g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        g.atoms.push(SceneAtom::new(AtomId(2), "*", 14.4, 0.0));
+        g.bonds
+            .push(SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Single));
+        let sub = build_superatom_subgraph("CC", 14.4).unwrap();
+        g.superatoms.push(SuperatomGroup {
+            id: chem_model::SuperatomId(1),
+            attachment_atom: AtomId(2),
+            display_formula: "Et".to_owned(),
+            collapsed: true,
+            auto_rtl: true,
+            internal_subgraph: sub,
+        });
+
+        expand_superatom(&mut g, Some(AtomId(2)), 14.4).expect("expand Et");
+        let internal_non_att = g.superatoms[0]
+            .internal_subgraph
+            .atoms
+            .iter()
+            .find(|a| a.id != AtomId(2))
+            .expect("non-attachment internal atom")
+            .id;
+
+        // 1. merge_atoms must refuse merging an internal atom of an expanded superatom.
+        assert!(
+            draw_ops::merge_atoms(&mut g, AtomId(1), internal_non_att).is_err(),
+            "merge_atoms must block internal atoms of expanded superatoms"
+        );
+
+        // 2. Attaching an external bond to a non-attachment internal atom must block contraction.
+        let mut g_ext_bond = g.clone();
+        let ext_atom = AtomId(500);
+        g_ext_bond
+            .atoms
+            .push(SceneAtom::new(ext_atom, "O", 40.0, 0.0));
+        g_ext_bond.bonds.push(SceneBond::new(
+            BondId(500),
+            internal_non_att,
+            ext_atom,
+            BondOrder::Single,
+        ));
+        assert!(
+            contract_superatom(&mut g_ext_bond, Some(AtomId(2))).is_err(),
+            "contract_superatom must refuse when external bond attaches to internal atom"
+        );
+
+        // 3. Editing an internal atom element must block contraction instead of silently discarding edits.
+        let mut g_edited = g.clone();
+        g_edited
+            .atoms
+            .iter_mut()
+            .find(|a| a.id == internal_non_att)
+            .unwrap()
+            .element = "N".to_owned();
+        assert!(
+            contract_superatom(&mut g_edited, Some(AtomId(2))).is_err(),
+            "contract_superatom must refuse when internal atom was modified"
+        );
+
+        // 4. Unmodified expanded superatom still contracts cleanly.
+        contract_superatom(&mut g, Some(AtomId(2))).expect("unmodified Et contracts cleanly");
+        assert!(g.superatoms[0].collapsed);
     }
 }

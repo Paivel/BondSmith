@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef } from "react";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import { appOpenGuideBook, GUIDE_BOOK_URL, isWasmRuntime } from "../ipc/client";
 import type { ResolvedTheme } from "../theme";
 
@@ -15,9 +16,11 @@ const GUIDE_THEME_STORAGE_KEY = "bondsmith:guide-theme";
 export const GuideBookModal: React.FC<GuideBookModalProps> = ({ open, theme, onClose, onToast }) => {
   const guideSrc = isWasmRuntime() ? "../guide/index.html" : "./guide/index.html";
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const iframeKeyCleanupRef = useRef<(() => void) | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  useModalFocusTrap(open, dialogRef);
 
   const syncIframeTheme = useCallback((nextTheme: ResolvedTheme) => {
     try {
@@ -113,6 +116,7 @@ export const GuideBookModal: React.FC<GuideBookModalProps> = ({ open, theme, onC
   return (
     <div className="palette-backdrop guide-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="guide-dialog"
         role="dialog"
         aria-modal="true"

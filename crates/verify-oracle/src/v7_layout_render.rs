@@ -40,7 +40,7 @@ use chem_render::{
     render_preview_svg, render_svg,
 };
 
-use crate::{OracleError, SuiteReport};
+use crate::{OracleError, SuiteReport, update_max_err};
 
 /// Canonical ACS Journal 14.4 pt verification molecules (with explicit stereochemistry).
 pub const V7_CANONICAL_MOLECULES: &[(&str, &str)] = &[
@@ -395,7 +395,7 @@ pub fn run_v7_layout_render(repo_root: &Path) -> Result<SuiteReport, OracleError
     for &(style_id, expected_bond_pt) in EXPECTED_STYLES {
         match styles.get(style_id) {
             Some(st) => {
-                if (st.geometry.fixed_bond_length_pt - expected_bond_pt).abs() >= 1e-9 {
+                if !((st.geometry.fixed_bond_length_pt - expected_bond_pt).abs() < 1e-9) {
                     failures.push(format!(
                         "style {style_id} fixed_bond_length_pt={} != {expected_bond_pt}",
                         st.geometry.fixed_bond_length_pt
@@ -421,8 +421,8 @@ pub fn run_v7_layout_render(repo_root: &Path) -> Result<SuiteReport, OracleError
         let median_len = median_bond_length_pt(&scene)
             .ok_or_else(|| OracleError::Schema(format!("{name}: no bonds in scene")))?;
         let err_pt = (median_len - acs_style.geometry.fixed_bond_length_pt).abs();
-        max_bond_len_err_pt = max_bond_len_err_pt.max(err_pt);
-        if err_pt >= 0.01 {
+        update_max_err(&mut max_bond_len_err_pt, err_pt);
+        if !(err_pt < 0.01) {
             failures.push(format!(
                 "{name} (ACS 14.4pt): median bond length {median_len:.4} pt err {err_pt:.4} >= 0.01 pt"
             ));
@@ -452,8 +452,8 @@ pub fn run_v7_layout_render(repo_root: &Path) -> Result<SuiteReport, OracleError
             let median_len = median_bond_length_pt(&scene)
                 .ok_or_else(|| OracleError::Schema(format!("{style_id}/Aspirin: no bonds")))?;
             let err_pt = (median_len - expected_bond_pt).abs();
-            max_bond_len_err_pt = max_bond_len_err_pt.max(err_pt);
-            if err_pt >= 0.01 {
+            update_max_err(&mut max_bond_len_err_pt, err_pt);
+            if !(err_pt < 0.01) {
                 failures.push(format!(
                     "{style_id}/Aspirin: median bond length {median_len:.4} pt != {expected_bond_pt} pt"
                 ));

@@ -2123,16 +2123,16 @@ pub(crate) fn draw_pdf_plate_stamp(
     shaper: &mut TextShaper,
 ) {
     let s = cs.scale as f32;
-    surface.push_transform(&Transform::from_row(
-        s,
-        0.0,
-        0.0,
-        s,
-        cs.rect_x as f32 - cs.display.bounds.min_x * s,
-        cs.rect_y as f32 - cs.display.bounds.min_y * s,
-    ));
+    let tx = cs.rect_x as f32 - cs.display.bounds.min_x * s;
+    let ty = cs.rect_y as f32 - cs.display.bounds.min_y * s;
+    if !s.is_finite() || s <= 0.0 || !tx.is_finite() || !ty.is_finite() {
+        return;
+    }
+    surface.push_transform(&Transform::from_row(s, 0.0, 0.0, s, tx, ty));
     let draw_poly = |surface: &mut Surface<'_>, poly: &DisplayPolygon| {
-        if poly.points.len() < 3 {
+        if poly.points.len() < 3
+            || !poly.points.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+        {
             return;
         }
         let mut pb = PathBuilder::new();
@@ -2144,7 +2144,10 @@ pub(crate) fn draw_pdf_plate_stamp(
         crate::spectrum2d::fill_builder(surface, pb, poly.color_rgba);
     };
     let draw_line = |surface: &mut Surface<'_>, l: &DisplayLine| {
-        if !(l.width_pt > 0.0 && [l.x1, l.y1, l.x2, l.y2].iter().all(|v| v.is_finite())) {
+        if !(l.width_pt.is_finite()
+            && l.width_pt > 0.0
+            && [l.x1, l.y1, l.x2, l.y2].iter().all(|v| v.is_finite()))
+        {
             return;
         }
         let mut pb = PathBuilder::new();
@@ -2169,10 +2172,29 @@ pub(crate) fn draw_pdf_plate_stamp(
             let mut pb = PathBuilder::new();
             for &verb in &vp.verbs {
                 match verb {
-                    PathVerb::MoveTo(p) => pb.move_to(p[0], p[1]),
-                    PathVerb::LineTo(p) => pb.line_to(p[0], p[1]),
-                    PathVerb::QuadTo(c, p) => pb.quad_to(c[0], c[1], p[0], p[1]),
-                    PathVerb::CurveTo(c1, c2, p) => pb.cubic_to(c1[0], c1[1], c2[0], c2[1], p[0], p[1]),
+                    PathVerb::MoveTo(p) => {
+                        if p[0].is_finite() && p[1].is_finite() {
+                            pb.move_to(p[0], p[1]);
+                        }
+                    }
+                    PathVerb::LineTo(p) => {
+                        if p[0].is_finite() && p[1].is_finite() {
+                            pb.line_to(p[0], p[1]);
+                        }
+                    }
+                    PathVerb::QuadTo(c, p) => {
+                        if [c[0], c[1], p[0], p[1]].iter().all(|v| v.is_finite()) {
+                            pb.quad_to(c[0], c[1], p[0], p[1]);
+                        }
+                    }
+                    PathVerb::CurveTo(c1, c2, p) => {
+                        if [c1[0], c1[1], c2[0], c2[1], p[0], p[1]]
+                            .iter()
+                            .all(|v| v.is_finite())
+                        {
+                            pb.cubic_to(c1[0], c1[1], c2[0], c2[1], p[0], p[1]);
+                        }
+                    }
                     PathVerb::Close => pb.close(),
                 }
             }
@@ -2181,7 +2203,10 @@ pub(crate) fn draw_pdf_plate_stamp(
         if let Some(fill) = vp.fill_rgba {
             crate::spectrum2d::fill_builder(surface, build(), fill);
         }
-        if let Some(stroke) = vp.stroke_rgba.filter(|_| vp.stroke_width_pt > 0.0) {
+        if let Some(stroke) = vp
+            .stroke_rgba
+            .filter(|_| vp.stroke_width_pt.is_finite() && vp.stroke_width_pt > 0.0)
+        {
             let cap = match vp.stroke_cap {
                 LineCap::Round => KrillaLineCap::Round,
                 LineCap::Butt => KrillaLineCap::Butt,
@@ -2246,7 +2271,11 @@ pub(crate) fn draw_pdf_plate_stamp(
     }
 }
 
-fn select_1d_stamp_rect(dl: &SpectrumDrawList, spec: &SpectrumExportSpec, bn: Option<[f64; 4]>) -> (f64, f64, f64, f64) {
+fn select_1d_stamp_rect(
+    dl: &SpectrumDrawList,
+    spec: &SpectrumExportSpec,
+    bn: Option<[f64; 4]>,
+) -> Result<(f64, f64, f64, f64), RenderError> {
     let full = PlotFrame {
         left: 18.0,
         top: 24.0,
@@ -2259,8 +2288,13 @@ fn select_1d_stamp_rect(dl: &SpectrumDrawList, spec: &SpectrumExportSpec, bn: Op
         is_inset: false,
     };
     if let Some(b) = bn {
+        if !b.iter().all(|v| v.is_finite()) {
+            return Err(RenderError::Svg(format!(
+                "non-finite structure stamp box_norm {b:?}"
+            )));
+        }
         let r = inset_rect(&full, b);
-        return (r.x, r.y, r.w, r.h);
+        return Ok((r.x, r.y, r.w, r.h));
     }
     // Collect existing inset and legend rectangles so the stamped structure never overlaps them.
     let taken: Vec<RectOp> = dl
@@ -2276,7 +2310,7 @@ fn select_1d_stamp_rect(dl: &SpectrumDrawList, spec: &SpectrumExportSpec, bn: Op
         .collect();
     let cand = free_inset_box(&full, &taken, &[], full.left + 0.82 * full.w);
     let r = inset_rect(&full, [cand[0], cand[1], cand[2].min(0.32), cand[3].min(0.38)]);
-    (r.x, r.y, r.w, r.h)
+    Ok((r.x, r.y, r.w, r.h))
 }
 
 /// Renders a WYSIWYG 1D NMR spectrum plate SVG with an optional stamped assigned chemical structure.
@@ -2288,7 +2322,7 @@ pub fn render_spectrum_plate_svg(
     let dl = build_draw_list(spec)?;
     let compiled_stamp = match stamp {
         Some(st) => {
-            let rect = select_1d_stamp_rect(&dl, spec, st.box_norm);
+            let rect = select_1d_stamp_rect(&dl, spec, st.box_norm)?;
             compile_plate_stamp(st, rect, fonts)?
         }
         None => None,
@@ -2314,7 +2348,7 @@ pub fn render_spectrum_plate_pdf(
     let dl = build_draw_list(spec)?;
     let compiled_stamp = match stamp {
         Some(st) => {
-            let rect = select_1d_stamp_rect(&dl, spec, st.box_norm);
+            let rect = select_1d_stamp_rect(&dl, spec, st.box_norm)?;
             compile_plate_stamp(st, rect, fonts)?
         }
         None => None,
@@ -2717,5 +2751,101 @@ mod tests {
             svg4.contains(">7.2602<") && svg4.contains(">7.2614<"),
             "ultra-narrow zoom (0.0002 ppm step) must format ticks to 4 decimal places"
         );
+    }
+
+    #[test]
+    fn bh2_p1_4_1d_plate_stamp_rejects_non_finite_box_norm_and_skips_non_finite_pdf_primitives() {
+        let spec = synthetic_1h_spec(false);
+        let mut scene = SceneGraph::default();
+        scene
+            .atoms
+            .push(chem_model::SceneAtom::new(chem_model::AtomId(1), "C", 0.0, 0.0));
+        scene
+            .atoms
+            .push(chem_model::SceneAtom::new(chem_model::AtomId(2), "O", 14.4, 0.0));
+        scene.bonds.push(chem_model::SceneBond::new(
+            chem_model::BondId(1),
+            chem_model::AtomId(1),
+            chem_model::AtomId(2),
+            chem_model::BondOrder::Single,
+        ));
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let style = chem_model::load_styles_dir(&root.join("styles"))
+            .expect("load styles")["acs_journal_14_4pt"]
+            .clone();
+        let mut fonts = FontRegistry::new();
+        for bad_box in [
+            [f64::NAN, 0.05, 0.3, 0.3],
+            [0.05, f64::INFINITY, 0.3, 0.3],
+            [0.05, 0.05, f64::NEG_INFINITY, 0.3],
+        ] {
+            let stamp = SpectrumPlateStamp {
+                scene: scene.clone(),
+                style: style.clone(),
+                compound_code: Some("1a".to_owned()),
+                box_norm: Some(bad_box),
+                show_cip_labels: false,
+                show_atom_numbers: false,
+            };
+            assert!(render_spectrum_plate_svg(&spec, Some(&stamp), &mut fonts).is_err());
+            assert!(render_spectrum_plate_pdf(&spec, Some(&stamp), &mut fonts).is_err());
+        }
+
+        // Non-finite polygon / vector path vertices in draw_pdf_plate_stamp must not panic.
+        let mut doc = crate::spectrum2d::new_pdf_1_4(Metadata::new()).expect("doc");
+        let mut page = doc.start_page_with(PageSettings::new(Size::from_wh(200.0, 120.0).unwrap()));
+        let mut surface = page.surface();
+        let cs = CompiledPlateStamp {
+            display: DisplayScene {
+                flags: 0,
+                bounds: chem_layout::RectF {
+                    min_x: 0.0,
+                    min_y: 0.0,
+                    max_x: 50.0,
+                    max_y: 50.0,
+                },
+                backdrop_polygons: vec![DisplayPolygon {
+                    points: vec![[f32::NAN, 0.0], [10.0, 0.0], [5.0, 10.0]],
+                    color_rgba: 0x0000_00FF,
+                }],
+                backdrop_lines: Vec::new(),
+                lines: Vec::new(),
+                polygons: vec![DisplayPolygon {
+                    points: vec![[0.0, f32::INFINITY], [10.0, 0.0], [5.0, 10.0]],
+                    color_rgba: 0x0000_00FF,
+                }],
+                glyph_runs: Vec::new(),
+                glyph_outlines: Vec::new(),
+                hit_entries: Vec::new(),
+                label_boxes: Vec::new(),
+                semantic_groups: Vec::new(),
+                vector_paths: vec![DisplayVectorPath {
+                    group_id: "g1".to_owned(),
+                    verbs: vec![
+                        PathVerb::MoveTo([f32::NAN, 0.0]),
+                        PathVerb::LineTo([10.0, f32::INFINITY]),
+                        PathVerb::QuadTo([f32::NAN, 1.0], [2.0, 3.0]),
+                        PathVerb::CurveTo([0.0, 0.0], [f32::NEG_INFINITY, 1.0], [2.0, 3.0]),
+                        PathVerb::Close,
+                    ],
+                    fill_rgba: Some(0x1122_33FF),
+                    stroke_rgba: Some(0x4455_66FF),
+                    stroke_width_pt: 1.0,
+                    stroke_cap: LineCap::Round,
+                    dashed: false,
+                    layer: VectorPathLayer::Front,
+                }],
+            },
+            rect_x: 10.0,
+            rect_y: 10.0,
+            scale: 1.0,
+            code_label: None,
+        };
+        let mut shaper = TextShaper::new();
+        draw_pdf_plate_stamp(&mut surface, &cs, &mut shaper);
+        surface.finish();
+        page.finish();
+        let pdf = crate::spectrum2d::finish_pdf_1_4(doc).expect("valid PDF 1.4");
+        assert!(pdf.starts_with(b"%PDF-1.4"));
     }
 }

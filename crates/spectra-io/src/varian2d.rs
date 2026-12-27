@@ -18,8 +18,8 @@ use num_complex::Complex64;
 use serde::Serialize;
 
 use crate::bruker::{
-    AcquisitionParams, ByteOrder, SampleType, find_file_case_insensitive, read_file_bounded,
-    sha256_hex,
+    AcquisitionParams, ByteOrder, SampleType, find_entry_for_open_case_insensitive,
+    read_file_bounded, reject_dir_symlink, sha256_hex,
 };
 use crate::error::SpectraIoError;
 use crate::varian::{
@@ -178,8 +178,10 @@ impl Varian2D {
     /// [`MAX_PROCPAR_BYTES`], and everything [`Self::parse_bytes`] rejects.
     pub fn read(dir: impl AsRef<Path>) -> Result<Self, SpectraIoError> {
         let dir = dir.as_ref();
-        let locate =
-            |name: &str| find_file_case_insensitive(dir, name).unwrap_or_else(|| dir.join(name));
+        reject_dir_symlink(dir)?;
+        let locate = |name: &str| {
+            find_entry_for_open_case_insensitive(dir, name).unwrap_or_else(|| dir.join(name))
+        };
         let procpar = read_file_bounded(&locate("procpar"), MAX_PROCPAR_BYTES)?;
         let fid = read_file_bounded(&locate("fid"), MAX_VARIAN_2D_BYTES)?;
         let mut out = Self::parse_bytes(&procpar, &fid)?;

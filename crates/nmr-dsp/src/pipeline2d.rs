@@ -23,7 +23,6 @@ use num_complex::Complex64;
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 use spectra_io::bruker2d::{Bruker2D, Experiment2DType, FnMode2D};
-use spectra_io::resolve_group_delay;
 
 use crate::apodize::apply_first_point_scale;
 use crate::baseline::{BaselineMethod, subtract_baseline_in_place};
@@ -223,7 +222,11 @@ impl RawMatrix2D {
             pulprog,
         };
 
-        let (grpdly, _) = resolve_group_delay(&exp.acqus);
+        let grpdly = crate::digital_filter::analyze_digital_filter(
+            &exp.acqus,
+            ser.row(0).unwrap_or(&[]),
+        )
+        .effective_grpdly;
         let magnitude_mode = quad_f1 == QuadMode2D::MagnitudeQF
             || (matches!(
                 exp.experiment_type,

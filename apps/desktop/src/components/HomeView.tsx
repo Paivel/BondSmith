@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { lookupGetStatus, type LookupStatusDto, type RuntimeCapabilities } from "../ipc/client";
-import { LAB_EXAMPLES, type LabExampleId } from "./ExamplesGalleryModal";
+import { LAB_EXAMPLES, type LabExampleId } from "../data/labExamples";
 
 export const HOME_STARTUP_STORAGE_KEY = "bondsmith:show-home-on-startup:v1";
 
@@ -33,6 +33,7 @@ export interface HomeViewProps {
   readonly rdkitAvailable: boolean;
   readonly capabilities: RuntimeCapabilities;
   readonly showHomeOnStartup: boolean;
+  readonly blockingModalOpen?: boolean;
   readonly exampleLoadingId?: LabExampleId | null;
   readonly onToggleShowHomeOnStartup: (next: boolean) => void;
   readonly onResumeWorkspace: () => void;
@@ -65,6 +66,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   rdkitAvailable,
   capabilities,
   showHomeOnStartup,
+  blockingModalOpen = false,
   exampleLoadingId = null,
   onToggleShowHomeOnStartup,
   onResumeWorkspace,
@@ -102,15 +104,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
   }, [capabilities.open_lookup]);
 
   useEffect(() => {
+    if (blockingModalOpen) return;
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
         onResumeWorkspace();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onResumeWorkspace]);
+  }, [blockingModalOpen, onResumeWorkspace]);
 
   const totalLookupRows =
     (lookupStatus?.reaction_count ?? 0) +

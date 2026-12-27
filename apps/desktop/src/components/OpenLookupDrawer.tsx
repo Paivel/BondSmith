@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   lookupBlurReactionPreview,
   lookupCompoundNovelty,
@@ -17,6 +17,7 @@ import {
   type StoichiometryTransferPayloadDto,
   type TransformationClusterCardDto,
 } from "../ipc/client";
+import { isSafeExternalUrl } from "./MarkdownChem";
 import { ResizeHandle } from "./ResizeHandle";
 
 export type OpenLookupMode = "reactions" | "compound";
@@ -47,7 +48,10 @@ export interface OpenLookupDrawerProps {
   readonly activeSolvent?: string;
   readonly onSendToStoichiometry: (payload: StoichiometryTransferPayloadDto) => void;
   readonly onOverlayLitNmr: (spec: LitNmrOverlaySpecDto) => void;
+  readonly onOpenSmilesOnDraw?: (smiles: string, label?: string) => void;
   readonly onToast: (kind: "ok" | "info" | "error", text: string) => void;
+  readonly privacyMode?: LookupPrivacyModeDto;
+  readonly onChangePrivacyMode?: (mode: LookupPrivacyModeDto) => void;
   readonly widthPx?: number;
   readonly onResizeWidth?: (nextPx: number) => void;
   readonly resizable?: boolean;
@@ -494,13 +498,36 @@ function greenSolventMeta(rating: GreenSolventRatingDto): { label: string; cls: 
   }
 }
 
-function splitReactionSmiles(raw: string): { reactant: string; product: string } | null {
-  const parts = raw.split(">>");
-  if (parts.length !== 2) return null;
-  const r = parts[0]!.trim();
-  const p = parts[1]!.trim();
-  if (!r || !p) return null;
-  return { reactant: r, product: p };
+function splitReactionSmiles(raw: string): { reactant: string; agent: string; product: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.includes(">")) return null;
+  const parts = trimmed.split(">");
+  if (parts.length !== 3) return null;
+  const reactant = parts[0]!.trim();
+  const agent = parts[1]!.trim();
+  const product = parts[2]!.trim();
+  if (!reactant || !product) return null;
+  return { reactant, agent, product };
+}
+
+function looksLikeSmilesQuery(q: string): boolean {
+  if (!q || /\s/.test(q)) return false;
+  if (/[=#@\[\]()\\/]/.test(q)) return true;
+  // Ring-closure SMILES like c1ccccc1, C1CCCCC1, c1ccncc1
+  if (/^(?:Br|Cl|Si|[BCNOFPSIcbnops0-9%])+$/.test(q) && /\d/.test(q) && /[cCnNoOsSpP]/.test(q)) {
+    return true;
+  }
+  // Simple acyclic organic SMILES like CCO, CCCO, CCN, CCCl, CCBr (avoids solvent/reagent acronyms)
+  if (/^[CNOSF]*(?:CC|CO|CN|CS|CF|CCl|CBr)[CNOSFClBr]*$/.test(q) && q.length >= 2) {
+    return true;
+  }
+  return false;
+}
+
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
 }
 
 export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
@@ -511,11 +538,12 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
   activeCompoundName,
   activeSmiles,
   activeInchiKey,
-  activeNucleus,
-  activeSolvent,
   onSendToStoichiometry,
   onOverlayLitNmr,
+  onOpenSmilesOnDraw,
   onToast,
+  privacyMode: controlledPrivacyMode,
+  onChangePrivacyMode,
   widthPx = 440,
   onResizeWidth,
   resizable = false,
@@ -524,7 +552,19 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
 }) => {
   const [mode, setMode] = useState<OpenLookupMode>("reactions");
   const [status, setStatus] = useState<LookupStatusDto | null>(null);
-  const [privacyMode, setPrivacyMode] = useState<LookupPrivacyModeDto>("strict_offline");
+  const [internalPrivacyMode, setInternalPrivacyMode] =
+    useState<LookupPrivacyModeDto>("strict_offline");
+  const privacyMode = controlledPrivacyMode ?? internalPrivacyMode;
+  const setPrivacyMode = useCallback(
+    (next: LookupPrivacyModeDto) => {
+      if (onChangePrivacyMode) {
+        onChangePrivacyMode(next);
+      } else {
+        setInternalPrivacyMode(next);
+      }
+    },
+    [onChangePrivacyMode],
+  );
 
   // Reaction search state
   const [rxnQuery, setRxnQuery] = useState<string>("");
@@ -543,10 +583,15 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
   // Compound novelty & Reference NMR state
   const [compoundQuery, setCompoundQuery] = useState<string>("");
   const [compoundInchiKey, setCompoundInchiKey] = useState<string>("");
+  const [nmrNucleusFilter, setNmrNucleusFilter] = useState<"all" | "1H" | "13C">("all");
   const [compoundBusy, setCompoundBusy] = useState<boolean>(false);
   const [compoundResult, setCompoundResult] = useState<CompoundLookupResponseDto | null>(null);
   const [nmrOverlays, setNmrOverlays] = useState<readonly LitNmrOverlaySpecDto[]>([]);
   const [compoundError, setCompoundError] = useState<string | null>(null);
+
+  const rxnReqSeqRef = useRef<number>(0);
+  const cmpdReqSeqRef = useRef<number>(0);
+  const userSelectedPrivacyRef = useRef<boolean>(false);
 
   useLayoutEffect(() => {
     ensureDrawerStyles();
@@ -562,8 +607,8 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
         setStatus(st);
         if (st.zero_egress_locked) {
           setPrivacyMode("strict_offline");
-        } else {
-          setPrivacyMode(st.privacy_mode);
+        } else if (controlledPrivacyMode === undefined && !userSelectedPrivacyRef.current) {
+          setInternalPrivacyMode(st.privacy_mode);
         }
       })
       .catch(() => {
@@ -572,7 +617,7 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [controlledPrivacyMode, open, setPrivacyMode]);
 
   const runReactionSearch = useCallback(
     async (opts?: {
@@ -580,37 +625,48 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
       tClass?: string;
       blurredCenter?: string | null;
       modeOverride?: LookupPrivacyModeDto;
+      excludePropheticOverride?: boolean;
+      resetBlur?: boolean;
     }) => {
+      const seq = ++rxnReqSeqRef.current;
       const effectiveRxn = (opts?.rxnSmiles ?? rxnQuery).trim();
       const effectiveClass = (opts?.tClass ?? transformationClass).trim();
       const effectivePrivacy = opts?.modeOverride ?? privacyMode;
+      const effectiveBlurApproved = opts?.resetBlur ? false : blurApproved;
+      const effectiveBlurPreviewSmiles = opts?.resetBlur
+        ? null
+        : blurPreview?.blurred_reaction_smiles ?? null;
+      const excludeProphetic =
+        opts?.excludePropheticOverride !== undefined
+          ? opts.excludePropheticOverride
+          : !showProphetic;
 
       // When k-anonymity + Reaction-Center Blur is active with a full reaction SMILES,
       // generate the Visual Stub Preview first unless already approved.
+      const splitForBlur = splitReactionSmiles(effectiveRxn);
       if (
         effectivePrivacy === "k_anonymity_and_blurred" &&
-        effectiveRxn.includes(">>") &&
+        splitForBlur !== null &&
         !opts?.blurredCenter &&
-        !blurApproved
+        !effectiveBlurApproved
       ) {
-        const split = splitReactionSmiles(effectiveRxn);
-        if (split) {
-          setRxnBusy(true);
-          setRxnError(null);
-          try {
-            const preview = await lookupBlurReactionPreview({
-              reactant_smiles: split.reactant,
-              product_smiles: split.product,
-              radius_bonds: 2,
-            });
-            setBlurPreview(preview);
-            setRxnBusy(false);
-            return;
-          } catch (err) {
-            setRxnError(err instanceof Error ? err.message : String(err));
-            setRxnBusy(false);
-            return;
-          }
+        setRxnBusy(true);
+        setRxnError(null);
+        try {
+          const preview = await lookupBlurReactionPreview({
+            reactant_smiles: splitForBlur.reactant,
+            product_smiles: splitForBlur.product,
+            radius_bonds: 2,
+          });
+          if (rxnReqSeqRef.current !== seq) return;
+          setBlurPreview(preview);
+          setRxnBusy(false);
+          return;
+        } catch (err) {
+          if (rxnReqSeqRef.current !== seq) return;
+          setRxnError(err instanceof Error ? err.message : String(err));
+          setRxnBusy(false);
+          return;
         }
       }
 
@@ -620,14 +676,14 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
         const parsedMaxTemp = maxTempC.trim() ? Number(maxTempC) : null;
         const effectiveBlurred =
           effectivePrivacy === "k_anonymity_and_blurred"
-            ? opts?.blurredCenter ?? blurPreview?.blurred_reaction_smiles ?? null
+            ? opts?.blurredCenter ?? effectiveBlurPreviewSmiles
             : null;
         const res = await lookupReactionPrecedents({
           transformation_class: effectiveClass || null,
           reaction_smiles: effectiveBlurred ? null : effectiveRxn || null,
           blurred_center_smiles: effectiveBlurred,
           use_blurred_center: effectivePrivacy === "k_anonymity_and_blurred",
-          exclude_prophetic: !showProphetic,
+          exclude_prophetic: excludeProphetic,
           green_solvent_only: greenOnly,
           max_temp_c: parsedMaxTemp !== null && Number.isFinite(parsedMaxTemp) ? parsedMaxTemp : null,
           metal_filter: metalFilter.trim() || null,
@@ -635,11 +691,15 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
           limit_clusters: 24,
           privacy_mode: effectivePrivacy,
         });
+        if (rxnReqSeqRef.current !== seq) return;
         setRxnResult(res);
       } catch (err) {
+        if (rxnReqSeqRef.current !== seq) return;
         setRxnError(err instanceof Error ? err.message : String(err));
       } finally {
-        setRxnBusy(false);
+        if (rxnReqSeqRef.current === seq) {
+          setRxnBusy(false);
+        }
       }
     },
     [
@@ -656,40 +716,77 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
   );
 
   const runCompoundSearch = useCallback(
-    async (opts?: { nameOrSmiles?: string; inchikey?: string }) => {
+    async (opts?: {
+      nameOrSmiles?: string;
+      inchikey?: string;
+      nucleusOverride?: "all" | "1H" | "13C";
+    }) => {
+      const seq = ++cmpdReqSeqRef.current;
       const qText = (opts?.nameOrSmiles ?? compoundQuery).trim();
       const ik = (opts?.inchikey ?? compoundInchiKey).trim();
+      const nucFilter = opts?.nucleusOverride ?? nmrNucleusFilter;
       setCompoundBusy(true);
       setCompoundError(null);
       try {
-        const looksLikeSmiles = /[=#@\[\]()\\/]/.test(qText) && !/\s/.test(qText);
+        const bothEmpty = qText.length === 0 && ik.length === 0;
+        const isSmiles = qText.length > 0 && looksLikeSmilesQuery(qText);
+        const querySmiles =
+          qText.length > 0
+            ? isSmiles
+              ? qText
+              : null
+            : bothEmpty
+              ? activeSmiles || null
+              : null;
+        const queryName =
+          qText.length > 0
+            ? !isSmiles
+              ? qText
+              : null
+            : bothEmpty
+              ? activeCompoundName || null
+              : null;
+        const queryIk = ik || (bothEmpty ? activeInchiKey || null : null);
         const [compRes, nmrRes] = await Promise.all([
           lookupCompoundNovelty({
-            inchikey: ik || null,
-            smiles: looksLikeSmiles ? qText : activeSmiles || null,
-            name: !looksLikeSmiles ? qText || activeCompoundName || null : activeCompoundName || null,
+            inchikey: queryIk,
+            smiles: querySmiles,
+            name: queryName,
             include_connectivity_layer_matches: true,
             include_byoc: true,
             include_chembl_share_alike: true,
             privacy_mode: privacyMode,
           }),
           lookupReferenceNmr({
-            inchikey: ik || null,
-            compound_name: !looksLikeSmiles ? qText || activeCompoundName || null : activeCompoundName || null,
-            nucleus: activeNucleus === "13C" ? "13C" : activeNucleus === "1H" ? "1H" : null,
-            solvent: activeSolvent || null,
+            inchikey: queryIk,
+            smiles: querySmiles,
+            compound_name: queryName,
+            nucleus: nucFilter === "all" ? null : nucFilter,
+            solvent: null,
             limit: 12,
           }),
         ]);
+        if (cmpdReqSeqRef.current !== seq) return;
         setCompoundResult(compRes);
         setNmrOverlays(nmrRes.overlays);
       } catch (err) {
+        if (cmpdReqSeqRef.current !== seq) return;
         setCompoundError(err instanceof Error ? err.message : String(err));
       } finally {
-        setCompoundBusy(false);
+        if (cmpdReqSeqRef.current === seq) {
+          setCompoundBusy(false);
+        }
       }
     },
-    [activeCompoundName, activeNucleus, activeSmiles, activeSolvent, compoundInchiKey, compoundQuery, privacyMode],
+    [
+      activeCompoundName,
+      activeInchiKey,
+      activeSmiles,
+      compoundInchiKey,
+      compoundQuery,
+      nmrNucleusFilter,
+      privacyMode,
+    ],
   );
 
   // Sync context when opened from DrawCanvas right-click or Mod+Shift+F
@@ -708,7 +805,9 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
       const nextClass = initialContext.transformationHint || "";
       setRxnQuery(nextRxn);
       setTransformationClass(nextClass);
-      void runReactionSearch({ rxnSmiles: nextRxn, tClass: nextClass });
+      if (nextRxn.trim().length > 0 || nextClass.trim().length > 0) {
+        void runReactionSearch({ rxnSmiles: nextRxn, tClass: nextClass, resetBlur: true });
+      }
     } else {
       const nextName = initialContext.compoundName || activeCompoundName || "";
       const nextIk = initialContext.inchikey || activeInchiKey || "";
@@ -725,9 +824,13 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
   const handleRequestBlurPreview = useCallback(async () => {
     const split = splitReactionSmiles(rxnQuery);
     if (!split) {
-      onToast("info", "Enter a reaction SMILES (reactants>>products) to preview Reaction-Center Blur");
+      onToast(
+        "info",
+        "Enter a reaction SMILES (reactants>>products or reactants>agents>products) to preview Reaction-Center Blur",
+      );
       return;
     }
+    const seq = ++rxnReqSeqRef.current;
     setRxnBusy(true);
     setRxnError(null);
     try {
@@ -736,12 +839,16 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
         product_smiles: split.product,
         radius_bonds: 2,
       });
+      if (rxnReqSeqRef.current !== seq) return;
       setBlurPreview(prev);
       setBlurApproved(false);
     } catch (err) {
+      if (rxnReqSeqRef.current !== seq) return;
       setRxnError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRxnBusy(false);
+      if (rxnReqSeqRef.current === seq) {
+        setRxnBusy(false);
+      }
     }
   }, [onToast, rxnQuery]);
 
@@ -765,6 +872,20 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
 
   const shards = status?.shards ?? [];
   const kAnonPrefix = (compoundInchiKey || activeInchiKey || "").trim().toUpperCase().slice(0, 4);
+  const totalLocalRecords =
+    (status?.reaction_count ?? 0) + (status?.compound_count ?? 0) + (status?.nmr_ref_count ?? 0);
+  const isBundledSeedPack =
+    status?.pack_source === "bundled_seed_pack" ||
+    (status != null &&
+      status.pack_source !== "bench_pack" &&
+      totalLocalRecords > 0 &&
+      totalLocalRecords < 5000);
+  const isBenchPack =
+    status != null &&
+    !isBundledSeedPack &&
+    (status.pack_source === "bench_pack" ||
+      (status.pack_source ?? "").toLowerCase().includes("bench") ||
+      totalLocalRecords >= 5000);
 
   return (
     <aside
@@ -840,6 +961,7 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
             aria-checked={privacyMode === "strict_offline"}
             className={`bs-lookup-mode-pill ${privacyMode === "strict_offline" ? "is-active" : ""}`}
             onClick={() => {
+              userSelectedPrivacyRef.current = true;
               setPrivacyMode("strict_offline");
               setBlurPreview(null);
             }}
@@ -858,7 +980,9 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
             }
             className={`bs-lookup-mode-pill ${privacyMode === "k_anonymity_and_blurred" ? "is-active" : ""}`}
             onClick={() => {
+              userSelectedPrivacyRef.current = true;
               setPrivacyMode("k_anonymity_and_blurred");
+              setBlurPreview(null);
               setBlurApproved(false);
             }}
           >
@@ -875,7 +999,12 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                 : "Opt-in live HTTPS search: PubChem (120M+), EMBL-EBI ChEMBL (2.5M), OpenAlex (250M+) & ChemRxiv"
             }
             className={`bs-lookup-mode-pill ${privacyMode === "federated_open_allowlist" ? "is-active" : ""}`}
-            onClick={() => setPrivacyMode("federated_open_allowlist")}
+            onClick={() => {
+              userSelectedPrivacyRef.current = true;
+              setPrivacyMode("federated_open_allowlist");
+              setBlurPreview(null);
+              setBlurApproved(false);
+            }}
           >
             Online (PubChem · OpenAlex)
           </button>
@@ -913,6 +1042,56 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
             </span>
           )}
         </div>
+
+        {/* Compact Pack Status Strip */}
+        {status && (
+          <div
+            className="bs-lookup-shield-row"
+            style={{
+              paddingTop: 4,
+              borderTop: "1px dashed var(--border-subtle)",
+              fontSize: 10,
+            }}
+            aria-label="Local lookup pack status"
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+              <span
+                className={`bs-lookup-badge ${isBenchPack ? "is-green" : "is-amber"}`}
+                title={status.pack_dir ?? status.pack_source ?? undefined}
+              >
+                {isBenchPack
+                  ? `${totalLocalRecords >= 1000 ? `${formatCompactCount(totalLocalRecords)} ` : "648k "}Bench Pack`
+                  : "Bundled Seed Pack · install 49.95 MiB Bench Pack"}
+              </span>
+              <span className="mono" style={{ fontSize: 9.5, color: "var(--ink-secondary)" }}>
+                {formatCompactCount(status.reaction_count ?? 0)} rxns ·{" "}
+                {formatCompactCount(status.compound_count ?? 0)} cmpds ·{" "}
+                {formatCompactCount(status.nmr_ref_count ?? 0)} NMR
+              </span>
+            </div>
+            {isBundledSeedPack &&
+              !zeroEgressLocked &&
+              privacyMode !== "federated_open_allowlist" && (
+                <button
+                  type="button"
+                  className="mini-link-btn"
+                  onClick={() => {
+                    userSelectedPrivacyRef.current = true;
+                    setPrivacyMode("federated_open_allowlist");
+                    setBlurPreview(null);
+                    setBlurApproved(false);
+                  }}
+                >
+                  Switch to Online
+                </button>
+              )}
+          </div>
+        )}
+        {status?.pack_warning && (
+          <div className="bs-lookup-badge is-amber" role="status" style={{ whiteSpace: "normal" }}>
+            {status.pack_warning}
+          </div>
+        )}
       </div>
 
       {/* Mode Switcher: Surface 1 (Reactions) vs Surface 2 (Compound Novelty & Ref NMR) */}
@@ -954,6 +1133,7 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                   value={rxnQuery}
                   onChange={(e) => {
                     setRxnQuery(e.target.value);
+                    setBlurPreview(null);
                     setBlurApproved(false);
                   }}
                   placeholder="Reaction SMILES (e.g. Brc1ccccc1.OB(O)c1ccccc1>>c1ccc(-c2ccccc2)cc1)"
@@ -1004,7 +1184,7 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                     placeholder="Pd"
                   />
                 </label>
-                {privacyMode === "k_anonymity_and_blurred" && rxnQuery.includes(">>") && (
+                {privacyMode === "k_anonymity_and_blurred" && splitReactionSmiles(rxnQuery) !== null && (
                   <button
                     type="button"
                     className="mini-link-btn"
@@ -1198,14 +1378,7 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                         const next = !showProphetic;
                         setShowProphetic(next);
                         if (next && rxnResult.prophetic_quarantine.length === 0) {
-                          void lookupReactionPrecedents({
-                            transformation_class: transformationClass.trim() || null,
-                            reaction_smiles: rxnQuery.trim() || null,
-                            exclude_prophetic: false,
-                            green_solvent_only: greenOnly,
-                            include_share_alike_shards: true,
-                            privacy_mode: privacyMode,
-                          }).then(setRxnResult);
+                          void runReactionSearch({ excludePropheticOverride: false });
                         }
                       }}
                     >
@@ -1266,14 +1439,18 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                     {rxnResult.secondary_literature_strip.slice(0, 12).map((ptr) => (
                       <div key={ptr.doi} className="bs-lookup-lit-item">
                         <div className="bs-lookup-shield-row">
-                          <a
-                            href={ptr.external_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="bs-lookup-link"
-                          >
-                            {ptr.title}
-                          </a>
+                          {isSafeExternalUrl(ptr.external_url) ? (
+                            <a
+                              href={ptr.external_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="bs-lookup-link"
+                            >
+                              {ptr.title}
+                            </a>
+                          ) : (
+                            <span>{ptr.title}</span>
+                          )}
                           <span className="bs-lookup-badge">
                             {ptr.badge ||
                               (ptr.source_kind.toLowerCase().includes("orgsynth")
@@ -1326,12 +1503,40 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                   className="bs-lookup-input"
                   value={compoundQuery}
                   onChange={(e) => setCompoundQuery(e.target.value)}
-                  placeholder="Name or SMILES (e.g. Aspirin, Ibuprofen)"
+                  placeholder="Name or SMILES (e.g. Aspirin, c1ccccc1, CCO)"
                   aria-label="Compound name or SMILES"
                 />
                 <button type="submit" className="primary-btn" disabled={compoundBusy}>
                   {compoundBusy ? "Checking…" : "Check"}
                 </button>
+              </div>
+              <div className="bs-lookup-filters">
+                <span>Ref NMR Nucleus:</span>
+                <div className="bs-lookup-scale-tabs" role="radiogroup" aria-label="Reference NMR nucleus filter">
+                  {(
+                    [
+                      ["all", "All"],
+                      ["1H", "¹H"],
+                      ["13C", "¹³C"],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      role="radio"
+                      aria-checked={nmrNucleusFilter === val}
+                      className={`bs-lookup-scale-tab ${nmrNucleusFilter === val ? "is-active" : ""}`}
+                      onClick={() => {
+                        setNmrNucleusFilter(val);
+                        if (compoundResult || nmrOverlays.length > 0) {
+                          void runCompoundSearch({ nucleusOverride: val });
+                        }
+                      }}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
               </div>
             </form>
 
@@ -1346,21 +1551,29 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                 <div className="bs-lookup-card">
                   <div className="bs-lookup-shield-row">
                     <strong style={{ fontSize: 12 }}>Novelty &amp; Patent Prior Art</strong>
-                    <span
-                      className={`bs-lookup-badge ${
+                    {(() => {
+                      const noLocalSeedOnly =
+                        compoundResult.novelty_status === "no_local_prior_art_found" &&
+                        privacyMode === "strict_offline" &&
+                        isBundledSeedPack;
+                      const badgeCls =
                         compoundResult.novelty_status === "no_local_prior_art_found"
-                          ? "is-green"
+                          ? noLocalSeedOnly
+                            ? "is-amber"
+                            : "is-green"
                           : compoundResult.novelty_status === "connectivity_layer_match_only"
                             ? "is-amber"
-                            : "is-red"
-                      }`}
-                    >
-                      {compoundResult.novelty_status === "exact_prior_art_found"
-                        ? "Exact Prior Art Found"
-                        : compoundResult.novelty_status === "connectivity_layer_match_only"
-                          ? "Connectivity-Layer Match"
-                          : "No Local Prior Art"}
-                    </span>
+                            : "is-red";
+                      const badgeText =
+                        compoundResult.novelty_status === "exact_prior_art_found"
+                          ? "Exact Prior Art Found"
+                          : compoundResult.novelty_status === "connectivity_layer_match_only"
+                            ? "Connectivity-Layer Match"
+                            : noLocalSeedOnly
+                              ? "Not in Seed Pack (install Bench Pack or use Online)"
+                              : "No Local Prior Art";
+                      return <span className={`bs-lookup-badge ${badgeCls}`}>{badgeText}</span>;
+                    })()}
                   </div>
 
                   {compoundResult.query_inchikey && (
@@ -1409,17 +1622,26 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
 
                   {compoundResult.external_links.length > 0 && (
                     <div className="bs-lookup-badge-row" style={{ marginTop: 2 }}>
-                      {compoundResult.external_links.map((lnk) => (
-                        <a
-                          key={`${lnk.id_type}:${lnk.identifier}`}
-                          href={lnk.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="bs-lookup-badge bs-lookup-link"
-                        >
-                          {lnk.id_type}: {lnk.identifier} ↗
-                        </a>
-                      ))}
+                      {compoundResult.external_links.map((lnk) =>
+                        isSafeExternalUrl(lnk.url) ? (
+                          <a
+                            key={`${lnk.id_type}:${lnk.identifier}`}
+                            href={lnk.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="bs-lookup-badge bs-lookup-link"
+                          >
+                            {lnk.id_type}: {lnk.identifier} ↗
+                          </a>
+                        ) : (
+                          <span
+                            key={`${lnk.id_type}:${lnk.identifier}`}
+                            className="bs-lookup-badge"
+                          >
+                            {lnk.id_type}: {lnk.identifier}
+                          </span>
+                        ),
+                      )}
                     </div>
                   )}
                 </div>
@@ -1453,15 +1675,21 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                       {(compoundResult.federated_compounds ?? []).map((fc) => (
                         <div key={`${fc.source}:${fc.identifier}`} className="bs-lookup-lit-item">
                           <div className="bs-lookup-shield-row">
-                            <a
-                              href={fc.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="bs-lookup-link"
-                              style={{ fontWeight: 600 }}
-                            >
-                              {fc.title} ({fc.identifier}) ↗
-                            </a>
+                            {isSafeExternalUrl(fc.url) ? (
+                              <a
+                                href={fc.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="bs-lookup-link"
+                                style={{ fontWeight: 600 }}
+                              >
+                                {fc.title} ({fc.identifier}) ↗
+                              </a>
+                            ) : (
+                              <span style={{ fontWeight: 600 }}>
+                                {fc.title} ({fc.identifier})
+                              </span>
+                            )}
                             <span className="bs-lookup-badge is-green">{fc.license_badge}</span>
                           </div>
                           <div className="bs-lookup-meta-line">
@@ -1478,8 +1706,31 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                             <div className="bs-lookup-meta-line">IUPAC: {fc.iupac_name}</div>
                           )}
                           {fc.canonical_smiles && (
-                            <div className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)", wordBreak: "break-all" }}>
-                              SMILES: {fc.canonical_smiles}
+                            <div
+                              className="bs-lookup-shield-row"
+                              style={{ marginTop: 2, alignItems: "center" }}
+                            >
+                              <div
+                                className="mono"
+                                style={{
+                                  fontSize: 10,
+                                  color: "var(--ink-secondary)",
+                                  wordBreak: "break-all",
+                                  flex: "1 1 auto",
+                                }}
+                              >
+                                SMILES: {fc.canonical_smiles}
+                              </div>
+                              {onOpenSmilesOnDraw && (
+                                <button
+                                  type="button"
+                                  className="secondary-btn"
+                                  style={{ padding: "3px 8px", fontSize: 10, whiteSpace: "nowrap" }}
+                                  onClick={() => onOpenSmilesOnDraw(fc.canonical_smiles!, fc.title)}
+                                >
+                                  Open on Draw Canvas
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1493,14 +1744,18 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                           {(compoundResult.federated_literature ?? []).slice(0, 4).map((ptr) => (
                             <div key={ptr.doi} className="bs-lookup-lit-item">
                               <div className="bs-lookup-shield-row">
-                                <a
-                                  href={ptr.external_url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="bs-lookup-link"
-                                >
-                                  {ptr.title}
-                                </a>
+                                {isSafeExternalUrl(ptr.external_url) ? (
+                                  <a
+                                    href={ptr.external_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="bs-lookup-link"
+                                  >
+                                    {ptr.title}
+                                  </a>
+                                ) : (
+                                  <span>{ptr.title}</span>
+                                )}
                                 <span className="bs-lookup-badge">{ptr.badge}</span>
                               </div>
                               <div className="bs-lookup-meta-line">
@@ -1555,6 +1810,21 @@ export const OpenLookupDrawer: React.FC<OpenLookupDrawerProps> = ({
                           {b.supplier} · {b.source_file}
                           {b.notes ? ` · ${b.notes}` : ""}
                         </div>
+                        {b.smiles && onOpenSmilesOnDraw && (
+                          <div className="bs-lookup-shield-row" style={{ marginTop: 2 }}>
+                            <span className="mono" style={{ fontSize: 10, color: "var(--ink-secondary)", wordBreak: "break-all" }}>
+                              {b.smiles}
+                            </span>
+                            <button
+                              type="button"
+                              className="secondary-btn"
+                              style={{ padding: "3px 8px", fontSize: 10, whiteSpace: "nowrap" }}
+                              onClick={() => onOpenSmilesOnDraw(b.smiles, b.compound_name)}
+                            >
+                              Open on Draw Canvas
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

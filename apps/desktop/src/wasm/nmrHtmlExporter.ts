@@ -128,21 +128,59 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, "\\u2029");
 }
 
-/** Strips any `<script>` or external `href="http..."` references from embedded structure SVGs. */
-function sanitizeInlineSvg(rawSvg: string | null | undefined): string | null {
-  if (!rawSvg || !rawSvg.trim()) return null;
-  const cleaned = rawSvg
+/** Encodes UTF-8 text to Base64 in both browser and Node runtimes without Node-only globals. */
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    for (let j = 0; j < slice.length; j++) {
+      binary += String.fromCharCode(slice[j]!);
+    }
+  }
+  return btoa(binary);
+}
+
+/** Strips active SVG elements (`<script>`, `<foreignObject>`, `<animate>`, `<set>`), event handlers, and dangerous/external URIs. */
+function sanitizeInlineSvg(rawSvg: string): string {
+  return rawSvg
     .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/<foreignObject\b[^>]*\/?>/gi, "")
+    .replace(/<animate\w*[\s\S]*?<\/animate\w*>/gi, "")
+    .replace(/<animate\w*\b[^>]*\/?>/gi, "")
+    .replace(/<set[\s\S]*?<\/set>/gi, "")
+    .replace(/<set\b[^>]*\/?>/gi, "")
     .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(?:xlink:)?href\s*=\s*(?:"https?:[^"]*"|'https?:[^']*')/gi, "");
-  return cleaned.includes("<svg") ? cleaned : null;
+    .replace(
+      /(?:xlink:)?href\s*=\s*(?:"(?:https?:|javascript:|data:\s*text\/html)[^"]*"|'(?:https?:|javascript:|data:\s*text\/html)[^']*')/gi,
+      "",
+    )
+    .replace(/javascript\s*:/gi, "")
+    .replace(/data\s*:\s*text\/html/gi, "");
+}
+
+/**
+ * Encodes a sanitized structure SVG as an inert `data:image/svg+xml;base64,...` URI.
+ * Rendering via `<img>` prevents inline SVG script execution, event handlers, and external loads
+ * while remaining allowed under `img-src data:`.
+ */
+function encodeSvgDataUri(rawSvg: string | null | undefined): string | null {
+  if (!rawSvg) return null;
+  const trimmed = sanitizeInlineSvg(rawSvg).trim();
+  if (!trimmed || !/<svg\b/i.test(trimmed)) return null;
+  const withXmlns = /\bxmlns\s*=/i.test(trimmed)
+    ? trimmed
+    : trimmed.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  return `data:image/svg+xml;base64,${utf8ToBase64(withXmlns)}`;
 }
 
 /** Generates a self-contained, air-gapped HTML5 `.nmr.html` collaborator viewer (zero network calls). */
 export function generateAirgappedNmrHtml(bundle: AirgappedStudyBundle): string {
   const title = bundle.title.trim() || "BondSmith Collaborator NMR Viewer";
   const generatedAt = bundle.generatedAtIso || new Date().toISOString();
-  const version = bundle.bondsmithVersion || "1.2.0";
+  const version = bundle.bondsmithVersion || "1.3.1";
 
   const sanitizedBundle: AirgappedStudyBundle = {
     ...bundle,
@@ -151,7 +189,7 @@ export function generateAirgappedNmrHtml(bundle: AirgappedStudyBundle): string {
     bondsmithVersion: version,
     compounds: bundle.compounds.map((c) => ({
       ...c,
-      structureSvg: sanitizeInlineSvg(c.structureSvg),
+      structureSvg: encodeSvgDataUri(c.structureSvg),
       spectra1D: c.spectra1D.map((s) => ({
         ...s,
         // Cap embedded 1D trace length so single-file exports stay compact and snappy offline.
@@ -198,7 +236,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 var(--sans);p
 .btn.primary{border-color:var(--accent);background:var(--accent);color:#fff}
 .btn.primary:hover{filter:brightness(1.06)}
 .svg-box{border:1px solid var(--line);border-radius:8px;background:#fff;min-height:170px;display:flex;align-items:center;justify-content:center;padding:8px;overflow:hidden}
-.svg-box svg{max-width:100%;max-height:220px;height:auto}
+.svg-box svg,.svg-box img{max-width:100%;max-height:220px;height:auto}
 .meta-kv{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;font-size:11.5px}
 .meta-kv dt{color:var(--muted);font-weight:600}
 .meta-kv dd{margin:0;font-family:var(--mono);overflow-wrap:anywhere}
@@ -328,13 +366,32 @@ function renderMeta(){
     hp.textContent="HRMS Out-of-Spec";hp.className="pill warn";
   }else{hp.textContent="HRMS Unverified";hp.className="pill";}
   var svgBox=document.getElementById("structure-svg");
-  svgBox.innerHTML=c.structureSvg||'<div style="color:#5c6270;font-family:monospace;padding:12px">'+c.smiles.replace(/</g,"&lt;")+'</div>';
+  svgBox.textContent="";
+  if(typeof c.structureSvg==="string"&&c.structureSvg.indexOf("data:image/svg+xml;base64,")===0){
+    var img=document.createElement("img");
+    img.src=c.structureSvg;
+    img.alt="Chemical structure of "+(c.name||c.code||"compound");
+    svgBox.appendChild(img);
+  }else{
+    var fallback=document.createElement("div");
+    fallback.style.color="#5c6270";
+    fallback.style.fontFamily="monospace";
+    fallback.style.padding="12px";
+    fallback.textContent=c.smiles||"—";
+    svgBox.appendChild(fallback);
+  }
   var kv=document.getElementById("compound-meta");
-  kv.innerHTML="<dt>Compound</dt><dd>"+c.code+" · "+c.name.replace(/</g,"&lt;")+"</dd>"+
-    "<dt>Formula</dt><dd>"+(c.formula||"—").replace(/</g,"&lt;")+"</dd>"+
-    "<dt>Exact Mass</dt><dd>"+(typeof c.exactMass==="number"?c.exactMass.toFixed(4)+" Da":"—")+"</dd>"+
-    "<dt>Exp. HRMS</dt><dd>"+(typeof c.hrmsFoundMz==="number"?c.hrmsFoundMz.toFixed(4)+(typeof c.hrmsDeltaPpm==="number"?" (Δ "+(c.hrmsDeltaPpm>=0?"+":"")+c.hrmsDeltaPpm.toFixed(2)+" ppm)":""):"Not provided")+"</dd>"+
-    "<dt>SMILES</dt><dd>"+(c.smiles||"—").replace(/</g,"&lt;")+"</dd>";
+  kv.textContent="";
+  function addMetaRow(label,val){
+    var dt=document.createElement("dt");dt.textContent=label;
+    var dd=document.createElement("dd");dd.textContent=val;
+    kv.appendChild(dt);kv.appendChild(dd);
+  }
+  addMetaRow("Compound",String(c.code||"")+" · "+String(c.name||""));
+  addMetaRow("Formula",c.formula||"—");
+  addMetaRow("Exact Mass",typeof c.exactMass==="number"?c.exactMass.toFixed(4)+" Da":"—");
+  addMetaRow("Exp. HRMS",typeof c.hrmsFoundMz==="number"?c.hrmsFoundMz.toFixed(4)+(typeof c.hrmsDeltaPpm==="number"?" (Δ "+(c.hrmsDeltaPpm>=0?"+":"")+c.hrmsDeltaPpm.toFixed(2)+" ppm)":""):"Not provided");
+  addMetaRow("SMILES",c.smiles||"—");
   document.getElementById("exp-text").textContent=c.experimentalText||"No experimental text embedded.";
   var s1=cur1D(),s2=cur2D();
   document.getElementById("prov-spec").textContent=s1?(s1.nucleus+" · "+s1.spectrometerMhz.toFixed(0)+" MHz · "+s1.solvent+" · "+s1.pulprog):(s2?(s2.experiment+" · "+s2.solvent):"No FID");
@@ -351,20 +408,50 @@ function renderMeta(){
 }
 function renderTable(){
   var th=document.querySelector("#peak-table thead"),tb=document.querySelector("#peak-table tbody");
+  th.textContent="";
+  tb.textContent="";
+  function appendHeaderRow(cols){
+    var tr=document.createElement("tr");
+    for(var i=0;i<cols.length;i++){var cell=document.createElement("th");cell.textContent=cols[i];tr.appendChild(cell);}
+    th.appendChild(tr);
+  }
+  function appendBodyRow(cells){
+    var tr=document.createElement("tr");
+    for(var i=0;i<cells.length;i++){
+      var td=document.createElement("td");
+      if(cells[i].mono)td.className="mono";
+      td.textContent=String(cells[i].text);
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
   if(state.mode==="1d"){
     var s1=cur1D();
     document.getElementById("table-title").textContent="1D Multiplets ("+(s1?s1.multiplets.length:0)+")";
-    th.innerHTML="<tr><th>ID</th><th>δ (ppm)</th><th>Range</th><th>Mult</th><th>J (Hz)</th><th>nH</th></tr>";
-    tb.innerHTML=(s1?s1.multiplets:[]).map(function(m){
-      return "<tr><td class=mono>"+(m.label||m.id)+"</td><td class=mono>"+m.ppmCenter.toFixed(2)+"</td><td class=mono>"+m.ppmHigh.toFixed(2)+"–"+m.ppmLow.toFixed(2)+"</td><td class=mono>"+m.multiplicity+"</td><td class=mono>"+(m.jHz&&m.jHz.length?m.jHz.map(function(j){return j.toFixed(1);}).join(", "):"—")+"</td><td class=mono>"+(typeof m.normalizedH==="number"?m.normalizedH.toFixed(2):"—")+"</td></tr>";
-    }).join("");
+    appendHeaderRow(["ID","δ (ppm)","Range","Mult","J (Hz)","nH"]);
+    (s1?s1.multiplets:[]).forEach(function(m){
+      appendBodyRow([
+        {text:m.label||m.id||"—",mono:true},
+        {text:m.ppmCenter.toFixed(2),mono:true},
+        {text:m.ppmHigh.toFixed(2)+"–"+m.ppmLow.toFixed(2),mono:true},
+        {text:m.multiplicity||"—",mono:true},
+        {text:m.jHz&&m.jHz.length?m.jHz.map(function(j){return j.toFixed(1);}).join(", "):"—",mono:true},
+        {text:typeof m.normalizedH==="number"?m.normalizedH.toFixed(2):"—",mono:true}
+      ]);
+    });
   }else{
     var s2=cur2D();
     document.getElementById("table-title").textContent="2D Cross-Peaks ("+(s2?s2.crossPeaks.length:0)+")";
-    th.innerHTML="<tr><th>ID</th><th>F2 (ppm)</th><th>F1 (ppm)</th><th>Phase</th><th>Label</th></tr>";
-    tb.innerHTML=(s2?s2.crossPeaks:[]).map(function(p){
-      return "<tr><td class=mono>"+p.id+"</td><td class=mono>"+p.f2Ppm.toFixed(2)+"</td><td class=mono>"+p.f1Ppm.toFixed(1)+"</td><td class=mono>"+(p.isPositive?"+":"−")+"</td><td>"+(p.label||"—").replace(/</g,"&lt;")+"</td></tr>";
-    }).join("");
+    appendHeaderRow(["ID","F2 (ppm)","F1 (ppm)","Phase","Label"]);
+    (s2?s2.crossPeaks:[]).forEach(function(p){
+      appendBodyRow([
+        {text:p.id||"—",mono:true},
+        {text:p.f2Ppm.toFixed(2),mono:true},
+        {text:p.f1Ppm.toFixed(1),mono:true},
+        {text:p.isPositive?"+":"−",mono:true},
+        {text:p.label||"—",mono:false}
+      ]);
+    });
   }
 }
 function draw(){

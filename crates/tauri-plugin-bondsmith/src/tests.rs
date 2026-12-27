@@ -68,6 +68,7 @@ const DESKTOP_ONLY: &[&str] = &[
     "spectra_pick_2d_dialog",
     "spectra_pick_batch_folder_dialog",
     "spectra_pick_bruker_folder",
+    "spectra_pick_mzml_dialog",
     "study_open_dialog",
     "study_save_dialog",
     "write_autosave_snapshot",
@@ -1760,5 +1761,103 @@ fn validate_prepared_bruker_import_blocks_temp_dir_escapes_vault_root_and_hidden
         let err = validate_prepared_bruker_import(&state, &canonical_folder, &symlinked_child)
             .unwrap_err();
         assert!(err.contains("PATH_TRAVERSAL"), "{err}");
+    }
+}
+
+#[test]
+fn bh6_p0_2_nmr_load_2d_blocks_parent_climb_and_symlinks() {
+    use crate::commands::validate_2d_spectrum_input_path;
+
+    let dir = scratch();
+    let vault_root = dir.path().join("OSI-Vault");
+    let chem_dir = vault_root.join("Chemistry");
+    let outside_2d = dir.path().join("outside_bruker_2d");
+    let outside_varian = dir.path().join("outside_varian_2d");
+    let secret_file = dir.path().join("secret.txt");
+    fs::create_dir_all(&chem_dir).unwrap();
+    fs::create_dir_all(outside_2d.join("pdata/1")).unwrap();
+    fs::create_dir_all(&outside_varian).unwrap();
+    fs::write(&secret_file, b"TOP_SECRET").unwrap();
+
+    // Populate minimal Bruker 2D markers (`acqus`, `acqu2s`, `ser`, `pdata/1/2rr`) and Varian 2D markers (`procpar`, `fid`).
+    fs::write(outside_2d.join("acqus"), b"##TITLE=test\n").unwrap();
+    fs::write(outside_2d.join("acqu2s"), b"##TITLE=test2\n").unwrap();
+    fs::write(outside_2d.join("ser"), b"\x00\x00\x00\x00").unwrap();
+    fs::write(outside_2d.join("pdata/1/2rr"), b"\x00\x00\x00\x00").unwrap();
+    fs::write(outside_varian.join("procpar"), b"seqfil 1 1\n").unwrap();
+    fs::write(outside_varian.join("fid"), b"\x00\x00\x00\x00").unwrap();
+
+    let state = BondSmithState::new(StudioPaths {
+        ai_settings: dir.path().join("config/ai-settings.json"),
+        vault: chem_dir.clone(),
+    });
+
+    // 1. Single-file grant inside an outside Bruker 2D folder MUST NOT climb up to read sibling 2D files.
+    let granted_bruker_file = outside_2d.join("pdata/1/2rr");
+    state.grant_picker_path(&granted_bruker_file).unwrap();
+    let err = validate_2d_spectrum_input_path(&state, &granted_bruker_file.to_string_lossy())
+        .unwrap_err();
+    assert!(err.contains("PATH_TRAVERSAL"), "expected climb refusal: {err}");
+
+    // 2. Subdirectory grant (`pdata/1`) inside an outside Bruker 2D folder MUST NOT climb up to `outside_2d`.
+    let granted_pdata_sub = outside_2d.join("pdata/1");
+    state.grant_picker_path(&granted_pdata_sub).unwrap();
+    let err = validate_2d_spectrum_input_path(&state, &granted_pdata_sub.to_string_lossy())
+        .unwrap_err();
+    assert!(err.contains("PATH_TRAVERSAL"), "expected dir climb refusal: {err}");
+
+    // 3. Single-file grant inside an outside Varian 2D folder MUST NOT climb up to `outside_varian`.
+    let granted_varian_file = outside_varian.join("fid");
+    state.grant_picker_path(&granted_varian_file).unwrap();
+    let err = validate_2d_spectrum_input_path(&state, &granted_varian_file.to_string_lossy())
+        .unwrap_err();
+    assert!(err.contains("PATH_TRAVERSAL"), "expected Varian climb refusal: {err}");
+
+    // 4. Legitimate in-vault Bruker 2D directory and standalone NMRPipe `.ft2` file succeed.
+    let vault_2d = chem_dir.join("hsqc_ok");
+    fs::create_dir_all(vault_2d.join("pdata/1")).unwrap();
+    fs::write(vault_2d.join("acqus"), b"##TITLE=ok\n").unwrap();
+    fs::write(vault_2d.join("acqu2s"), b"##TITLE=ok2\n").unwrap();
+    fs::write(vault_2d.join("ser"), b"\x00\x00\x00\x00").unwrap();
+    fs::write(vault_2d.join("pdata/1/2rr"), b"\x00\x00\x00\x00").unwrap();
+    assert!(validate_2d_spectrum_input_path(&state, "hsqc_ok").is_ok());
+
+    let vault_ft2 = chem_dir.join("standalone.ft2");
+    fs::write(&vault_ft2, b"ft2-bytes").unwrap();
+    assert!(validate_2d_spectrum_input_path(&state, "standalone.ft2").is_ok());
+
+    // 5. Symlinks on `acqus`, `acqu2s`, `ser`, `procpar`, or nested under `pdata/**` MUST be rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let sym_ser_dir = chem_dir.join("hsqc_sym_ser");
+        fs::create_dir_all(&sym_ser_dir).unwrap();
+        fs::write(sym_ser_dir.join("acqus"), b"##TITLE=ok\n").unwrap();
+        fs::write(sym_ser_dir.join("acqu2s"), b"##TITLE=ok2\n").unwrap();
+        symlink(&secret_file, sym_ser_dir.join("ser")).unwrap();
+        let err = validate_2d_spectrum_input_path(&state, "hsqc_sym_ser").unwrap_err();
+        assert!(err.contains("PATH_TRAVERSAL"), "expected ser symlink refusal: {err}");
+
+        let sym_pdata_dir = chem_dir.join("hsqc_sym_pdata");
+        fs::create_dir_all(sym_pdata_dir.join("pdata/1/nested")).unwrap();
+        fs::write(sym_pdata_dir.join("acqus"), b"##TITLE=ok\n").unwrap();
+        fs::write(sym_pdata_dir.join("acqu2s"), b"##TITLE=ok2\n").unwrap();
+        symlink(&secret_file, sym_pdata_dir.join("pdata/1/nested/2rr")).unwrap();
+        let err = validate_2d_spectrum_input_path(&state, "hsqc_sym_pdata").unwrap_err();
+        assert!(
+            err.contains("PATH_TRAVERSAL"),
+            "expected nested pdata symlink refusal: {err}"
+        );
+
+        let sym_varian = chem_dir.join("varian_sym_procpar");
+        fs::create_dir_all(&sym_varian).unwrap();
+        fs::write(sym_varian.join("fid"), b"\x00\x00\x00\x00").unwrap();
+        symlink(&secret_file, sym_varian.join("procpar")).unwrap();
+        let err = validate_2d_spectrum_input_path(&state, "varian_sym_procpar").unwrap_err();
+        assert!(
+            err.contains("PATH_TRAVERSAL"),
+            "expected procpar symlink refusal: {err}"
+        );
     }
 }

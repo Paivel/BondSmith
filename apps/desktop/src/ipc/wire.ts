@@ -435,3 +435,139 @@ export function decodeDisplayScene(buffer: ArrayBuffer): DecodedDisplayScene {
     byteLength: buffer.byteLength,
   };
 }
+
+// ---------------------------------------------------------------------------------------------
+// NMR2 wire format (mirror of `crates/nmr-dsp/src/contour2d.rs`)
+// ---------------------------------------------------------------------------------------------
+
+export const NMR2_VERSION = 1;
+export const NMR2_HEADER_BYTES = 32;
+export const NMR2_LEVEL_DESCRIPTOR_BYTES = 12;
+export const NMR2_SEGMENT_BYTES = 16;
+export const NMR2_FLAG_HAS_NEGATIVE = 1 << 0;
+export const NMR2_MAX_LEVELS = 48;
+
+export interface Contour2DLevel {
+  /** Contour level as encoded (use `isPositive` for polarity and `Math.abs` for magnitude). */
+  readonly levelValue: number;
+  readonly isPositive: boolean;
+  readonly segmentCount: number;
+  /** Zero-copy packed quads `[f2_0, f1_0, f2_1, f1_1, ...]` in axis units. */
+  readonly segments: Float32Array;
+}
+
+export interface Contour2DFrame {
+  readonly version: number;
+  readonly flags: number;
+  readonly hasNegative: boolean;
+  /** Axis window this frame was extracted for (a viewport, not necessarily the full spectrum). */
+  readonly f2Min: number;
+  readonly f2Max: number;
+  readonly f1Min: number;
+  readonly f1Max: number;
+  readonly levels: readonly Contour2DLevel[];
+  readonly totalSegments: number;
+  readonly byteLength: number;
+}
+
+/**
+ * Decodes one little-endian `NMR2` v1 buffer without copying the segment payload.
+ *
+ * Header (32 bytes): `b"NMR2"`, version `u16`, flags `u16`, f2_min, f2_max, f1_min, f1_max `f32`,
+ * level_count `u32`, total_segments `u32`. Then per level (12 bytes): value `f32`, sign `i8`,
+ * 3 pad bytes, segment_count `u32`. Then all `f32` quads, level by level.
+ *
+ * Throws on a wrong magic, version, length, sign or segment total.
+ */
+export function decodeNmr2Buffer(buf: ArrayBuffer): Contour2DFrame {
+  if (buf.byteLength < NMR2_HEADER_BYTES) {
+    throw new Error(`NMR2 buffer truncated: ${buf.byteLength} bytes`);
+  }
+  const view = new DataView(buf);
+  // Byte string, unlike the little-endian u32 magic of NMR1.
+  if (
+    view.getUint8(0) !== 0x4e ||
+    view.getUint8(1) !== 0x4d ||
+    view.getUint8(2) !== 0x52 ||
+    view.getUint8(3) !== 0x32
+  ) {
+    throw new Error(`Invalid NMR2 magic: 0x${view.getUint32(0, false).toString(16)}`);
+  }
+  const version = view.getUint16(4, true);
+  if (version !== NMR2_VERSION) {
+    throw new Error(`Unsupported NMR2 version: ${version}`);
+  }
+  const flags = view.getUint16(6, true);
+  if ((flags & ~NMR2_FLAG_HAS_NEGATIVE) !== 0) {
+    throw new Error(`Invalid NMR2 header flags: 0x${flags.toString(16)}`);
+  }
+  const f2Min = view.getFloat32(8, true);
+  const f2Max = view.getFloat32(12, true);
+  const f1Min = view.getFloat32(16, true);
+  const f1Max = view.getFloat32(20, true);
+  if (![f2Min, f2Max, f1Min, f1Max].every(Number.isFinite) || f2Min > f2Max || f1Min > f1Max) {
+    throw new Error(`Invalid NMR2 bounds: F2 ${f2Min}..${f2Max}, F1 ${f1Min}..${f1Max}`);
+  }
+  const levelCount = view.getUint32(24, true);
+  if (levelCount > NMR2_MAX_LEVELS) {
+    throw new Error(`NMR2 level count ${levelCount} exceeds maximum ${NMR2_MAX_LEVELS}`);
+  }
+  const totalSegments = view.getUint32(28, true);
+  const expected =
+    NMR2_HEADER_BYTES + levelCount * NMR2_LEVEL_DESCRIPTOR_BYTES + totalSegments * NMR2_SEGMENT_BYTES;
+  if (buf.byteLength !== expected) {
+    throw new Error(`NMR2 length mismatch: expected ${expected}, got ${buf.byteLength}`);
+  }
+
+  const levels: Contour2DLevel[] = [];
+  let descriptorOff = NMR2_HEADER_BYTES;
+  let segmentOff = NMR2_HEADER_BYTES + levelCount * NMR2_LEVEL_DESCRIPTOR_BYTES;
+  let seen = 0;
+  let anyNegative = false;
+  for (let i = 0; i < levelCount; i++) {
+    const levelValue = view.getFloat32(descriptorOff, true);
+    const sign = view.getInt8(descriptorOff + 4);
+    const pad0 = view.getUint8(descriptorOff + 5);
+    const pad1 = view.getUint8(descriptorOff + 6);
+    const pad2 = view.getUint8(descriptorOff + 7);
+    const segmentCount = view.getUint32(descriptorOff + 8, true);
+    descriptorOff += NMR2_LEVEL_DESCRIPTOR_BYTES;
+    if (pad0 !== 0 || pad1 !== 0 || pad2 !== 0) {
+      throw new Error(`Invalid NMR2 level ${i}: non-zero pad bytes`);
+    }
+    const validLevel =
+      Number.isFinite(levelValue) &&
+      ((sign === 1 && levelValue > 0) || (sign === -1 && levelValue < 0));
+    if (!validLevel) {
+      throw new Error(`Invalid NMR2 level ${i}: value ${levelValue}, sign ${sign}`);
+    }
+    seen += segmentCount;
+    if (seen > totalSegments) {
+      throw new Error(`NMR2 segment counts exceed the declared total of ${totalSegments}`);
+    }
+    if (sign < 0) anyNegative = true;
+    levels.push({
+      levelValue,
+      isPositive: sign > 0,
+      segmentCount,
+      segments: new Float32Array(buf, segmentOff, segmentCount * 4),
+    });
+    segmentOff += segmentCount * NMR2_SEGMENT_BYTES;
+  }
+  if (seen !== totalSegments) {
+    throw new Error(`NMR2 segment total mismatch: declared ${totalSegments}, levels hold ${seen}`);
+  }
+
+  return {
+    version,
+    flags,
+    hasNegative: anyNegative || (flags & NMR2_FLAG_HAS_NEGATIVE) !== 0,
+    f2Min,
+    f2Max,
+    f1Min,
+    f1Max,
+    levels,
+    totalSegments,
+    byteLength: buf.byteLength,
+  };
+}

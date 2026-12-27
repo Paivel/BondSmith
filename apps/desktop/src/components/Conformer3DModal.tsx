@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import {
   measure3DGeometry,
   type RuntimeCapabilities,
@@ -939,6 +940,8 @@ export const Conformer3DModal: React.FC<Conformer3DModalProps> = ({
   const activeConformer: Conformer3DDto | null = activeEnsembleEntry?.conformer ?? conformer;
 
   const isOpen = open !== undefined ? open : activeConformer !== null;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(isOpen, dialogRef);
   const exportHandler = onExportXyz ?? onCopyXyz;
 
   // Delegate Boltzmann NOE distances to Rust `chem_generate_etkdg_ensemble` output (no duplicated TS r^-6 loop).
@@ -1527,6 +1530,7 @@ export const Conformer3DModal: React.FC<Conformer3DModalProps> = ({
     >
       <style>{`@keyframes bs-c3d-spin { to { transform: rotate(360deg); } }`}</style>
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={`3D Conformer Viewer: ${title}`}

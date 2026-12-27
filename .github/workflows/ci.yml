@@ -300,10 +300,44 @@ jobs:
 
       - name: Run cargo-deny checks across all 4 manifests
         run: |
-          cargo deny check licenses advisories bans
-          cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --config apps/desktop/src-tauri/deny.toml check licenses advisories bans
+          cargo deny check licenses advisories bans sources
+          cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --config apps/desktop/src-tauri/deny.toml check licenses advisories bans sources
           cargo deny --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --config crates/tauri-plugin-bondsmith/deny.toml check licenses advisories bans sources
           cargo deny --manifest-path crates/bondsmith-wasm/Cargo.toml --config deny.toml check licenses advisories bans sources
+
+  desktop-frontend-build:
+    name: Desktop Frontend Build & Expansion Guardrails
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('package.json', 'apps/desktop/package.json', 'pnpm-workspace.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install JS dependencies, build desktop frontend & verify expansion guardrails
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm --filter @bondsmith/desktop build
+          python3 scripts/check_expansion_guardrails.py --strict
 
   clean-room-ip-gate:
     name: Clean-Room IP & Font Provenance Gate
@@ -323,8 +357,9 @@ jobs:
             fi
           done
           # Guard against forbidden competitor trademarks and banned font references
-          PATTERN="$(printf '(\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|\b%s%s\b|%s%s|%s%s)' \
+          PATTERN="$(printf '(\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|%s%s|%s%s)' \
             Chem Draw M nova Mest ReNova G SD qG SD Sci Finder Rea xys Marvin Sketch 'ACS Doc' 'ument 1996' 'TeX Gy' 're Heros')"
+          printf '%s%s\n' Chem Draw | grep -qEI -i "$PATTERN"
           if git grep -nEI -i "$PATTERN" -- "${TARGETS[@]}"; then
             echo "::error::Clean-room IP gate failed: forbidden trademark or banned font reference found."
             exit 1

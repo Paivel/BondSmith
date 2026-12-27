@@ -35,7 +35,7 @@ case "$target" in
 esac
 version=$(sed -n 's/^set(BONDSMITH_RDKIT_VERSION *"\(.*\)")/\1/p' "$here/cmake/versions.cmake")
 abi=$(sed -n 's/^set(BONDSMITH_CHEM_BRIDGE_ABI *\([0-9]*\))/\1/p' "$here/cmake/versions.cmake")
-tag="${BONDSMITH_RDKIT_BRIDGE_TAG:-rdkit-bridge-v0.2.0}"
+tag="${BONDSMITH_RDKIT_BRIDGE_TAG:-rdkit-bridge-v0.3.0}"
 name="libchem_rdkit-${version}-abi${abi}-${target}.tar.gz"
 base="https://github.com/${repo}/releases/download/${tag}"
 

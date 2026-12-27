@@ -16,6 +16,10 @@ const FILE_COMMANDS: ReadonlySet<string> = new Set([
   "spectra_import_path",
   "spectra_load_overlay_path",
   "study_open_path",
+  "nmr_load_2d_spectrum",
+  "ms_load_mzml",
+  "spectra_import_jcamp_bytes",
+  "spectra_import_bruker_bytes",
 ]);
 
 /** The error of `drag_phase_frame` while no spectrum is open. */

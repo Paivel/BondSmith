@@ -964,7 +964,13 @@ fn nmrpipe_2d_quadrature_and_transposed_round_trip_le_and_be() {
             }
         }
         let tp_rt = NmrPipe2D::from_bytes(&tp.to_bytes().unwrap()).expect("round-trip transposed");
-        assert_eq!(tp_rt, tp);
+        assert_eq!(tp_rt.matrix, tp.matrix);
+        assert_eq!(tp_rt.imag, tp.imag);
+        assert_eq!(tp_rt.header.fd_spec_num, f2_cplx);
+        assert_eq!(
+            NmrPipe2D::from_bytes(&tp_rt.to_bytes().unwrap()).expect("canonical round-trip"),
+            tp_rt
+        );
     }
 
     // 3. Endian auto-detection via FDFLTFORMAT alone (when FDFLTORDER is unset = 0.0).

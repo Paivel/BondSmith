@@ -256,12 +256,7 @@ impl NmrPipe2D {
         }
 
         let (fd_size, fd_spec_num) = if self.header.transposed {
-            let spec_num = if self.header.f1.is_complex {
-                cols * f2_parts
-            } else {
-                cols
-            };
-            (rows / f1_parts, spec_num)
+            (rows / f1_parts, cols)
         } else {
             let spec_num = if !self.header.f2.is_complex && self.header.f1.is_complex {
                 rows / 2

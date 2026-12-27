@@ -675,15 +675,6 @@ pub fn run_pre_submission_audit_impl(
 
     if let Some(explicit) = req.and_then(|r| r.compounds.as_ref()).filter(|v| !v.is_empty()) {
         for c in explicit {
-            let mut spectra = Vec::new();
-            let raw_sha = c
-                .raw_fid_sha256
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "preview-web-mode")
-                .unwrap_or("")
-                .to_owned();
-            let sf = c.spectrometer_mhz.unwrap_or(500.0);
             let qnmr_claim = match (c.qnmr_d1_s, c.qnmr_aq_s, c.qnmr_t1_s) {
                 (Some(d1), Some(aq), Some(t1)) if t1 > 0.0 => Some(QnmrAcquisitionClaim {
                     d1_s: d1,
@@ -693,120 +684,201 @@ pub fn run_pre_submission_audit_impl(
                 }),
                 _ => None,
             };
-            if c.has_1h {
-                spectra.push(AuditSpectrumInput {
-                    spectrum_id: format!("{}_1H", c.compound_id),
-                    nucleus: "1H".to_owned(),
-                    spectrometer_mhz: sf,
-                    solvent: c.solvent.clone(),
-                    vendor: "Bruker".to_owned(),
-                    raw_ref: None,
-                    raw_sha256: raw_sha.clone(),
-                    ppm_axis: Vec::new(),
-                    intensities: Vec::new(),
-                    digital_res_hz: None,
-                    multiplets: Vec::new(),
-                    peak_ids: Vec::new(),
-                    cross_peak_ids: Vec::new(),
-                    qnmr_claim: qnmr_claim.clone(),
-                    coupled_pairs: Vec::new(),
-                });
-            }
-            if c.has_13c {
-                spectra.push(AuditSpectrumInput {
-                    spectrum_id: format!("{}_13C", c.compound_id),
-                    nucleus: "13C".to_owned(),
-                    spectrometer_mhz: sf * 0.2515,
-                    solvent: c.solvent.clone(),
-                    vendor: "Bruker".to_owned(),
-                    raw_ref: None,
-                    raw_sha256: if c.has_1h { String::new() } else { raw_sha.clone() },
-                    ppm_axis: Vec::new(),
-                    intensities: Vec::new(),
-                    digital_res_hz: None,
-                    multiplets: Vec::new(),
-                    peak_ids: Vec::new(),
-                    cross_peak_ids: Vec::new(),
-                    qnmr_claim: if c.has_1h { None } else { qnmr_claim.clone() },
-                    coupled_pairs: Vec::new(),
-                });
-            }
-            if c.has_19f == Some(true) {
-                spectra.push(AuditSpectrumInput {
-                    spectrum_id: format!("{}_19F", c.compound_id),
-                    nucleus: "19F".to_owned(),
-                    spectrometer_mhz: sf * 0.9408,
-                    solvent: c.solvent.clone(),
-                    vendor: "Bruker".to_owned(),
-                    raw_ref: None,
-                    raw_sha256: String::new(),
-                    ppm_axis: Vec::new(),
-                    intensities: Vec::new(),
-                    digital_res_hz: None,
-                    multiplets: Vec::new(),
-                    peak_ids: Vec::new(),
-                    cross_peak_ids: Vec::new(),
-                    qnmr_claim: None,
-                    coupled_pairs: Vec::new(),
-                });
-            }
-            if c.has_31p == Some(true) {
-                spectra.push(AuditSpectrumInput {
-                    spectrum_id: format!("{}_31P", c.compound_id),
-                    nucleus: "31P".to_owned(),
-                    spectrometer_mhz: sf * 0.4048,
-                    solvent: c.solvent.clone(),
-                    vendor: "Bruker".to_owned(),
-                    raw_ref: None,
-                    raw_sha256: String::new(),
-                    ppm_axis: Vec::new(),
-                    intensities: Vec::new(),
-                    digital_res_hz: None,
-                    multiplets: Vec::new(),
-                    peak_ids: Vec::new(),
-                    cross_peak_ids: Vec::new(),
-                    qnmr_claim: None,
-                    coupled_pairs: Vec::new(),
-                });
-            }
-            if spectra.is_empty() && (!raw_sha.is_empty() || qnmr_claim.is_some()) {
-                spectra.push(AuditSpectrumInput {
-                    spectrum_id: format!("{}_NMR", c.compound_id),
-                    nucleus: "1H".to_owned(),
-                    spectrometer_mhz: sf,
-                    solvent: c.solvent.clone(),
-                    vendor: "Bruker".to_owned(),
-                    raw_ref: None,
-                    raw_sha256: raw_sha,
-                    ppm_axis: Vec::new(),
-                    intensities: Vec::new(),
-                    digital_res_hz: None,
-                    multiplets: Vec::new(),
-                    peak_ids: Vec::new(),
-                    cross_peak_ids: Vec::new(),
-                    qnmr_claim,
-                    coupled_pairs: Vec::new(),
-                });
-            }
 
-            let structure = engine
-                .slots
-                .iter()
-                .position(|s| s.id == c.compound_id)
-                .map(|idx| {
-                    if idx == engine.active_slot {
-                        engine.scene.clone()
-                    } else {
-                        engine.slots[idx].scene.clone()
+            let matched_slot_idx = engine.slots.iter().position(|s| s.id == c.compound_id);
+            let mut item = if let Some(idx) = matched_slot_idx {
+                let cmpd = compound_from_slot(engine, idx)?;
+                let mut hydrated = AuditCompoundInput::from_study_compound(&cmpd);
+                if let Some(ref ch) = engine.slots[idx].characterization {
+                    if ch.hrms_calcd_mz.is_some() {
+                        hydrated.hrms_calcd_mz = ch.hrms_calcd_mz;
                     }
-                })
-                .unwrap_or_else(|| SceneGraph::new("acs_journal_14_4pt"));
-
-            let label = if c.code.trim().is_empty() {
-                c.name.clone()
+                    hydrated.hrms_found_mz = ch.hrms_found_mz;
+                    hydrated.optical_rotation_provided = ch
+                        .optical_rotation
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    hydrated.chiral_authentication_provided = ch.ee_pct.is_some()
+                        || ch.er.as_deref().is_some_and(|s| !s.trim().is_empty());
+                }
+                // Overlay ONLY non-null / non-empty UI edits without discarding real study spectra,
+                // multiplets, assignments, or characterization metadata.
+                if !c.code.trim().is_empty() {
+                    hydrated.display_label = c.code.trim().to_owned();
+                }
+                if !c.name.trim().is_empty() {
+                    hydrated.name = c.name.trim().to_owned();
+                }
+                if !c.formula.trim().is_empty() {
+                    hydrated.formula = Some(c.formula.trim().to_owned());
+                }
+                if c.hrms_calcd_mz.is_some() {
+                    hydrated.hrms_calcd_mz = c.hrms_calcd_mz;
+                }
+                if c.hrms_found_mz.is_some() {
+                    hydrated.hrms_found_mz = c.hrms_found_mz;
+                }
+                if let Some(claim) = qnmr_claim {
+                    let target_idx = hydrated
+                        .spectra
+                        .iter()
+                        .position(|s| s.nucleus.eq_ignore_ascii_case("1H"))
+                        .or_else(|| (!hydrated.spectra.is_empty()).then_some(0));
+                    if let Some(s_idx) = target_idx {
+                        hydrated.spectra[s_idx].qnmr_claim = Some(claim);
+                    } else {
+                        hydrated.spectra.push(AuditSpectrumInput {
+                            spectrum_id: format!("{}_NMR", c.compound_id),
+                            nucleus: "1H".to_owned(),
+                            spectrometer_mhz: c.spectrometer_mhz.unwrap_or(500.0),
+                            solvent: c.solvent.clone(),
+                            vendor: "Bruker".to_owned(),
+                            raw_ref: None,
+                            raw_sha256: String::new(),
+                            ppm_axis: Vec::new(),
+                            intensities: Vec::new(),
+                            digital_res_hz: None,
+                            multiplets: Vec::new(),
+                            peak_ids: Vec::new(),
+                            cross_peak_ids: Vec::new(),
+                            qnmr_claim: Some(claim),
+                            coupled_pairs: Vec::new(),
+                        });
+                    }
+                }
+                hydrated
             } else {
-                c.code.clone()
+                let mut spectra = Vec::new();
+                let raw_sha = c
+                    .raw_fid_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "preview-web-mode")
+                    .unwrap_or("")
+                    .to_owned();
+                let sf = c.spectrometer_mhz.unwrap_or(500.0);
+                if c.has_1h {
+                    spectra.push(AuditSpectrumInput {
+                        spectrum_id: format!("{}_1H", c.compound_id),
+                        nucleus: "1H".to_owned(),
+                        spectrometer_mhz: sf,
+                        solvent: c.solvent.clone(),
+                        vendor: "Bruker".to_owned(),
+                        raw_ref: None,
+                        raw_sha256: raw_sha.clone(),
+                        ppm_axis: Vec::new(),
+                        intensities: Vec::new(),
+                        digital_res_hz: None,
+                        multiplets: Vec::new(),
+                        peak_ids: Vec::new(),
+                        cross_peak_ids: Vec::new(),
+                        qnmr_claim: qnmr_claim.clone(),
+                        coupled_pairs: Vec::new(),
+                    });
+                }
+                if c.has_13c {
+                    spectra.push(AuditSpectrumInput {
+                        spectrum_id: format!("{}_13C", c.compound_id),
+                        nucleus: "13C".to_owned(),
+                        spectrometer_mhz: sf * 0.2515,
+                        solvent: c.solvent.clone(),
+                        vendor: "Bruker".to_owned(),
+                        raw_ref: None,
+                        raw_sha256: if c.has_1h {
+                            String::new()
+                        } else {
+                            raw_sha.clone()
+                        },
+                        ppm_axis: Vec::new(),
+                        intensities: Vec::new(),
+                        digital_res_hz: None,
+                        multiplets: Vec::new(),
+                        peak_ids: Vec::new(),
+                        cross_peak_ids: Vec::new(),
+                        qnmr_claim: if c.has_1h { None } else { qnmr_claim.clone() },
+                        coupled_pairs: Vec::new(),
+                    });
+                }
+                if c.has_19f == Some(true) {
+                    spectra.push(AuditSpectrumInput {
+                        spectrum_id: format!("{}_19F", c.compound_id),
+                        nucleus: "19F".to_owned(),
+                        spectrometer_mhz: sf * 0.9408,
+                        solvent: c.solvent.clone(),
+                        vendor: "Bruker".to_owned(),
+                        raw_ref: None,
+                        raw_sha256: String::new(),
+                        ppm_axis: Vec::new(),
+                        intensities: Vec::new(),
+                        digital_res_hz: None,
+                        multiplets: Vec::new(),
+                        peak_ids: Vec::new(),
+                        cross_peak_ids: Vec::new(),
+                        qnmr_claim: None,
+                        coupled_pairs: Vec::new(),
+                    });
+                }
+                if c.has_31p == Some(true) {
+                    spectra.push(AuditSpectrumInput {
+                        spectrum_id: format!("{}_31P", c.compound_id),
+                        nucleus: "31P".to_owned(),
+                        spectrometer_mhz: sf * 0.4048,
+                        solvent: c.solvent.clone(),
+                        vendor: "Bruker".to_owned(),
+                        raw_ref: None,
+                        raw_sha256: String::new(),
+                        ppm_axis: Vec::new(),
+                        intensities: Vec::new(),
+                        digital_res_hz: None,
+                        multiplets: Vec::new(),
+                        peak_ids: Vec::new(),
+                        cross_peak_ids: Vec::new(),
+                        qnmr_claim: None,
+                        coupled_pairs: Vec::new(),
+                    });
+                }
+                if spectra.is_empty() && (!raw_sha.is_empty() || qnmr_claim.is_some()) {
+                    spectra.push(AuditSpectrumInput {
+                        spectrum_id: format!("{}_NMR", c.compound_id),
+                        nucleus: "1H".to_owned(),
+                        spectrometer_mhz: sf,
+                        solvent: c.solvent.clone(),
+                        vendor: "Bruker".to_owned(),
+                        raw_ref: None,
+                        raw_sha256: raw_sha,
+                        ppm_axis: Vec::new(),
+                        intensities: Vec::new(),
+                        digital_res_hz: None,
+                        multiplets: Vec::new(),
+                        peak_ids: Vec::new(),
+                        cross_peak_ids: Vec::new(),
+                        qnmr_claim,
+                        coupled_pairs: Vec::new(),
+                    });
+                }
+
+                let label = if c.code.trim().is_empty() {
+                    c.name.clone()
+                } else {
+                    c.code.clone()
+                };
+                AuditCompoundInput {
+                    compound_id: c.compound_id.clone(),
+                    display_label: label,
+                    name: c.name.clone(),
+                    formula: (!c.formula.trim().is_empty()).then(|| c.formula.trim().to_owned()),
+                    structure: SceneGraph::new("acs_journal_14_4pt"),
+                    hrms_calcd_mz: c.hrms_calcd_mz,
+                    hrms_found_mz: c.hrms_found_mz,
+                    optical_rotation_provided: false,
+                    chiral_authentication_provided: false,
+                    disclosed_impurities: Vec::new(),
+                    assignments: Vec::new(),
+                    spectra,
+                }
             };
+
+            let label = item.display_label.clone();
             if let Some(stale) = c.stale_link_count
                 && stale > 0
             {
@@ -848,10 +920,11 @@ pub fn run_pre_submission_audit_impl(
                 extra_advisories.push(AuditPhysicsAdvisoryDto {
                     kind: "reciprocal_j_closure_mismatch".to_owned(),
                     compound_id: c.compound_id.clone(),
-                    compound_label: label.clone(),
+                    compound_label: label,
                     spectrum_id: None,
                     message: format!(
-                        "Reciprocal J-coupling mismatch of {j_err:.2} Hz in {label} (> 0.30 Hz digital resolution tolerance)."
+                        "Reciprocal J-coupling mismatch of {j_err:.2} Hz in {} (> 0.30 Hz digital resolution tolerance).",
+                        item.display_label
                     ),
                     overridden: false,
                     override_author: None,
@@ -859,20 +932,10 @@ pub fn run_pre_submission_audit_impl(
                 });
             }
 
-            audit_compounds.push(AuditCompoundInput {
-                compound_id: c.compound_id.clone(),
-                display_label: label,
-                name: c.name.clone(),
-                formula: (!c.formula.trim().is_empty()).then(|| c.formula.trim().to_owned()),
-                structure,
-                hrms_calcd_mz: c.hrms_calcd_mz,
-                hrms_found_mz: c.hrms_found_mz,
-                optical_rotation_provided: false,
-                chiral_authentication_provided: false,
-                disclosed_impurities: Vec::new(),
-                assignments: Vec::new(),
-                spectra,
-            });
+            if item.display_label.trim().is_empty() {
+                item.display_label = c.compound_id.clone();
+            }
+            audit_compounds.push(item);
         }
     } else {
         for slot_idx in 0..engine.slots.len() {
@@ -1115,6 +1178,12 @@ pub fn patch_docx_in_place_impl(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let max_b64_len = MAX_EXISTING_DOCX_BYTES.div_ceil(3) * 4 + 64;
+        if b64.len() > max_b64_len {
+            return Err(format!(
+                "existing_docx_base64 exceeds safety limit of {MAX_EXISTING_DOCX_BYTES} bytes"
+            ));
+        }
         let decoded = BASE64
             .decode(b64)
             .map_err(|e| format!("invalid existing_docx_base64: {e}"))?;
@@ -1130,18 +1199,28 @@ pub fn patch_docx_in_place_impl(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        use std::io::Read as _;
         let p = validate_existing_input_path(raw_p)?;
-        let meta = fs::metadata(&p)
-            .map_err(|e| format!("cannot stat existing .docx `{}`: {e}", p.display()))?;
-        if meta.len() > MAX_EXISTING_DOCX_BYTES as u64 {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts
+            .open(&p)
+            .map_err(|e| format!("cannot open existing .docx `{}`: {e}", p.display()))?;
+        let mut buf = Vec::new();
+        file.take(MAX_EXISTING_DOCX_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("cannot read existing .docx `{}`: {e}", p.display()))?;
+        if buf.len() > MAX_EXISTING_DOCX_BYTES {
             return Err(format!(
                 "existing .docx exceeds safety limit of {MAX_EXISTING_DOCX_BYTES} bytes"
             ));
         }
-        Some(
-            fs::read(&p)
-                .map_err(|e| format!("cannot read existing .docx `{}`: {e}", p.display()))?,
-        )
+        Some(buf)
     } else {
         None
     };
@@ -1454,6 +1533,12 @@ pub fn renumber_compounds_atomic_impl(
         }
     }
 
+    // Capture a study-level undo snapshot before mutating labels so Cmd+Z reverts atomically.
+    engine.push_study_undo(format!(
+        "Atomically renumber {} compound(s)",
+        planned.len()
+    ));
+
     // Commit atomically after all checks pass.
     for (idx, new_lbl) in &planned {
         engine.slots[*idx].label = new_lbl.clone();
@@ -1755,6 +1840,7 @@ mod tests {
                 include_experimental_docx: None,
                 include_nmredata_sdf: None,
                 include_zoom_insets: None,
+                doi_url: None,
                 output_path: None,
                 compound_ids: None,
                 compounds: None,
@@ -1847,5 +1933,130 @@ mod tests {
             .expect("spectroscopy.toml must parse");
         chem_model::validate_keymap_set(&[classic, spectra])
             .expect("classic_organic + spectroscopy must have zero collisions");
+    }
+
+    #[test]
+    fn fix4_audit_hydrates_live_slot_and_docx_bounds_symlink_guards() {
+        let mut engine = EngineCore::new();
+        let id1 = engine.active_compound_id().to_owned();
+        engine.load_smiles("Fc1ccccc1").expect("load fluorobenzene");
+        // Persist valid HRMS + optical rotation on the live slot
+        let ch = CharacterizationRecord {
+            hrms_calcd_mz: Some(97.0448),
+            hrms_found_mz: Some(97.0449),
+            hrms_delta_ppm: Some(1.03),
+            hrms_mzml_sha256: None,
+            hrms_verified: true,
+            mp_c: None,
+            rf: None,
+            ir_cm1: None,
+            optical_rotation: Some("+12.4 (c 1.0, CHCl3)".to_owned()),
+            ee_pct: None,
+            er: None,
+            yield_pct: None,
+            qnmr_purity_pct: None,
+            experimental_paragraph: None,
+        };
+        engine.set_compound_characterization(Some(&id1), ch).unwrap();
+
+        // Explicit audit request referencing live `id1` with ONLY an updated `code` must hydrate
+        // the live slot's Fluorine structure and persisted HRMS rather than discarding them!
+        let report = run_pre_submission_audit_impl(
+            &engine,
+            Some(&PreSubmissionAuditRequestDto {
+                study_title: Some("Hydration Audit".to_owned()),
+                compounds: Some(vec![PreSubmissionAuditCompoundInputDto {
+                    compound_id: id1.clone(),
+                    code: "2a".to_owned(),
+                    ..PreSubmissionAuditCompoundInputDto::default()
+                }]),
+            }),
+        )
+        .expect("audit with explicit live slot");
+        assert!(
+            !report
+                .hard_blockers
+                .iter()
+                .any(|b| b.kind == "missing_or_out_of_spec_hrms"),
+            "hydrated live HRMS must be preserved: {:?}",
+            report.hard_blockers
+        );
+        assert!(
+            report
+                .hard_blockers
+                .iter()
+                .any(|b| b.kind == "missing_mandatory_heteronucleus_nmr"),
+            "hydrated Fluorine-bearing live scene must trigger mandatory 19F check"
+        );
+
+        // Oversized base64 rejected BEFORE decoding
+        let huge_b64 = "A".repeat(MAX_EXISTING_DOCX_BYTES.div_ceil(3) * 4 + 128);
+        let err = patch_docx_in_place_impl(
+            &engine,
+            &PatchDocxInPlaceRequestDto {
+                existing_docx_base64: Some(huge_b64),
+                ..PatchDocxInPlaceRequestDto::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("safety limit"), "unexpected err: {err}");
+
+        // Symlink `existing_docx_path` rejected via `O_NOFOLLOW` on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = std::env::temp_dir().join(format!(
+                "bondsmith_fix4_docx_sym_{}",
+                uuid::Uuid::now_v7().simple()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let real = dir.join("real.docx");
+            fs::write(&real, b"PK\x03\x04dummy").unwrap();
+            let link = dir.join("link.docx");
+            symlink(&real, &link).unwrap();
+            let sym_err = patch_docx_in_place_impl(
+                &engine,
+                &PatchDocxInPlaceRequestDto {
+                    existing_docx_path: Some(link.to_string_lossy().into_owned()),
+                    ..PatchDocxInPlaceRequestDto::default()
+                },
+            );
+            assert!(
+                sym_err.is_err(),
+                "symlink existing_docx_path must be rejected by O_NOFOLLOW"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn bh4_p1_3_renumber_compounds_atomic_is_undoable() {
+        let mut engine = EngineCore::new();
+        let id1 = engine.active_compound_id().to_owned();
+        engine.rename_compound(&id1, "1a").expect("rename 1a");
+        engine.new_compound();
+        let id2 = engine.active_compound_id().to_owned();
+        engine.rename_compound(&id2, "1b").expect("rename 1b");
+
+        renumber_compounds_atomic_impl(
+            &mut engine,
+            &[
+                CompoundRenumberUpdateDto {
+                    compound_id: id1.clone(),
+                    new_label: "2a".to_owned(),
+                },
+                CompoundRenumberUpdateDto {
+                    compound_id: id2.clone(),
+                    new_label: "2b".to_owned(),
+                },
+            ],
+        )
+        .expect("atomic renumber");
+        assert_eq!(engine.slots[0].label, "2a");
+        assert_eq!(engine.slots[1].label, "2b");
+
+        engine.undo().expect("undo atomic renumber");
+        assert_eq!(engine.slots[0].label, "1a");
+        assert_eq!(engine.slots[1].label, "1b");
     }
 }

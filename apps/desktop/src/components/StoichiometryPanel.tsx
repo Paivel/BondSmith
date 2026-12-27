@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 // ============================================================================
 // Public DTO & Prop Interfaces
@@ -137,38 +138,60 @@ export function computeLocalStoichTable(
   hasReactionArrow = true,
 ): StoichTableDto {
   const safeScale = Number.isFinite(scaleMmol) && scaleMmol >= 0 ? scaleMmol : 0;
-  const limitingRow = rows.find((r) => r.is_limiting && r.role !== "product");
-  const refEquiv =
+  // Match Rust limiting selection: explicit non-product is_limiting, else first reactant, else first non-product.
+  const limitingIdx = (() => {
+    const explicit = rows.findIndex((r) => r.is_limiting && r.role !== "product");
+    if (explicit >= 0) return explicit;
+    const firstReactant = rows.findIndex((r) => r.role === "reactant");
+    if (firstReactant >= 0) return firstReactant;
+    return rows.findIndex((r) => r.role !== "product");
+  })();
+  const limitingRow = limitingIdx >= 0 ? rows[limitingIdx] : undefined;
+  const limitingEquiv =
     limitingRow && Number.isFinite(limitingRow.equivalents) && limitingRow.equivalents > 0
       ? limitingRow.equivalents
-      : 1;
+      : 0;
 
-  const computedRows: StoichRowResultDto[] = rows.map((row) => {
-    const equiv = Number.isFinite(row.equivalents) && row.equivalents >= 0 ? row.equivalents : 0;
-    const mw = Number.isFinite(row.mw) && row.mw >= 0 ? row.mw : 0;
+  const computedRows: StoichRowResultDto[] = rows.map((row, idx) => {
+    const isLimiting = limitingIdx === idx;
+    const equiv = Number.isFinite(row.equivalents) && row.equivalents > 0 ? row.equivalents : 0;
+    const mw = Number.isFinite(row.mw) && row.mw > 0 ? row.mw : 0;
     const purity =
       Number.isFinite(row.purity_pct) && row.purity_pct > 0
         ? Math.min(100, row.purity_pct)
         : 100;
 
-    const mmol = safeScale * (equiv / refEquiv);
-    const pureMassMg = mmol * mw;
+    // Match Rust: equiv === 0 or limitingEquiv === 0 yields 0 mmol.
+    const mmol =
+      safeScale > 0 && equiv > 0 && limitingEquiv > 0 ? safeScale * (equiv / limitingEquiv) : 0;
+    const pureMassMg = mw > 0 && mmol > 0 ? mmol * mw : 0;
     const massMg = row.role === "product" ? pureMassMg : pureMassMg / (purity / 100);
 
     const unit = resolveUnit(row);
     let volUl: number | null = null;
-    if (unit === "molar") {
+    if (row.role === "product") {
+      // Match Rust: product volume only comes from neat density when theoretical mass > 0 (never molarity).
+      if (massMg > 0 && row.density_g_ml != null && Number.isFinite(row.density_g_ml) && row.density_g_ml > 0) {
+        volUl = massMg / row.density_g_ml;
+      }
+    } else if (unit === "molar") {
       if (row.molarity_m != null && Number.isFinite(row.molarity_m) && row.molarity_m > 0) {
         // 1 mmol / 1 M = 1 mL = 1000 µL
         volUl = (mmol * 1000) / row.molarity_m;
       }
     } else if (row.density_g_ml != null && Number.isFinite(row.density_g_ml) && row.density_g_ml > 0) {
-      // 1 mg / (1 g/mL) = 1 µL
-      volUl = massMg / row.density_g_ml;
+      if (massMg > 0 || safeScale === 0) {
+        // 1 mg / (1 g/mL) = 1 µL
+        volUl = massMg / row.density_g_ml;
+      }
     }
 
     return {
       ...row,
+      is_limiting: isLimiting,
+      equivalents: equiv,
+      mw,
+      purity_pct: purity,
       concentration_unit: unit,
       mmol,
       mass_mg: massMg,
@@ -231,11 +254,17 @@ function fmtVol(ul: number | null): string {
   return ul >= 100 ? ul.toFixed(1) : ul.toFixed(2);
 }
 
+/** CWE-1236 spreadsheet formula-injection neutralization for CSV/TSV cells. */
+function neutralizeFormulaCell(value: string): string {
+  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+}
+
 function escapeCsvCell(value: string): string {
-  if (/[",\n\r]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+  const safe = neutralizeFormulaCell(value);
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safe;
 }
 
 function escapeMdCell(value: string): string {
@@ -338,19 +367,20 @@ export function formatStoichTsv(table: StoichTableDto): string {
     "Limiting",
     "Purity (%)",
   ];
-  const clean = (s: string): string => s.replace(/[\t\r\n]+/g, " ");
+  const clean = (s: string): string =>
+    neutralizeFormulaCell(s).replace(/[\t\r\n]+/g, " ");
   const lines = [headers.join("\t")];
   for (const r of table.rows) {
     lines.push(
       [
-        formatRoleTitle(r.role),
+        clean(formatRoleTitle(r.role)),
         clean(r.name),
         clean(r.formula),
         r.mw > 0 ? r.mw.toFixed(2) : "",
         r.equivalents.toFixed(2),
         r.mmol.toFixed(3),
         r.mass_mg > 0 ? r.mass_mg.toFixed(2) : "",
-        formatDensityOrMolarity(r),
+        clean(formatDensityOrMolarity(r)),
         r.vol_ul !== null && r.vol_ul > 0 ? r.vol_ul.toFixed(2) : "",
         r.is_limiting ? "Yes" : "",
         r.purity_pct.toFixed(1),
@@ -1104,6 +1134,9 @@ export const StoichiometryPanel: React.FC<StoichiometryPanelProps> = React.memo(
       ensureStyles();
     }, []);
 
+    const dialogRef = useRef<HTMLDivElement | null>(null);
+    useModalFocusTrap(open, dialogRef);
+
     const [rows, setRows] = useState<readonly StoichRowInputDto[]>(() =>
       table ? table.rows.map(toInputRow) : [],
     );
@@ -1234,15 +1267,27 @@ export const StoichiometryPanel: React.FC<StoichiometryPanelProps> = React.memo(
 
     const updateRow = useCallback(
       (id: string, patch: Partial<StoichRowInputDto>): void => {
+        let demotedLimiting = false;
         const nextRows = rows.map((r) => {
           if (r.id !== id) return r;
           const updated: StoichRowInputDto = { ...r, ...patch };
           // Products cannot remain marked as limiting reagent.
           if (updated.role === "product" && updated.is_limiting) {
+            demotedLimiting = true;
             return { ...updated, is_limiting: false };
           }
           return updated;
         });
+        // Auto-promote the next non-product row (preferring reactant) when the limiting row becomes a product.
+        if (demotedLimiting && !nextRows.some((r) => r.is_limiting && r.role !== "product")) {
+          const promoteIdx =
+            nextRows.findIndex((r) => r.role === "reactant") >= 0
+              ? nextRows.findIndex((r) => r.role === "reactant")
+              : nextRows.findIndex((r) => r.role !== "product");
+          if (promoteIdx >= 0) {
+            nextRows[promoteIdx] = { ...nextRows[promoteIdx]!, is_limiting: true };
+          }
+        }
         commit(nextRows, scaleMmol, isolatedMg);
       },
       [commit, rows, scaleMmol, isolatedMg],
@@ -1367,6 +1412,7 @@ export const StoichiometryPanel: React.FC<StoichiometryPanelProps> = React.memo(
         onClick={onClose}
       >
         <div
+          ref={dialogRef}
           className={`bs-st-dialog ${variant === "drawer" ? "is-drawer" : ""}`}
           role="dialog"
           aria-modal="true"

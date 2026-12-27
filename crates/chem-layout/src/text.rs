@@ -160,6 +160,21 @@ const KNOWN_ABBREVS: &[&str] = &[
     "Tf", "Ms", "Ns", "Tr",
 ];
 
+fn is_formula_digit(ch: char) -> bool {
+    ch.is_ascii_digit() || ('₀'..='₉').contains(&ch)
+}
+
+fn consume_formula_digits(s: &str, mut end: usize) -> usize {
+    while let Some(ch) = s[end..].chars().next() {
+        if is_formula_digit(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 fn tokenize_chemical_groups(formula: &str) -> Vec<String> {
     let bytes = formula.as_bytes();
     let mut tokens = Vec::new();
@@ -167,10 +182,7 @@ fn tokenize_chemical_groups(formula: &str) -> Vec<String> {
     while i < bytes.len() {
         let rest = &formula[i..];
         if let Some(abbr) = KNOWN_ABBREVS.iter().find(|&&a| rest.starts_with(a)) {
-            let mut end = i + abbr.len();
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
+            let end = consume_formula_digits(formula, i + abbr.len());
             tokens.push(formula[i..end].to_owned());
             i = end;
             continue;
@@ -180,9 +192,7 @@ fn tokenize_chemical_groups(formula: &str) -> Vec<String> {
             if end < bytes.len() && bytes[end].is_ascii_lowercase() {
                 end += 1;
             }
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
+            end = consume_formula_digits(formula, end);
             tokens.push(formula[i..end].to_owned());
             i = end;
             continue;
@@ -205,39 +215,70 @@ pub fn build_atom_label_spans(
     rtl: bool,
     bold: bool,
 ) -> Vec<TextSpan> {
-    let base_text = if let Some(override_str) = label_override {
-        if rtl {
-            invert_formula_rtl(override_str)
-        } else {
-            override_str.to_owned()
-        }
-    } else if implicit_h == 0 {
-        element.to_owned()
-    } else if rtl {
-        if implicit_h == 1 {
-            format!("H{element}")
-        } else {
-            format!("H{implicit_h}{element}")
-        }
-    } else if implicit_h == 1 {
-        format!("{element}H")
-    } else {
-        format!("{element}H{implicit_h}")
-    };
-
     let mut spans = Vec::new();
-    if let Some(mass) = isotope
-        && mass > 0
-    {
-        spans.push(TextSpan {
-            text: mass.to_string(),
-            script: ScriptKind::Superscript,
-            bold,
-            italic: false,
-        });
-    }
+    if label_override.is_none() && rtl && implicit_h > 0 {
+        if isotope.is_some_and(|m| m > 0) {
+            spans.push(TextSpan {
+                text: "H".to_owned(),
+                script: ScriptKind::Normal,
+                bold,
+                italic: false,
+            });
+            if implicit_h > 1 {
+                spans.push(TextSpan {
+                    text: implicit_h.to_string(),
+                    script: ScriptKind::Subscript,
+                    bold,
+                    italic: false,
+                });
+            }
+            if let Some(mass) = isotope
+                && mass > 0
+            {
+                spans.push(TextSpan {
+                    text: mass.to_string(),
+                    script: ScriptKind::Superscript,
+                    bold,
+                    italic: false,
+                });
+            }
+            spans.extend(parse_formula_to_spans(element, bold));
+        } else {
+            let base_text = if implicit_h == 1 {
+                format!("H{element}")
+            } else {
+                format!("H{implicit_h}{element}")
+            };
+            spans.extend(parse_formula_to_spans(&base_text, bold));
+        }
+    } else {
+        let base_text = if let Some(override_str) = label_override {
+            if rtl {
+                invert_formula_rtl(override_str)
+            } else {
+                override_str.to_owned()
+            }
+        } else if implicit_h == 0 {
+            element.to_owned()
+        } else if implicit_h == 1 {
+            format!("{element}H")
+        } else {
+            format!("{element}H{implicit_h}")
+        };
 
-    spans.extend(parse_formula_to_spans(&base_text, bold));
+        if let Some(mass) = isotope
+            && mass > 0
+        {
+            spans.push(TextSpan {
+                text: mass.to_string(),
+                script: ScriptKind::Superscript,
+                bold,
+                italic: false,
+            });
+        }
+
+        spans.extend(parse_formula_to_spans(&base_text, bold));
+    }
 
     if formal_charge != 0 {
         let charge_str = match formal_charge {
@@ -1056,5 +1097,66 @@ impl TextShaper {
     /// Shapes `text` under `style` into exact vector glyph outlines and bounds.
     pub fn shape(&mut self, text: &RichText, style: &RichTextStyle) -> ShapedRichText {
         shape_rich_text(&mut self.fonts, &mut self.layout_cx, &mut self.scale_cx, text, style)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_atom_label_spans_places_isotope_before_element_in_rtl() {
+        // `[13CH3]` RTL must render `H₃¹³C`, not `¹³H₃C`.
+        let spans = build_atom_label_spans("C", 3, 0, Some(13), None, true, false);
+        let summary: Vec<(&str, ScriptKind)> = spans
+            .iter()
+            .map(|s| (s.text.as_str(), s.script))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("H", ScriptKind::Normal),
+                ("3", ScriptKind::Subscript),
+                ("13", ScriptKind::Superscript),
+                ("C", ScriptKind::Normal),
+            ]
+        );
+
+        // `[18OH]` RTL (`implicit_h == 1`) renders `H¹⁸O`.
+        let oh_spans = build_atom_label_spans("O", 1, 0, Some(18), None, true, false);
+        let oh_summary: Vec<(&str, ScriptKind)> = oh_spans
+            .iter()
+            .map(|s| (s.text.as_str(), s.script))
+            .collect();
+        assert_eq!(
+            oh_summary,
+            vec![
+                ("H", ScriptKind::Normal),
+                ("18", ScriptKind::Superscript),
+                ("O", ScriptKind::Normal),
+            ]
+        );
+
+        // LTR `[13CH3]` still renders `¹³CH₃`.
+        let ltr = build_atom_label_spans("C", 3, 0, Some(13), None, false, false);
+        let ltr_summary: Vec<(&str, ScriptKind)> = ltr
+            .iter()
+            .map(|s| (s.text.as_str(), s.script))
+            .collect();
+        assert_eq!(
+            ltr_summary,
+            vec![
+                ("13", ScriptKind::Superscript),
+                ("CH", ScriptKind::Normal),
+                ("3", ScriptKind::Subscript),
+            ]
+        );
+    }
+
+    #[test]
+    fn invert_formula_rtl_keeps_unicode_subscripts_grouped_with_preceding_token() {
+        assert_eq!(invert_formula_rtl("CH₂Br"), "BrH₂C");
+        assert_eq!(invert_formula_rtl("SO₂Ph"), "PhO₂S");
+        assert_eq!(invert_formula_rtl("SiMe₃"), "Me₃Si");
     }
 }

@@ -133,6 +133,40 @@ pub fn parse_semver(raw: &str) -> Option<Semver> {
     })
 }
 
+fn parse_numeric_ident(seg: &str) -> Option<u64> {
+    if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+        seg.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+/// SemVer 2.0.0 §11.4 dot-separated pre-release precedence comparison.
+fn cmp_prerelease(lhs: &str, rhs: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut l_iter = lhs.split('.');
+    let mut r_iter = rhs.split('.');
+    loop {
+        match (l_iter.next(), r_iter.next()) {
+            (Some(l), Some(r)) => {
+                let ord = match (parse_numeric_ident(l), parse_numeric_ident(r)) {
+                    (Some(ln), Some(rn)) => ln.cmp(&rn),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => l.cmp(r),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
 /// `true` when `latest` is strictly newer than `current` (a release outranks its pre-releases).
 #[must_use]
 pub fn is_newer(latest: &str, current: &str) -> bool {
@@ -145,7 +179,7 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Equal => match (&l.pre, &c.pre) {
             (None, Some(_)) => true,
-            (Some(lp), Some(cp)) => lp > cp,
+            (Some(lp), Some(cp)) => cmp_prerelease(lp, cp) == std::cmp::Ordering::Greater,
             _ => false,
         },
     }
@@ -901,6 +935,42 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("v0.1.9", "0.2.0"));
         assert!(!is_newer("not-a-version", "0.2.0"));
+    }
+
+    #[test]
+    fn bh6_p1_4_semver_prerelease_dot_separated_precedence() {
+        // Numeric segments compare as u64, not lexicographically.
+        assert!(is_newer("1.3.0-rc.10", "1.3.0-rc.2"));
+        assert!(!is_newer("1.3.0-rc.2", "1.3.0-rc.10"));
+        // Alphanumeric identifier `alpha-1` vs dot-separated `alpha.1`.
+        assert!(is_newer("1.3.0-alpha-1", "1.3.0-alpha.1"));
+        assert!(!is_newer("1.3.0-alpha.1", "1.3.0-alpha-1"));
+        // Full SemVer 2.0.0 §11.4 precedence chain.
+        let chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in chain.windows(2) {
+            assert!(
+                is_newer(pair[1], pair[0]),
+                "expected {} > {}",
+                pair[1],
+                pair[0]
+            );
+            assert!(
+                !is_newer(pair[0], pair[1]),
+                "expected {} <= {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(!is_newer("1.3.0-rc.10", "1.3.0-rc.10"));
     }
 
     #[test]

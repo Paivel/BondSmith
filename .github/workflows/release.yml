@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.3.0)'
+        description: 'Release tag name (e.g. v1.3.1)'
         required: false
         default: ''
 
@@ -37,6 +37,7 @@ jobs:
           set -euo pipefail
           PATTERN="$(printf '(\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|%s%s|%s%s)' \
             Chem Draw M nova Mest ReNova G SD qG SD Sci Finder Rea xys Marvin Sketch 'ACS Doc' 'ument 1996' 'TeX Gy' 're Heros')"
+          printf '%s%s\n' Chem Draw | grep -qEI -i "$PATTERN"
           if grep -rnEI -i "$PATTERN" crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps README.md docs/site; then
             echo "::error::Clean-room IP gate failed."
             exit 1
@@ -69,19 +70,48 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify release tag matches tauri.conf.json version
+      - name: Verify release tag and manifest version parity
         shell: bash
         env:
           TAG: ${{ steps.release_tag.outputs.tag }}
         run: |
           set -euo pipefail
-          MANIFEST_VER="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
-          EXPECTED_TAG="v${MANIFEST_VER}"
-          if [ "${TAG}" != "${EXPECTED_TAG}" ]; then
-            echo "::error::Release tag '${TAG}' does not match apps/desktop/src-tauri/tauri.conf.json version '${MANIFEST_VER}' (expected '${EXPECTED_TAG}')."
-            exit 1
-          fi
-          echo "Verified release tag ${TAG} matches tauri.conf.json version ${MANIFEST_VER}."
+          python3 - "$TAG" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          expected = tag[1:] if tag.startswith("v") else tag
+
+          def read_toml_section_version(rel: str, section: str) -> str:
+              in_section = False
+              for raw in pathlib.Path(rel).read_text(encoding="utf-8").splitlines():
+                  line = raw.strip()
+                  if line.startswith("[") and line.endswith("]"):
+                      in_section = line == section
+                      continue
+                  if in_section:
+                      m = re.match(r'^version\s*=\s*"([^"]+)"', line)
+                      if m:
+                          return m.group(1)
+              raise SystemExit(f"::error::Could not find {section} version in {rel}")
+
+          versions = {
+              "Cargo.toml ([workspace.package])": read_toml_section_version("Cargo.toml", "[workspace.package]"),
+              "apps/desktop/src-tauri/Cargo.toml ([package])": read_toml_section_version("apps/desktop/src-tauri/Cargo.toml", "[package]"),
+              "apps/desktop/src-tauri/tauri.conf.json": json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"],
+              "package.json": json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"],
+              "apps/desktop/package.json": json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"],
+          }
+          mismatches = {k: v for k, v in versions.items() if v != expected}
+          if mismatches:
+              for label, ver in versions.items():
+                  print(f"  {label}: {ver}")
+              raise SystemExit(f"::error::Version parity mismatch against release tag '{tag}' (expected '{expected}'): {mismatches}")
+          print(f"Verified version parity ({expected}) across all 5 manifests for tag {tag}.")
+          PY
 
       - name: Verify existing tag matches HEAD & ensure draft release exists
         shell: bash
@@ -109,6 +139,7 @@ jobs:
               echo "::error::Release '${TAG}' is already published (non-draft). Refusing to overwrite an existing published release."
               exit 1
             fi
+            gh release edit "$TAG" --target "${HEAD_COMMIT}"
           else
             gh release create "$TAG" \
               --draft \
@@ -146,10 +177,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      - name: Install JS dependencies & build desktop frontend
+      - name: Install JS dependencies, build desktop frontend & verify expansion guardrails
         run: |
           pnpm install --no-frozen-lockfile
           pnpm --filter @bondsmith/desktop build
+          python3 scripts/check_expansion_guardrails.py --strict
 
       - name: Upload shared frontend dist artifact
         uses: actions/upload-artifact@v4
@@ -165,18 +197,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon (arm64)
+          # Consolidate macOS arm64 + x64 onto one macos-latest runner to stay under GitHub's
+          # macOS runner concurrency cap (eliminating 15-minute queued-sibling timeouts).
+          - label: macOS Universal Pair (arm64 + x64)
             os: macos-latest
-            rust_target: aarch64-apple-darwin
-            bridge_target: darwin-arm64
-            arch: arm64
-            artifact_name: bondsmith-macos-arm64
-          - label: macOS Intel (x64 cross-compiled on Apple Silicon)
-            os: macos-latest
-            rust_target: x86_64-apple-darwin
-            bridge_target: darwin-x64
-            arch: x64
-            artifact_name: bondsmith-macos-x64
+            rust_target: aarch64-apple-darwin,x86_64-apple-darwin
+            bridge_target: darwin-all
+            arch: arm64-x64
+            artifact_name: bondsmith-macos
           - label: Windows x64 (NSIS & MSI)
             os: windows-2022
             rust_target: ''
@@ -190,7 +218,7 @@ jobs:
             arch: x64
             artifact_name: bondsmith-linux-x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       HAS_WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
       HAS_AZURE_TRUSTED_SIGNING: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_TRUSTED_SIGNING_ACCOUNT != '' && secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' }}
@@ -254,25 +282,44 @@ jobs:
           BRIDGE_TARGET: ${{ matrix.bridge_target }}
         run: |
           set -euo pipefail
-          ARCHIVE="libchem_rdkit-${RDKIT_BRIDGE_VERSION}-${BRIDGE_TARGET}.tar.gz"
-          mkdir -p /tmp/rdkit-dl apps/desktop/src-tauri/libchem_rdkit
-          gh release download "${RDKIT_BRIDGE_RELEASE_TAG}" \
-            --repo "${GH_REPO}" \
-            -p "${ARCHIVE}" \
-            -p "${ARCHIVE}.sha256" \
-            -D /tmp/rdkit-dl \
-            --clobber
-          (
-            cd /tmp/rdkit-dl
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum -c "${ARCHIVE}.sha256"
-            else
-              shasum -a 256 -c "${ARCHIVE}.sha256"
+          fetch_bridge() {
+            local target="$1"
+            local dest_dir="$2"
+            local dl_dir="$3"
+            local archive="libchem_rdkit-${RDKIT_BRIDGE_VERSION}-${target}.tar.gz"
+            rm -rf "$dl_dir" "$dest_dir"
+            mkdir -p "$dl_dir" "$dest_dir"
+            gh release download "${RDKIT_BRIDGE_RELEASE_TAG}" \
+              --repo "${GH_REPO}" \
+              -p "${archive}" \
+              -p "${archive}.sha256" \
+              -D "$dl_dir" \
+              --clobber
+            (
+              cd "$dl_dir"
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum -c "${archive}.sha256"
+              else
+                shasum -a 256 -c "${archive}.sha256"
+              fi
+            )
+            tar -xzf "${dl_dir}/${archive}" -C "$dl_dir"
+            cp "${dl_dir}"/lib/* "$dest_dir/"
+            ls -la "$dest_dir/"
+          }
+
+          if [ "${BRIDGE_TARGET}" = "darwin-all" ]; then
+            fetch_bridge "darwin-arm64" "apps/desktop/src-tauri/libchem_rdkit/darwin-arm64" "/tmp/rdkit-dl-darwin-arm64"
+            fetch_bridge "darwin-x64" "apps/desktop/src-tauri/libchem_rdkit/darwin-x64" "/tmp/rdkit-dl-darwin-x64"
+            rm -rf /tmp/rdkit-dl
+            mkdir -p /tmp/rdkit-dl
+            if [ -d /tmp/rdkit-dl-darwin-arm64/share/licenses ]; then
+              mkdir -p /tmp/rdkit-dl/share
+              cp -R /tmp/rdkit-dl-darwin-arm64/share/licenses /tmp/rdkit-dl/share/licenses
             fi
-          )
-          tar -xzf "/tmp/rdkit-dl/${ARCHIVE}" -C /tmp/rdkit-dl
-          cp /tmp/rdkit-dl/lib/* apps/desktop/src-tauri/libchem_rdkit/
-          ls -la apps/desktop/src-tauri/libchem_rdkit/
+          else
+            fetch_bridge "${BRIDGE_TARGET}" "apps/desktop/src-tauri/libchem_rdkit" "/tmp/rdkit-dl"
+          fi
 
       - name: Stage bundled styles, OFL-1.1 fonts, licenses & 4 CC0 BMRB sample spectra
         shell: bash
@@ -307,12 +354,10 @@ jobs:
           name: bondsmith-desktop-dist
           path: apps/desktop/dist
 
-      - name: Build macOS .app with bundled libchem_rdkit, bondsmith-mcp wrapper, signing & deterministic DMG
+      - name: Build macOS arm64 & x64 .apps with bundled libchem_rdkit, Mach-O bondsmith-mcp, inside-out signing & deterministic DMGs
         if: runner.os == 'macOS'
         shell: bash
         env:
-          ARCH: ${{ matrix.arch }}
-          RUST_TARGET: ${{ matrix.rust_target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -331,32 +376,6 @@ jobs:
             fi
           }
           trap cleanup_macos_build EXIT
-
-          # Unset APPLE_* for Tauri's own bundle step (empty secret strings break newer @tauri-apps/cli
-          # security import, and we perform explicit deep signing after injecting libchem_rdkit.dylib & bondsmith-mcp).
-          if [ "$ARCH" = "x64" ] && [ "$(uname -m)" = "arm64" ]; then
-            /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license || true
-          fi
-          (cd apps/desktop && env -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD -u APPLE_SIGNING_IDENTITY -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD npx --yes @tauri-apps/cli@2 build --bundles app --target "$RUST_TARGET" --config '{"build":{"beforeBuildCommand":""}}')
-          APP_PATH="apps/desktop/src-tauri/target/${RUST_TARGET}/release/bundle/macos/BondSmith.app"
-          test -d "$APP_PATH"
-          # Verify Tauri merged UTExportedTypeDeclarations from apps/desktop/src-tauri/Info.plist
-          plutil -lint "$APP_PATH/Contents/Info.plist"
-          INFO_PLIST_DUMP="$(plutil -p "$APP_PATH/Contents/Info.plist")"
-          grep -q "UTExportedTypeDeclarations" <<< "$INFO_PLIST_DUMP"
-          grep -q "org.bioforhumanity.bondsmith.package" <<< "$INFO_PLIST_DUMP"
-          mkdir -p "$APP_PATH/Contents/Frameworks" "$APP_PATH/Contents/Resources"
-          MAIN_BIN_NAME="$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f ! -name 'bondsmith-mcp' | head -n 1)")"
-          cat > "$APP_PATH/Contents/MacOS/bondsmith-mcp" <<EOF
-          #!/bin/sh
-          SELF=\$(readlink -f "\$0" 2>/dev/null || perl -MCwd=abs_path -e 'print abs_path(shift)' "\$0" 2>/dev/null || printf '%s' "\$0")
-          exec "\$(dirname "\$SELF")/${MAIN_BIN_NAME}" --mcp "\$@"
-          EOF
-          chmod +x "$APP_PATH/Contents/MacOS/bondsmith-mcp"
-          cp apps/desktop/src-tauri/libchem_rdkit/libchem_rdkit.dylib "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
-          cp -R apps/desktop/src-tauri/release-res/styles "$APP_PATH/Contents/Resources/"
-          cp -R apps/desktop/src-tauri/release-res/assets "$APP_PATH/Contents/Resources/"
-          cp -R apps/desktop/src-tauri/release-res/samples "$APP_PATH/Contents/Resources/"
 
           SIGN_IDENTITY=""
           if [ -n "${APPLE_CERTIFICATE:-}" ]; then
@@ -391,20 +410,10 @@ jobs:
               exit 1
             fi
             echo "Signing BondSmith.app with Developer ID identity: ${SIGN_IDENTITY}"
-            codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
-            codesign --force --deep --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$APP_PATH"
-            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           else
             echo "APPLE_CERTIFICATE secret not set; falling back to ad-hoc codesigning."
-            codesign --force --deep --sign - "$APP_PATH"
-            codesign --verify --deep --strict "$APP_PATH"
           fi
 
-          # Verify standalone launch from /tmp with BONDSMITH_RDKIT_LIB unset
-          ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f ! -name 'bondsmith-mcp' | head -n 1)")"
-          (cd /tmp && env -u BONDSMITH_RDKIT_LIB "$ABS_BIN" --benchmark-startup)
-          # Verify bundled libchem_rdkit.dylib loads via bondsmith-mcp (direct + symlink) from /tmp with empty env
-          ABS_MCP="$(cd "$APP_PATH/Contents/MacOS" && pwd)/bondsmith-mcp"
           MCP_PAYLOAD="$(printf '%s\n%s\n%s\n%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_molecule","arguments":{"smiles":"CC(=O)Oc1ccccc1C(=O)O"}}}' \
@@ -444,37 +453,113 @@ jobs:
               }
             '
           }
-          MCP_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i "$ABS_MCP")"
-          assert_mcp_smoke "$MCP_OUT"
-          ln -sf "$ABS_MCP" /tmp/bondsmith-mcp-symlink
-          MCP_SYM_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i /tmp/bondsmith-mcp-symlink)"
-          assert_mcp_smoke "$MCP_SYM_OUT"
-          STAGE_DIR="$(mktemp -d)"
-          cp -R "$APP_PATH" "$STAGE_DIR/"
-          ln -s /Applications "$STAGE_DIR/Applications"
+
           mkdir -p release-artifacts
-          DMG_PATH="release-artifacts/BondSmith-macOS-${ARCH}.dmg"
-          hdiutil create \
-            -volname "BondSmith" \
-            -srcfolder "$STAGE_DIR" \
-            -ov \
-            -format UDZO \
-            "$DMG_PATH"
-          if [ -n "$SIGN_IDENTITY" ]; then
-            codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$DMG_PATH"
-            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-              echo "Submitting ${DMG_PATH} for Apple notarization..."
-              xcrun notarytool submit "$DMG_PATH" \
-                --apple-id "$APPLE_ID" \
-                --team-id "$APPLE_TEAM_ID" \
-                --password "$APPLE_APP_PASSWORD" \
-                --wait
-              xcrun stapler staple "$DMG_PATH"
-              xcrun stapler validate "$DMG_PATH"
+          for ARCH in arm64 x64; do
+            if [ "$ARCH" = "arm64" ]; then
+              RUST_TARGET="aarch64-apple-darwin"
+              BRIDGE_TARGET="darwin-arm64"
             else
-              echo "APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not all set; skipping notarization & stapling."
+              RUST_TARGET="x86_64-apple-darwin"
+              BRIDGE_TARGET="darwin-x64"
             fi
-          fi
+            echo "=== Building macOS ${ARCH} (${RUST_TARGET}) ==="
+
+            # Unset APPLE_* for Tauri's own bundle step (empty secret strings break newer @tauri-apps/cli
+            # security import, and we perform explicit inside-out signing after injecting libchem_rdkit.dylib & bondsmith-mcp).
+            (cd apps/desktop && env -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD -u APPLE_SIGNING_IDENTITY -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD npx --yes @tauri-apps/cli@2 build --bundles app --target "$RUST_TARGET" --config '{"build":{"beforeBuildCommand":""}}')
+            APP_PATH="apps/desktop/src-tauri/target/${RUST_TARGET}/release/bundle/macos/BondSmith.app"
+            test -d "$APP_PATH"
+
+            # Verify Tauri merged UTExportedTypeDeclarations from apps/desktop/src-tauri/Info.plist
+            plutil -lint "$APP_PATH/Contents/Info.plist"
+            INFO_PLIST_DUMP="$(plutil -p "$APP_PATH/Contents/Info.plist")"
+            grep -q "UTExportedTypeDeclarations" <<< "$INFO_PLIST_DUMP"
+            grep -q "org.bioforhumanity.bondsmith.package" <<< "$INFO_PLIST_DUMP"
+
+            # Build real Mach-O bondsmith-mcp binary for this target and stage bundle payloads
+            cargo build --release --locked --target "$RUST_TARGET" -p bondsmith-ai --bin bondsmith-mcp
+            mkdir -p "$APP_PATH/Contents/Frameworks" "$APP_PATH/Contents/Resources"
+            cp "target/${RUST_TARGET}/release/bondsmith-mcp" "$APP_PATH/Contents/MacOS/bondsmith-mcp"
+            chmod 0755 "$APP_PATH/Contents/MacOS/bondsmith-mcp"
+            file "$APP_PATH/Contents/MacOS/bondsmith-mcp" | grep -q "Mach-O"
+
+            cp "apps/desktop/src-tauri/libchem_rdkit/${BRIDGE_TARGET}/libchem_rdkit.dylib" "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
+            chmod 0755 "$APP_PATH/Contents/Frameworks"
+            chmod 0755 "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
+            cp -R apps/desktop/src-tauri/release-res/styles "$APP_PATH/Contents/Resources/"
+            cp -R apps/desktop/src-tauri/release-res/assets "$APP_PATH/Contents/Resources/"
+            cp -R apps/desktop/src-tauri/release-res/samples "$APP_PATH/Contents/Resources/"
+
+            MAIN_BIN_NAME="$(basename "$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f ! -name 'bondsmith-mcp' | head -n 1)")"
+            MAIN_BIN_PATH="$APP_PATH/Contents/MacOS/${MAIN_BIN_NAME}"
+
+            # Sign inside-out WITHOUT --deep (dylib -> bondsmith-mcp -> main app binary -> .app bundle)
+            if [ -n "$SIGN_IDENTITY" ]; then
+              codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
+              codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$APP_PATH/Contents/MacOS/bondsmith-mcp"
+              codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$MAIN_BIN_PATH"
+              codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$APP_PATH"
+              codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+            else
+              codesign --force --sign - "$APP_PATH/Contents/Frameworks/libchem_rdkit.dylib"
+              codesign --force --sign - "$APP_PATH/Contents/MacOS/bondsmith-mcp"
+              codesign --force --sign - "$MAIN_BIN_PATH"
+              codesign --force --sign - "$APP_PATH"
+              codesign --verify --deep --strict "$APP_PATH"
+            fi
+
+            # Verify Rosetta is operational before executing x64 binaries on Apple Silicon runners
+            if [ "$ARCH" = "x64" ] && [ "$(uname -m)" = "arm64" ]; then
+              if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+                softwareupdate --install-rosetta --agree-to-license || true
+              fi
+              /usr/bin/arch -x86_64 /usr/bin/true
+            fi
+
+            # Verify standalone launch & bundled RDKit bridge from /tmp with BONDSMITH_RDKIT_LIB unset
+            ABS_BIN="$(cd "$APP_PATH/Contents/MacOS" && pwd)/${MAIN_BIN_NAME}"
+            (cd /tmp && env -u BONDSMITH_RDKIT_LIB "$ABS_BIN" --benchmark-startup)
+            (cd /tmp && env -u BONDSMITH_RDKIT_LIB "$ABS_BIN" --verify-rdkit)
+
+            # Verify bundled libchem_rdkit.dylib loads via Mach-O bondsmith-mcp (direct + symlink) from /tmp with empty env
+            ABS_MCP="$(cd "$APP_PATH/Contents/MacOS" && pwd)/bondsmith-mcp"
+            MCP_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i "$ABS_MCP")"
+            assert_mcp_smoke "$MCP_OUT"
+            ln -sf "$ABS_MCP" /tmp/bondsmith-mcp-symlink
+            MCP_SYM_OUT="$(cd /tmp && printf '%s\n' "$MCP_PAYLOAD" | env -i /tmp/bondsmith-mcp-symlink)"
+            assert_mcp_smoke "$MCP_SYM_OUT"
+            rm -f /tmp/bondsmith-mcp-symlink
+
+            STAGE_DIR="$(mktemp -d)"
+            cp -R "$APP_PATH" "$STAGE_DIR/"
+            ln -s /Applications "$STAGE_DIR/Applications"
+            DMG_PATH="release-artifacts/BondSmith-macOS-${ARCH}.dmg"
+            hdiutil create \
+              -volname "BondSmith" \
+              -srcfolder "$STAGE_DIR" \
+              -ov \
+              -format UDZO \
+              "$DMG_PATH"
+            rm -rf "$STAGE_DIR"
+            STAGE_DIR=""
+
+            if [ -n "$SIGN_IDENTITY" ]; then
+              codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$DMG_PATH"
+              if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+                echo "Submitting ${DMG_PATH} for Apple notarization..."
+                xcrun notarytool submit "$DMG_PATH" \
+                  --apple-id "$APPLE_ID" \
+                  --team-id "$APPLE_TEAM_ID" \
+                  --password "$APPLE_APP_PASSWORD" \
+                  --wait
+                xcrun stapler staple "$DMG_PATH"
+                xcrun stapler validate "$DMG_PATH"
+              else
+                echo "APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not all set; skipping notarization & stapling."
+              fi
+            fi
+          done
           ls -lh release-artifacts/
 
       - name: Build Windows x64 NSIS & MSI installers with bundled chem_rdkit.dll, bondsmith-mcp.exe & optional signtool signing
@@ -558,6 +643,11 @@ jobs:
           EXE=$(find apps/desktop/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*.exe' | head -n 1)
           test -f "$EXE"
           cp "$EXE" release-artifacts/BondSmith-Windows-x64-Setup.exe
+          # Verify bundled chem_rdkit.dll & bondsmith-mcp.exe are present inside the NSIS installer payload
+          NSIS_PAYLOAD="$(7z l release-artifacts/BondSmith-Windows-x64-Setup.exe)"
+          echo "$NSIS_PAYLOAD"
+          grep -qi "chem_rdkit\.dll" <<< "$NSIS_PAYLOAD"
+          grep -qi "bondsmith-mcp\.exe" <<< "$NSIS_PAYLOAD"
           MSI=$(find apps/desktop/src-tauri/target/release/bundle/msi -maxdepth 1 -type f -name '*.msi' 2>/dev/null | head -n 1 || true)
           if [ -n "$MSI" ] && [ -f "$MSI" ]; then
             cp "$MSI" release-artifacts/BondSmith-Windows-x64.msi
@@ -610,6 +700,7 @@ jobs:
           NO_STRIP: 'true'
         run: |
           set -euo pipefail
+          chmod 0644 apps/desktop/src-tauri/libchem_rdkit/libchem_rdkit.so
           cat > apps/desktop/src-tauri/libchem_rdkit/bondsmith-mcp <<'EOF'
           #!/bin/sh
           SELF=$(readlink -f "$0" 2>/dev/null || perl -MCwd=abs_path -e 'print abs_path(shift)' "$0" 2>/dev/null || printf '%s' "$0")
@@ -764,6 +855,8 @@ jobs:
             cp "$MSI_MATCH" "final-release/BondSmith-Windows-x64.msi"
             CHECKSUM_FILES+=("BondSmith-Windows-x64.msi")
           fi
+
+          python3 scripts/check_expansion_guardrails.py --strict
 
           python3 - "$TAG" "$GH_REPO" <<'PY'
           import datetime

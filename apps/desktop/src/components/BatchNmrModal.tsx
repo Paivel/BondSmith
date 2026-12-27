@@ -91,6 +91,7 @@ export interface BatchNmrModalProps {
     req: BatchNmrImportRequest,
     onProgress?: (pct: number, stage: string, activeSampleId?: string) => void,
   ) => Promise<BatchNmrImportReceipt>;
+  readonly onToast?: (kind: "ok" | "info" | "error", text: string) => void;
 }
 
 const EXP_DISPLAY_LABEL: Readonly<Record<BatchExperimentKind, string>> = {
@@ -789,6 +790,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
   onPickFolder,
   onScanFolder,
   onImportBatch,
+  onToast,
 }) => {
   const nativeFsAvailable = capabilities ? capabilities.nativeFs : true;
   const titleId = useId();
@@ -798,8 +800,22 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
   const scanSeqRef = useRef(0);
   useModalFocusTrap(open, dialogRef);
 
+  const isInitialDemo = useMemo(() => {
+    if (initialSamples && initialSamples.length > 0) {
+      const demoIds = new Set(SAMPLE_BATCH_NMR_GROUPS.map((g) => g.id));
+      if (initialSamples.every((s) => demoIds.has(s.id))) return true;
+    }
+    if (
+      initialRootFolder &&
+      (initialRootFolder === "2026-12-24_Suzuki_Panel" || initialRootFolder.startsWith("/preview/"))
+    ) {
+      return true;
+    }
+    return false;
+  }, [initialRootFolder, initialSamples]);
+
   const [rootFolder, setRootFolder] = useState(initialRootFolder);
-  const [isDemoBatch, setIsDemoBatch] = useState(false);
+  const [isDemoBatch, setIsDemoBatch] = useState(isInitialDemo);
   const [samples, setSamples] = useState<readonly BatchNmrSampleGroup[]>(
     () => initialSamples ?? [],
   );
@@ -903,7 +919,21 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
 
   const handleChooseFolder = useCallback(async () => {
     if (picking || scanning || processing) return;
-    if (onPickFolder && nativeFsAvailable) {
+    if (!nativeFsAvailable) {
+      const msg =
+        "Real batch NMR folder processing requires the Desktop app with native filesystem access. Use Load Demo Batch to preview the workflow.";
+      onToast?.("info", msg);
+      setReceipt({
+        ok: false,
+        importedSamples: 0,
+        importedExperiments: 0,
+        matchedCompounds: 0,
+        impuritiesFlagged: 0,
+        message: msg,
+      });
+      return;
+    }
+    if (onPickFolder) {
       setPicking(true);
       try {
         const picked = await onPickFolder();
@@ -928,21 +958,36 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
       return;
     }
     folderInputRef.current?.click();
-  }, [picking, scanning, processing, onPickFolder, nativeFsAvailable, loadFolderPath]);
+  }, [picking, scanning, processing, onPickFolder, nativeFsAvailable, loadFolderPath, onToast]);
 
   const handleFileInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       const files = e.target.files;
+      e.target.value = "";
       if (!files || files.length === 0) return;
+      if (onScanFolder || !nativeFsAvailable) {
+        const msg = onScanFolder
+          ? 'Browser file selection cannot supply absolute disk paths on Desktop. Click "Choose Folder..." to select an acquisition root directory.'
+          : "Non-demo batch folder import is only available in the Desktop app (native filesystem required).";
+        onToast?.("info", msg);
+        setReceipt({
+          ok: false,
+          importedSamples: 0,
+          importedExperiments: 0,
+          matchedCompounds: 0,
+          impuritiesFlagged: 0,
+          message: msg,
+        });
+        return;
+      }
       const grouped = groupDroppedFilesToSamples(files, studyCompounds);
       setRootFolder(grouped.rootFolder);
       setIsDemoBatch(false);
       setSamples(grouped.samples);
       setReceipt(null);
       setProgressPct(0);
-      e.target.value = "";
     },
-    [studyCompounds],
+    [nativeFsAvailable, onScanFolder, onToast, studyCompounds],
   );
 
   const handleDrop = useCallback(
@@ -953,19 +998,31 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
       if (picking || scanning || processing) return;
       const files = e.dataTransfer.files;
       if (files && files.length > 0) {
-        const hasNestedRelative = Array.from(files).some((f) => {
-          const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath ?? "";
-          return rel.includes("/");
-        });
-        if (onScanFolder && !hasNestedRelative) {
+        if (onScanFolder) {
+          const msg =
+            'Browser drag-and-drop does not expose full filesystem paths. Click "Choose Folder..." or drag the folder directly into the native window dropzone.';
+          onToast?.("info", msg);
           setReceipt({
             ok: false,
             importedSamples: 0,
             importedExperiments: 0,
             matchedCompounds: 0,
             impuritiesFlagged: 0,
-            message:
-              'Dropped items do not expose full folder paths here. Click "Choose Folder..." to select the acquisition root directory.',
+            message: msg,
+          });
+          return;
+        }
+        if (!nativeFsAvailable) {
+          const msg =
+            "Batch NMR folder import requires the Desktop app (native filesystem access). Click Load Demo Batch to preview.";
+          onToast?.("info", msg);
+          setReceipt({
+            ok: false,
+            importedSamples: 0,
+            importedExperiments: 0,
+            matchedCompounds: 0,
+            impuritiesFlagged: 0,
+            message: msg,
           });
           return;
         }
@@ -977,7 +1034,7 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
         setProgressPct(0);
       }
     },
-    [picking, scanning, processing, onScanFolder, studyCompounds],
+    [picking, scanning, processing, onScanFolder, nativeFsAvailable, onToast, studyCompounds],
   );
 
   const toggleSampleSelected = useCallback((sampleId: string) => {
@@ -1052,7 +1109,21 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
     };
 
     try {
-      if (onImportBatch && (nativeFsAvailable || isDemoBatch)) {
+      if (!nativeFsAvailable && !isDemoBatch) {
+        setProgressPct(0);
+        setProgressStage("");
+        setReceipt({
+          ok: false,
+          importedSamples: 0,
+          importedExperiments: 0,
+          matchedCompounds: 0,
+          impuritiesFlagged: 0,
+          message:
+            "Batch NMR folder processing requires the Desktop app (native filesystem access). Load the Demo Batch to preview.",
+        });
+        return;
+      }
+      if (onImportBatch) {
         const res = await onImportBatch(req, (pct, stage, sampleId) => {
           if (!mountedRef.current) return;
           setProgressPct(Math.max(0, Math.min(100, Math.round(pct))));
@@ -1072,38 +1143,15 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
         }
         setReceipt(res);
       } else {
-        for (let i = 0; i < selectedSamples.length; i++) {
-          const sample = selectedSamples[i];
-          if (!sample) continue;
-          setActiveSampleId(sample.id);
-          setSamples((prev) =>
-            prev.map((r) => (r.id === sample.id ? { ...r, status: "processing" } : r)),
-          );
-          const pct = Math.round(((i + 0.5) / selectedSamples.length) * 90);
-          setProgressPct(pct);
-          setProgressStage(
-            `Processing ${sample.sampleCode} (${sample.experiments.filter((e) => e.enabled ?? true).length} spectra: FFT, auto-phase, arPLS, Fulmer check)...`,
-          );
-          await new Promise((resolve) => window.setTimeout(resolve, 150));
-          if (!mountedRef.current) return;
-          setSamples((prev) =>
-            prev.map((r) => (r.id === sample.id ? { ...r, status: "imported" } : r)),
-          );
-        }
-        setActiveSampleId(null);
-        setProgressPct(100);
-        setProgressStage("Batch auto-processing complete");
-        const matchedCount = selectedSamples.filter(
-          (s) => s.matchedCompoundId && s.matchedCompoundId !== CREATE_NEW_COMPOUND_VALUE,
-        ).length;
+        setProgressPct(0);
+        setProgressStage("");
         setReceipt({
-          ok: true,
-          importedSamples: selectedSamples.length,
-          importedExperiments: enabledExperimentCount,
-          matchedCompounds: matchedCount,
-          impuritiesFlagged: options.screenFulmerImpurities ? totalImpurities : 0,
-          elapsedMs: Math.round(performance.now() - startedAt),
-          message: `Imported ${enabledExperimentCount} spectra across ${selectedSamples.length} sample${selectedSamples.length === 1 ? "" : "s"} and auto-matched study entries.`,
+          ok: false,
+          importedSamples: 0,
+          importedExperiments: 0,
+          matchedCompounds: 0,
+          impuritiesFlagged: 0,
+          message: "Batch import handler is not available in this runtime.",
         });
       }
     } catch (err) {
@@ -1140,7 +1188,11 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
 
   if (!open) return null;
 
-  const canImport = selectedSamples.length > 0 && enabledExperimentCount > 0 && !isBusy;
+  const canImport =
+    selectedSamples.length > 0 &&
+    enabledExperimentCount > 0 &&
+    !isBusy &&
+    (nativeFsAvailable || isDemoBatch);
 
   return (
     <div
@@ -1238,25 +1290,31 @@ export const BatchNmrModal: React.FC<BatchNmrModalProps> = ({
               )}
               <button
                 type="button"
-                className="secondary-btn"
-                disabled={isBusy}
+                className={`secondary-btn ${!nativeFsAvailable ? "bs-bnmr-btn-disabled" : ""}`}
+                disabled={isBusy || !nativeFsAvailable}
                 onClick={() => void handleChooseFolder()}
                 title={
                   nativeFsAvailable
                     ? "Select a local NMR acquisition root directory"
-                    : "Upload an acquisition folder from your browser (pure-Rust WASM batch grouping)"
+                    : "Desktop app required for batch acquisition folder processing"
                 }
               >
-                {rootFolder
-                  ? nativeFsAvailable
+                {nativeFsAvailable
+                  ? rootFolder
                     ? "Change Folder..."
-                    : "Change Upload..."
-                  : nativeFsAvailable
-                    ? "Choose Folder..."
-                    : "Upload Folder..."}
+                    : "Choose Folder..."
+                  : "Desktop Only"}
               </button>
             </div>
           </div>
+          {!nativeFsAvailable && (
+            <div className="bs-bnmr-receipt" role="note">
+              <span>
+                Browser / WASM mode does not expose local NMR acquisition directory trees. Use{" "}
+                <strong>Load Demo Batch</strong> to preview, or open BondSmith Desktop for real batch processing.
+              </span>
+            </div>
+          )}
 
           {/* 2. Auto-Processing Pipeline Options */}
           <div className="bs-bnmr-options-bar" role="group" aria-label="Auto-processing pipeline">

@@ -42,6 +42,10 @@ const QUIT_MENU_ID: &str = "app.quit";
 /// Normalizes a CLI argument or `file://` URL into a local filesystem path string.
 #[must_use]
 pub fn normalize_open_path(raw: &str) -> Option<String> {
+    normalize_open_path_for_os(raw, cfg!(windows))
+}
+
+fn normalize_open_path_for_os(raw: &str, is_windows: bool) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
@@ -51,6 +55,16 @@ pub fn normalize_open_path(raw: &str) -> Option<String> {
         let decoded = percent_decode_path(path_part);
         if decoded.is_empty() {
             return None;
+        }
+        if is_windows {
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                return Some(decoded[1..].to_owned());
+            }
         }
         return Some(decoded);
     }
@@ -284,7 +298,13 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
 
             // Warm libchem_rdkit on a background worker AFTER window setup (never blocks first paint),
             // so live SMILES / InChIKey are ready by the user's first structure edit.
-            let _rdkit_warmup = chem_rdkit_bridge::init_in_background();
+            let _rdkit_warmup = std::thread::Builder::new()
+                .name("chem-rdkit-init".into())
+                .spawn(|| {
+                    if let Err(e) = chem_rdkit_bridge::bridge() {
+                        eprintln!("[bondsmith] RDKit bridge init warning: {e}");
+                    }
+                });
 
             if smoke_exit {
                 let setup_ms = launched_at.elapsed().as_secs_f64() * 1000.0;
@@ -391,6 +411,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             dialogs::spectra_open_multi_vendor_dialog,
             dialogs::spectra_load_overlay_dialog,
             dialogs::spectra_pick_2d_dialog,
+            dialogs::spectra_pick_mzml_dialog,
             dialogs::spectra_pick_batch_folder_dialog,
             dialogs::export_pick_save_path_dialog,
             commands::study_open_lab_example,
@@ -525,6 +546,34 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
 
 #[cfg(test)]
 mod tests {
+    use super::normalize_open_path_for_os;
+
+    #[test]
+    fn bh6_p2_1_normalize_open_path_handles_windows_drive_file_urls() {
+        assert_eq!(
+            normalize_open_path_for_os("file:///C:/Users/alice/My%20Study.chemz", true).as_deref(),
+            Some("C:/Users/alice/My Study.chemz")
+        );
+        assert_eq!(
+            normalize_open_path_for_os("file://localhost/D:/data/sample.chemz", true).as_deref(),
+            Some("D:/data/sample.chemz")
+        );
+        assert_eq!(
+            normalize_open_path_for_os("file:///c%3A/temp/test.chemz", true).as_deref(),
+            Some("c:/temp/test.chemz")
+        );
+        assert_eq!(
+            normalize_open_path_for_os("file:///Users/alice/My%20Study.chemz", false).as_deref(),
+            Some("/Users/alice/My Study.chemz")
+        );
+        assert_eq!(
+            normalize_open_path_for_os("file:///C:/posix/path.chemz", false).as_deref(),
+            Some("/C:/posix/path.chemz")
+        );
+        assert_eq!(normalize_open_path_for_os("--smoke-startup", true), None);
+        assert_eq!(normalize_open_path_for_os("   ", true), None);
+    }
+
     #[test]
     fn w5_vfy05_p1_2_exit_flushes_clipboard_and_run_disables_sync_dirty_autosave() {
         // Smoke-check that `flush_clipboard()` is safe to call on every platform.

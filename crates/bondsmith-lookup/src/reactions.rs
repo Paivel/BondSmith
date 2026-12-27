@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::error::LookupError;
 use crate::federated::FederatedLookupSummary;
 use crate::license_firewall::DataLicense;
-use crate::privacy::{LookupPrivacyMode, blur_reaction_center};
+use crate::privacy::{LookupPrivacyMode, blur_reaction_center, split_reaction_smiles};
 use crate::shards::{IsolatedShardManager, SHARD_ORD_CC_BY_SA_4, SHARD_USPTO_CC0};
 
 /// Experimental scale classification separating bench flask preps from nanomole HTE screens.
@@ -266,6 +267,8 @@ pub struct ReactionLookupResponse {
     pub total_after_docdb_dedup: usize,
     pub secondary_literature_strip: Vec<OpenAlexMetaPointer>,
     pub privacy_mode_used: LookupPrivacyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_privacy_mode: Option<String>,
     #[serde(default)]
     pub federated_audit: Option<FederatedLookupSummary>,
 }
@@ -313,12 +316,18 @@ pub fn lookup_reaction_precedents(
     query: &ReactionLookupQuery,
 ) -> Result<ReactionLookupResponse, LookupError> {
     // Derive optional reactive functional-group tags from reaction_smiles / blurred_center_smiles
-    let mut derived_fg_tags: BTreeSet<String> = BTreeSet::new();
-    for raw_rxn in [&query.reaction_smiles, &query.blurred_center_smiles]
+    // (supporting both 2-part `A>>C` and 3-part `A>B>C` reaction SMILES).
+    let raw_rxn_inputs: Vec<&str> = [&query.reaction_smiles, &query.blurred_center_smiles]
         .into_iter()
         .flatten()
-    {
-        if let Some((lhs, rhs)) = raw_rxn.split_once(">>")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_rxn_smiles_input = !raw_rxn_inputs.is_empty();
+
+    let mut derived_fg_tags: BTreeSet<String> = BTreeSet::new();
+    for raw_rxn in &raw_rxn_inputs {
+        if let Some((lhs, rhs)) = split_reaction_smiles(raw_rxn)
             && let Ok(preview) = blur_reaction_center(lhs, rhs, 2)
         {
             for t in preview.reactive_center_tags {
@@ -327,39 +336,69 @@ pub fn lookup_reaction_precedents(
         }
     }
 
-    // Query each shard through its own physically separate connection (NEVER ATTACHed!).
-    let mut raw_rows = load_reactions_from_shard(&shards.uspto_cc0, SHARD_USPTO_CC0)?;
-    if query.include_share_alike_shards {
-        raw_rows.extend(load_reactions_from_shard(
-            &shards.ord_cc_by_sa_4,
-            SHARD_ORD_CC_BY_SA_4,
-        )?);
-    }
-
-    // Filter rows matching query criteria.
+    // Normalize query criteria once for both SQL pushdown and post-filter checks.
     let norm_class = query
         .transformation_class
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase().replace([' ', '-'], "_"));
+        .map(|s| s.trim().to_ascii_lowercase().replace([' ', '-'], "_"))
+        .filter(|s| !s.is_empty());
     let norm_metal = query
         .metal_filter
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase());
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let req_r_tags: Vec<String> = query
         .reactant_fg_tags
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
     let req_p_tags: Vec<String> = query
         .product_fg_tags
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
+
+    let require_rxn_smiles_substring = norm_class.is_none()
+        && req_r_tags.is_empty()
+        && req_p_tags.is_empty()
+        && has_rxn_smiles_input
+        && derived_fg_tags.is_empty();
+
+    let sql_filter = ReactionSqlFilter {
+        norm_class: norm_class.as_deref(),
+        exclude_prophetic: query.exclude_prophetic,
+        scale_filter: query.scale_filter,
+        max_temp_c: query.max_temp_c,
+        norm_metal: norm_metal.as_deref(),
+        req_r_tags: &req_r_tags,
+        req_p_tags: &req_p_tags,
+        rxn_smiles_substrings: if require_rxn_smiles_substring {
+            &raw_rxn_inputs
+        } else {
+            &[]
+        },
+        row_limit: match query.limit_clusters {
+            Some(0) => Some(0),
+            Some(k) => Some((k.saturating_mul(250)).clamp(2_000, 50_000) as i64),
+            None => Some(50_000),
+        },
+    };
+
+    // Query each shard through its own physically separate connection (NEVER ATTACHed!).
+    let mut raw_rows = load_reactions_from_shard(&shards.uspto_cc0, SHARD_USPTO_CC0, &sql_filter)?;
+    if query.include_share_alike_shards {
+        raw_rows.extend(load_reactions_from_shard(
+            &shards.ord_cc_by_sa_4,
+            SHARD_ORD_CC_BY_SA_4,
+            &sql_filter,
+        )?);
+    }
 
     let mut matched: Vec<RawReactionRow> = Vec::new();
     for row in raw_rows {
         if let Some(ref cls) = norm_class
-            && !cls.is_empty()
             && !row.transformation_class.to_ascii_lowercase().contains(cls)
         {
             continue;
@@ -384,7 +423,6 @@ pub fn lookup_reaction_precedents(
             continue;
         }
         if let Some(ref m) = norm_metal
-            && !m.is_empty()
             && row.metal.to_ascii_lowercase() != *m
         {
             continue;
@@ -404,28 +442,35 @@ pub fn lookup_reaction_precedents(
             continue;
         }
         // If only reaction_smiles / blurred_center_smiles was given (no explicit class/tags),
-        // require at least one derived reactive FG tag overlap OR exact reaction SMILES match.
+        // require derived reactive FG tag overlap OR exact/substring reaction SMILES match
+        // (and when 0 tags were derived, require exact/substring reaction SMILES match so we
+        // NEVER dump the entire database).
         if norm_class.is_none()
             && req_r_tags.is_empty()
             && req_p_tags.is_empty()
-            && !derived_fg_tags.is_empty()
+            && has_rxn_smiles_input
         {
-            let row_all_tags: BTreeSet<&str> = row
-                .reactant_fg_tags
+            let rxn_match = raw_rxn_inputs
                 .iter()
-                .chain(row.product_fg_tags.iter())
-                .map(String::as_str)
-                .collect();
-            let overlap = derived_fg_tags
-                .iter()
-                .filter(|t| row_all_tags.contains(t.as_str()))
-                .count();
-            let exact_rxn = query
-                .reaction_smiles
-                .as_deref()
-                .is_some_and(|q| q.trim() == row.reaction_smiles);
-            if overlap == 0 && !exact_rxn {
-                continue;
+                .any(|q| row.reaction_smiles == *q || row.reaction_smiles.contains(q));
+            if derived_fg_tags.is_empty() {
+                if !rxn_match {
+                    continue;
+                }
+            } else {
+                let row_all_tags: BTreeSet<&str> = row
+                    .reactant_fg_tags
+                    .iter()
+                    .chain(row.product_fg_tags.iter())
+                    .map(String::as_str)
+                    .collect();
+                let overlap = derived_fg_tags
+                    .iter()
+                    .filter(|t| row_all_tags.contains(t.as_str()))
+                    .count();
+                if overlap == 0 && !rxn_match {
+                    continue;
+                }
             }
         }
         matched.push(row);
@@ -669,6 +714,7 @@ pub fn lookup_reaction_precedents(
         total_after_docdb_dedup,
         secondary_literature_strip,
         privacy_mode_used: shards.privacy_mode(),
+        effective_privacy_mode: None,
         federated_audit: None,
     })
 }
@@ -732,19 +778,99 @@ fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
+struct ReactionSqlFilter<'a> {
+    norm_class: Option<&'a str>,
+    exclude_prophetic: bool,
+    scale_filter: Option<ScaleClass>,
+    max_temp_c: Option<f64>,
+    norm_metal: Option<&'a str>,
+    req_r_tags: &'a [String],
+    req_p_tags: &'a [String],
+    rxn_smiles_substrings: &'a [&'a str],
+    row_limit: Option<i64>,
+}
+
 fn load_reactions_from_shard(
     conn: &Connection,
     shard_name: &str,
+    filter: &ReactionSqlFilter<'_>,
 ) -> Result<Vec<RawReactionRow>, LookupError> {
-    let mut stmt = conn.prepare(
+    let mut sql = String::from(
         "SELECT record_id, source, license, attribution_tasl, transformation_class, condition_cluster,
                 reaction_smiles, reactant_fg_tags, product_fg_tags, catalyst, catalyst_equiv,
                 ligand, ligand_equiv, base, base_equiv, reagents_json, solvent, temp_c,
                 time_hours, atmosphere, yield_pct, scale_class, scale_mmol, prophetic,
                 docdb_family_id, publication_id, doi_or_patent, year, metal, workup_tags
          FROM reactions",
-    )?;
-    let rows = stmt.query_map([], |row| {
+    );
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind_vals: Vec<SqlValue> = Vec::new();
+
+    if let Some(cls) = filter.norm_class {
+        bind_vals.push(SqlValue::Text(cls.to_owned()));
+        let idx = bind_vals.len();
+        clauses.push(format!("INSTR(LOWER(transformation_class), ?{idx}) > 0"));
+    }
+    if filter.exclude_prophetic {
+        clauses.push("prophetic = 0".to_owned());
+    }
+    if let Some(scale) = filter.scale_filter {
+        let clause = match scale {
+            ScaleClass::FlaskPrep => "LOWER(TRIM(scale_class)) IN ('flask_prep', 'flask', 'bench')",
+            ScaleClass::NanomoleHte => {
+                "LOWER(TRIM(scale_class)) IN ('nanomole_hte', 'hte', 'microscale_hte')"
+            }
+            ScaleClass::ProcessScale => {
+                "LOWER(TRIM(scale_class)) IN ('process_scale', 'process', 'pilot')"
+            }
+            ScaleClass::Unknown => {
+                "LOWER(TRIM(scale_class)) NOT IN ('flask_prep', 'flask', 'bench', 'nanomole_hte', 'hte', 'microscale_hte', 'process_scale', 'process', 'pilot')"
+            }
+        };
+        clauses.push(clause.to_owned());
+    }
+    if let Some(max_t) = filter.max_temp_c {
+        bind_vals.push(SqlValue::Real(max_t));
+        let idx = bind_vals.len();
+        clauses.push(format!("(temp_c IS NULL OR temp_c <= ?{idx})"));
+    }
+    if let Some(m) = filter.norm_metal {
+        bind_vals.push(SqlValue::Text(m.to_owned()));
+        let idx = bind_vals.len();
+        clauses.push(format!("LOWER(metal) = ?{idx}"));
+    }
+    for tag in filter.req_r_tags {
+        bind_vals.push(SqlValue::Text(tag.clone()));
+        let idx = bind_vals.len();
+        clauses.push(format!("INSTR(LOWER(reactant_fg_tags), ?{idx}) > 0"));
+    }
+    for tag in filter.req_p_tags {
+        bind_vals.push(SqlValue::Text(tag.clone()));
+        let idx = bind_vals.len();
+        clauses.push(format!("INSTR(LOWER(product_fg_tags), ?{idx}) > 0"));
+    }
+    if !filter.rxn_smiles_substrings.is_empty() {
+        let mut or_parts = Vec::with_capacity(filter.rxn_smiles_substrings.len());
+        for sub in filter.rxn_smiles_substrings {
+            bind_vals.push(SqlValue::Text((*sub).to_owned()));
+            let idx = bind_vals.len();
+            or_parts.push(format!("INSTR(reaction_smiles, ?{idx}) > 0"));
+        }
+        clauses.push(format!("({})", or_parts.join(" OR ")));
+    }
+
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    if let Some(limit) = filter.row_limit {
+        bind_vals.push(SqlValue::Integer(limit));
+        let idx = bind_vals.len();
+        sql.push_str(&format!(" LIMIT ?{idx}"));
+    }
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind_vals), |row| {
         let license_raw: String = row.get(2)?;
         let scale_raw: String = row.get(21)?;
         let prophetic_int: i32 = row.get(23)?;
@@ -790,6 +916,16 @@ fn load_reactions_from_shard(
     Ok(out)
 }
 
+fn sanitize_external_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn load_secondary_literature_strip(
     conn: &Connection,
     matched_classes: &BTreeSet<String>,
@@ -801,6 +937,7 @@ fn load_secondary_literature_strip(
     )?;
     let rows = stmt.query_map([], |row| {
         let lic_raw: String = row.get(8)?;
+        let raw_url: String = row.get(7)?;
         Ok(OpenAlexMetaPointer {
             doi: row.get(0)?,
             title: row.get(1)?,
@@ -809,7 +946,7 @@ fn load_secondary_literature_strip(
             transformation_class: row.get(4)?,
             source_kind: row.get(5)?,
             badge: row.get(6)?,
-            external_url: row.get(7)?,
+            external_url: sanitize_external_url(&raw_url),
             license: DataLicense::parse_tag(&lic_raw),
         })
     })?;

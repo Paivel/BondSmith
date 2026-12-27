@@ -30,9 +30,10 @@ use crate::v05_dto::{
     RenderTlcSvgResultDto, Spectrum2DSummaryDto, TlcPlateInputDto,
 };
 use crate::v05_engine::{
-    HrmsCanvasFallback, StudyExportSnapshot, chem_check_mechanism_step_impl,
-    chem_compile_si_pdf_impl, chem_measure_3d_geometry_impl, chem_render_tlc_svg_impl,
-    ms_extract_eic_impl, ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
+    HrmsCanvasFallback, StudyExportSnapshot, attach_2d_summary_to_engine,
+    attach_mzml_summary_to_engine, chem_check_mechanism_step_impl, chem_compile_si_pdf_impl,
+    chem_measure_3d_geometry_impl, chem_render_tlc_svg_impl, ms_extract_eic_impl,
+    ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
     nmr_compute_qnmr_impl, nmr_export_2d_figure_impl, nmr_fit_pseudo2d_impl,
     nmr_load_2d_spectrum_impl, nmr_pick_2d_peaks_impl, nmr_process_2d_spectrum_impl,
     nmr_render_2d_frame_nmr2_impl,
@@ -440,10 +441,22 @@ pub fn document_save(path: String, state: BondSmith<'_>) -> Result<ActionReceipt
     state.with_engine(|e| e.save_document(&path))
 }
 
+fn clear_study_session_and_snapshots(state: &BondSmithState, engine: &EngineCore) {
+    state.snapshots.invalidate_bsds();
+    state.snapshots.clear_nmr1();
+    state.snapshots.clear_nmr2();
+    engine.v05_session().clear_study_session();
+    engine.sync_nmr1_snapshot();
+}
+
 #[tauri::command(async)]
 pub fn document_open(path: String, state: BondSmith<'_>) -> Result<CompoundPropertiesDto, String> {
     let path = state.resolve_document_path(&path)?;
-    state.with_engine(|e| e.open_document(&path))
+    state.with_engine(|e| {
+        let props = e.open_document(&path)?;
+        clear_study_session_and_snapshots(&state, e);
+        Ok(props)
+    })
 }
 
 #[tauri::command]
@@ -468,7 +481,11 @@ pub fn study_state(state: BondSmith<'_>) -> Result<StudyStateDto, String> {
 #[tauri::command(async)]
 pub fn study_open_path(path: String, state: BondSmith<'_>) -> Result<StudyStateDto, String> {
     let path = state.resolve_document_path(&path)?;
-    state.with_engine(|e| payload::open_study(e, &path))
+    state.with_engine(|e| {
+        let study = payload::open_study(e, &path)?;
+        clear_study_session_and_snapshots(&state, e);
+        Ok(study)
+    })
 }
 
 /// The whole study as `.chemz` bytes. The client's `saveAs` flag has no meaning here: the share
@@ -483,7 +500,11 @@ pub fn study_open_lab_example(
     example_id: String,
     state: BondSmith<'_>,
 ) -> Result<LabExampleLoadResultDto, String> {
-    state.with_engine(|e| e.open_lab_example(&example_id))
+    state.with_engine(|e| {
+        let res = e.open_lab_example(&example_id)?;
+        clear_study_session_and_snapshots(&state, e);
+        Ok(res)
+    })
 }
 
 #[tauri::command]
@@ -1433,14 +1454,145 @@ pub fn nmr_exec_cli(
     state.with_engine(|e| exec_spectroscopy_cli(e, &command_line, ctx.as_ref()))
 }
 
+fn reject_symlinks_recursive(dir: &std::path::Path, max_depth: usize) -> Result<(), String> {
+    if max_depth == 0 {
+        return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+    }
+    let rd = std::fs::read_dir(dir).map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+    for entry in rd {
+        let entry = entry.map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+        if meta.file_type().is_symlink() {
+            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+        }
+        if meta.file_type().is_dir() {
+            reject_symlinks_recursive(&path, max_depth - 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Rejects symlinks on 2D NMR experiment entries (`acqus`, `acqu2s`, `acqu`, `acqu2`, `ser`,
+/// `fid`, `procpar`, `title`, `nuslist`, and recursively everything under `pdata/**`) so an
+/// in-scope 2D folder cannot smuggle out-of-scope files via file-level or subdirectory symlinks.
+fn reject_symlinks_in_2d_experiment_dir(exp_dir: &std::path::Path) -> Result<(), String> {
+    let rd =
+        std::fs::read_dir(exp_dir).map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+    for entry in rd {
+        let entry = entry.map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+        let entry_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_2d_entry = name_str.eq_ignore_ascii_case("acqus")
+            || name_str.eq_ignore_ascii_case("acqu2s")
+            || name_str.eq_ignore_ascii_case("acqu")
+            || name_str.eq_ignore_ascii_case("acqu2")
+            || name_str.eq_ignore_ascii_case("ser")
+            || name_str.eq_ignore_ascii_case("fid")
+            || name_str.eq_ignore_ascii_case("procpar")
+            || name_str.eq_ignore_ascii_case("title")
+            || name_str.eq_ignore_ascii_case("nuslist")
+            || name_str.eq_ignore_ascii_case("pdata");
+        if !is_2d_entry {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&entry_path)
+            .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+        if meta.file_type().is_symlink() {
+            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+        }
+        if name_str.eq_ignore_ascii_case("pdata") && meta.file_type().is_dir() {
+            reject_symlinks_recursive(&entry_path, 8)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_file_case_insensitive(dir: &std::path::Path, target: &str) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten()
+            .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(target))
+    })
+}
+
+fn is_varian_2d_dir(dir: &std::path::Path) -> bool {
+    dir.is_dir() && has_file_case_insensitive(dir, "procpar") && has_file_case_insensitive(dir, "fid")
+}
+
+/// Mirrors `bondsmith_engine::v05_engine`'s Bruker/Varian 2D directory discovery (`0..=3` parent
+/// climb) so the plugin can reject any climb above `resolved` or outside the authorized scope.
+fn discover_2d_dir_root(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let start = if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+    };
+    let mut cur = start;
+    for _ in 0..=3 {
+        let p = cur?;
+        if p.is_dir() && spectra_io::bruker2d::is_2d_experiment_dir(p) {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    if is_varian_2d_dir(dir) {
+        return Some(dir.to_path_buf());
+    }
+    None
+}
+
+/// Validates and confines a 2D NMR input path (`nmr_load_2d_spectrum`) before handing it to
+/// `nmr_load_2d_spectrum_impl`: disallows parent-directory climbing beyond `resolved` (blocking
+/// single-file climb escapes and unauthorized ancestor reads) and recursively rejects symlinks on
+/// `acqus`, `acqu2s`, `acqu`, `acqu2`, `ser`, `fid`, `procpar`, `title`, and `pdata/**`.
+pub(crate) fn validate_2d_spectrum_input_path(
+    state: &BondSmithState,
+    raw: &str,
+) -> Result<std::path::PathBuf, String> {
+    let resolved = state.resolve_document_path(raw)?;
+    let meta = std::fs::symlink_metadata(&resolved)
+        .map_err(|e| format!("cannot inspect `{}`: {e}", resolved.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+    }
+    let (canonical_vault_root, _) = state.paths.canonical_vault_dirs()?;
+    if let Some(discovered_root) = discover_2d_dir_root(&resolved) {
+        let canonical_discovered = std::fs::canonicalize(&discovered_root)
+            .map_err(|_| crate::state::PATH_TRAVERSAL_ERR.to_owned())?;
+        if !meta.file_type().is_dir() || !canonical_discovered.starts_with(&resolved) {
+            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+        }
+        if canonical_discovered.starts_with(&canonical_vault_root) {
+            if canonical_discovered == canonical_vault_root {
+                return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+            }
+            crate::state::reject_hidden_osi_under(&canonical_discovered, &canonical_vault_root)?;
+        } else if canonical_discovered != resolved {
+            return Err(crate::state::PATH_TRAVERSAL_ERR.to_owned());
+        }
+        reject_symlinks_in_2d_experiment_dir(&canonical_discovered)?;
+    } else if meta.file_type().is_dir() {
+        reject_symlinks_in_2d_experiment_dir(&resolved)?;
+    }
+    Ok(resolved)
+}
+
 #[tauri::command(async)]
 pub fn nmr_load_2d_spectrum(
     path: String,
     state: BondSmith<'_>,
 ) -> Result<Spectrum2DSummaryDto, String> {
-    let resolved = state.resolve_document_path(&path)?;
+    let resolved = validate_2d_spectrum_input_path(&state, &path)?;
     let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
-    nmr_load_2d_spectrum_impl(&resolved.to_string_lossy(), &v05)
+    let summary = nmr_load_2d_spectrum_impl(&resolved.to_string_lossy(), &v05)?;
+    let _ = state.with_engine(|e| {
+        attach_2d_summary_to_engine(e, &summary);
+        Ok(())
+    });
+    Ok(summary)
 }
 
 #[tauri::command(async)]
@@ -1495,7 +1647,24 @@ pub fn nmr_export_2d_figure(
 }
 
 #[tauri::command(async)]
-pub fn nmr_compute_qnmr(req: QnmrRequestDto) -> Result<nmr_dsp::qnmr::QnmrResult, String> {
+pub fn nmr_compute_qnmr(
+    mut req: QnmrRequestDto,
+    state: BondSmith<'_>,
+) -> Result<nmr_dsp::qnmr::QnmrResult, String> {
+    if (req.d1_s.is_none() || req.aq_s.is_none())
+        && let Ok(Some((d1_s, aq_s))) = state.with_engine(|e| {
+            Ok(e.bruker
+                .as_ref()
+                .map(|b| (b.exp.acq_params.d1_s, b.exp.acq_params.aq_s)))
+        })
+    {
+        if req.d1_s.is_none() {
+            req.d1_s = d1_s;
+        }
+        if req.aq_s.is_none() {
+            req.aq_s = aq_s;
+        }
+    }
     nmr_compute_qnmr_impl(&req)
 }
 
@@ -1508,7 +1677,12 @@ pub fn nmr_fit_pseudo2d(req: Pseudo2DRequestDto) -> Result<Pseudo2DResultDto, St
 pub fn ms_load_mzml(path: String, state: BondSmith<'_>) -> Result<MzmlSummaryDto, String> {
     let resolved = state.resolve_document_path(&path)?;
     let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
-    ms_load_mzml_impl(&resolved.to_string_lossy(), &v05)
+    let summary = ms_load_mzml_impl(&resolved.to_string_lossy(), &v05)?;
+    let _ = state.with_engine(|e| {
+        attach_mzml_summary_to_engine(e, &summary);
+        Ok(())
+    });
+    Ok(summary)
 }
 
 #[tauri::command(async)]
@@ -1629,44 +1803,64 @@ pub fn chem_export_overleaf_compounds_sty(
 // v1.3 Open Chemistry Lookup, Verified ORD Deposit, Certified Chiral & 3D PDA
 // =============================================================================
 
-#[tauri::command(async)]
-pub fn lookup_get_status() -> Result<crate::v13_ops::LookupStatusDto, String> {
-    crate::v13_ops::lookup_get_status_impl()
+#[tauri::command]
+pub async fn lookup_get_status() -> Result<crate::v13_ops::LookupStatusDto, String> {
+    tauri::async_runtime::spawn_blocking(crate::v13_ops::lookup_get_status_impl)
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn lookup_blur_reaction_preview(
+pub async fn lookup_blur_reaction_preview(
     req: crate::v13_ops::BlurReactionPreviewRequest,
 ) -> Result<crate::v13_ops::BlurredReactionPreview, String> {
-    crate::v13_ops::lookup_blur_reaction_preview_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::v13_ops::lookup_blur_reaction_preview_impl(&req)
+    })
+    .await
+    .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_reaction_precedents(
+#[tauri::command]
+pub async fn lookup_reaction_precedents(
     req: crate::v13_ops::ReactionLookupRequest,
 ) -> Result<crate::v13_ops::ReactionLookupResponse, String> {
-    crate::v13_ops::lookup_reaction_precedents_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::v13_ops::lookup_reaction_precedents_impl(&req)
+    })
+    .await
+    .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_compound_novelty(
+#[tauri::command]
+pub async fn lookup_compound_novelty(
     req: crate::v13_ops::CompoundLookupRequest,
 ) -> Result<crate::v13_ops::CompoundLookupResponse, String> {
-    crate::v13_ops::lookup_compound_novelty_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::v13_ops::lookup_compound_novelty_impl(&req)
+    })
+    .await
+    .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_reference_nmr(
+#[tauri::command]
+pub async fn lookup_reference_nmr(
     req: crate::v13_ops::NmrRefLookupRequest,
 ) -> Result<crate::v13_ops::NmrRefLookupResponse, String> {
-    crate::v13_ops::lookup_reference_nmr_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || crate::v13_ops::lookup_reference_nmr_impl(&req))
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_export_verified_ord(
+#[tauri::command]
+pub async fn lookup_export_verified_ord(
     req: crate::v13_ops::OrdDepositRequestDto,
 ) -> Result<crate::v13_ops::OrdDepositBundle, String> {
-    crate::v13_ops::lookup_export_verified_ord_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::v13_ops::lookup_export_verified_ord_impl(&req)
+    })
+    .await
+    .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
 #[tauri::command(async)]

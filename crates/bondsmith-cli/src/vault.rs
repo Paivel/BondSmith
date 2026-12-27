@@ -291,27 +291,9 @@ impl VaultIndex {
     /// Saves this index atomically as gzip-compressed JSON (`vault_index.json.gz`).
     pub fn save_gzip(&self, path: impl AsRef<Path>) -> Result<(), VaultError> {
         let dest = path.as_ref();
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| VaultError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let tmp_name = format!(
-            ".{}.tmp-{}",
-            dest.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("vault_index"),
-            std::process::id()
-        );
-        let tmp_path = dest.with_file_name(tmp_name);
-        {
-            let file = File::create(&tmp_path).map_err(|source| VaultError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
+        let (tmp_path, file) = crate::create_unique_atomic_temp(dest, "vault_index")
+            .map_err(|(path, source)| VaultError::Io { path, source })?;
+        let write_result: Result<File, VaultError> = (|| {
             let writer = BufWriter::new(file);
             let mut gz = GzEncoder::new(writer, Compression::fast());
             serde_json::to_writer(&mut gz, self)?;
@@ -323,15 +305,21 @@ impl VaultIndex {
                 path: tmp_path.clone(),
                 source,
             })?;
-        }
-        fs::rename(&tmp_path, dest).map_err(|source| {
-            let _ = fs::remove_file(&tmp_path);
-            VaultError::Io {
-                path: dest.to_path_buf(),
-                source,
+            let raw_file = inner.into_inner().map_err(|err| VaultError::Io {
+                path: tmp_path.clone(),
+                source: err.into_error(),
+            })?;
+            Ok(raw_file)
+        })();
+        let raw_file = match write_result {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
             }
-        })?;
-        Ok(())
+        };
+        crate::finalize_atomic_temp(&tmp_path, raw_file, dest)
+            .map_err(|(path, source)| VaultError::Io { path, source })
     }
 
     /// Loads a gzip-compressed JSON vault index (`vault_index.json.gz`) from disk.
@@ -1782,11 +1770,24 @@ fn fnv_bit(domain: &[u8], parts: &[&[u8]]) -> usize {
 // =================================================================================================
 
 fn normalize_nucleus(raw: &str) -> String {
-    let up = raw
-        .trim()
-        .trim_matches(['<', '>'])
-        .replace(['¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹', '⁰'], "")
-        .to_ascii_uppercase();
+    let trimmed = raw.trim().trim_matches(['<', '>']);
+    let transliterated: String = trimmed
+        .chars()
+        .map(|ch| match ch {
+            '⁰' => '0',
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            '⁴' => '4',
+            '⁵' => '5',
+            '⁶' => '6',
+            '⁷' => '7',
+            '⁸' => '8',
+            '⁹' => '9',
+            other => other,
+        })
+        .collect();
+    let up = transliterated.to_ascii_uppercase();
     match up.as_str() {
         "1H" | "H1" | "H" => "1H".to_owned(),
         "13C" | "C13" | "C" => "13C".to_owned(),
@@ -1795,7 +1796,7 @@ fn normalize_nucleus(raw: &str) -> String {
         "15N" | "N15" => "15N".to_owned(),
         "11B" | "B11" => "11B".to_owned(),
         "29SI" | "SI29" => "29Si".to_owned(),
-        _ => raw.trim().trim_matches(['<', '>']).to_owned(),
+        _ => trimmed.to_owned(),
     }
 }
 
@@ -1977,4 +1978,22 @@ fn entry_matches_text_token(entry: &VaultEntry, tok_lower: &str) -> bool {
             .notes
             .as_deref()
             .is_some_and(|s| contains_ascii_ci(s, tok_lower))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bh5_p2_2_normalize_nucleus_transliterates_unicode_superscripts() {
+        assert_eq!(normalize_nucleus("¹⁵N"), "15N");
+        assert_eq!(normalize_nucleus("¹¹B"), "11B");
+        assert_eq!(normalize_nucleus("²⁹Si"), "29Si");
+        assert_eq!(normalize_nucleus("¹³C"), "13C");
+        assert_eq!(normalize_nucleus("¹H"), "1H");
+        assert_eq!(normalize_nucleus("¹⁹F"), "19F");
+        assert_eq!(normalize_nucleus("³¹P"), "31P");
+        assert_eq!(normalize_nucleus("<15N>"), "15N");
+        assert_eq!(normalize_nucleus("Si29"), "29Si");
+    }
 }

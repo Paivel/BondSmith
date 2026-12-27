@@ -5,6 +5,7 @@
 //! `Projection1DTrack.ppmPoints` and `BatchNmrSampleGroup`). Request structs accept canonical
 //! `snake_case` plus `#[serde(alias = "...")]` camelCase aliases for resilience.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(feature = "ai")]
@@ -1226,6 +1227,14 @@ pub fn adapt_impurity_match(m: &ImpurityMatch) -> ImpurityMatchDto {
 pub struct QnmrRequestDto {
     pub mode: QnmrMode,
     pub analyte: QnmrAnalyteInput,
+    #[serde(default, alias = "d1S")]
+    pub d1_s: Option<f64>,
+    #[serde(default, alias = "aqS")]
+    pub aq_s: Option<f64>,
+    #[serde(default, alias = "estimatedT1S")]
+    pub estimated_t1_s: Option<f64>,
+    #[serde(default, alias = "flipAngleDeg")]
+    pub flip_angle_deg: Option<f64>,
 }
 
 /// Request for `nmr_fit_pseudo2d` matching `FitPseudo2DRequest` in `client.ts`.
@@ -1302,7 +1311,7 @@ impl From<KineticsFitResult> for Pseudo2DResultDto {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BatchNmrRequestDto {
     #[serde(alias = "rootFolder")]
     pub root_folder: String,
@@ -1319,8 +1328,14 @@ pub struct BatchNmrRequestDto {
     pub screen_fulmer_impurities: Option<bool>,
     #[serde(default, alias = "autoLink2dCorrelations")]
     pub auto_link_2d_correlations: Option<bool>,
+    #[serde(default, alias = "dryRun")]
+    pub dry_run: bool,
     #[serde(default, alias = "sampleIds")]
     pub sample_ids: Option<Vec<String>>,
+    #[serde(default, alias = "experimentIds")]
+    pub experiment_ids: Option<Vec<String>>,
+    #[serde(default, alias = "compoundAssignments")]
+    pub compound_assignments: Option<BTreeMap<String, String>>,
     #[serde(default, alias = "maxFolders")]
     pub max_folders: Option<usize>,
     #[serde(default, alias = "impurityTolerancePpm")]
@@ -2263,6 +2278,8 @@ pub struct ExportChemfigResultDto {
 pub struct NmreDataExportRequestDto {
     #[serde(default, alias = "compoundId")]
     pub compound_id: Option<String>,
+    #[serde(default, alias = "compoundIds")]
+    pub compound_ids: Option<Vec<String>>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -2523,6 +2540,8 @@ pub struct CompileSiPdfRequestDto {
     pub include_experimental_docx: Option<bool>,
     #[serde(default, alias = "includeNmredataSdf")]
     pub include_nmredata_sdf: Option<bool>,
+    #[serde(default, alias = "doiUrl")]
+    pub doi_url: Option<String>,
     #[serde(default, alias = "outputPath")]
     pub output_path: Option<String>,
 }
@@ -3066,6 +3085,10 @@ mod tests {
                     integral: 1.1,
                 }],
             },
+            d1_s: Some(30.0),
+            aq_s: Some(4.0),
+            estimated_t1_s: Some(5.0),
+            flip_angle_deg: Some(90.0),
         };
         let q_json = serde_json::to_string(&qnmr_req).expect("serialize QnmrRequestDto");
         assert!(q_json.contains("\"internal_standard\""));

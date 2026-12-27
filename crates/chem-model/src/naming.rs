@@ -746,8 +746,27 @@ impl Mol {
         if !self.bonds.iter().any(|b| b.order == AROM) && !self.atoms.iter().any(|a| a.arom) {
             return true;
         }
+        let in_ring = self.ring_bonds();
+        if self.bonds.iter().enumerate().any(|(bi, b)| {
+            b.order == AROM && (!in_ring[bi] || !self.atoms[b.a].arom || !self.atoms[b.b].arom)
+        }) {
+            return false;
+        }
         let n = self.atoms.len();
         let need: Vec<bool> = (0..n).map(|x| self.needs_pi_bond(x)).collect();
+        let valid_arom_endpoint = |x: usize| {
+            need[x]
+                || self.neighbors(x).any(|(_, o)| matches!(o, 2 | 3))
+                || self.atoms[x].charge != 0
+                || matches!(self.atoms[x].z, B | N | O | P | S | SE | 33 | 52)
+        };
+        if self
+            .bonds
+            .iter()
+            .any(|b| b.order == AROM && (!valid_arom_endpoint(b.a) || !valid_arom_endpoint(b.b)))
+        {
+            return false;
+        }
         let options: Vec<Vec<usize>> = (0..n)
             .map(|x| {
                 if !need[x] {
@@ -1163,6 +1182,7 @@ fn parse_smiles_raw(s: &str) -> Option<Mol> {
     }
     let bytes = s.as_bytes();
     let mut mol = Mol::default();
+    let mut explicit_arom_bonds: Vec<bool> = Vec::new();
     let mut explicit_h: Vec<bool> = Vec::new();
     // Chirality mark (+1 '@', -1 '@@') and neighbor order per atom.
     let mut marks: Vec<i8> = Vec::new();
@@ -1230,11 +1250,19 @@ fn parse_smiles_raw(s: &str) -> Option<Mol> {
                     if there == here || mol.bond_between(here, there).is_some() {
                         return None;
                     }
+                    if let (Some(o_open), Some(o_close)) = (open.order, pending)
+                        && o_open != o_close
+                    {
+                        return None;
+                    }
+                    if open.dir != 0 && dir != 0 && open.dir != -dir {
+                        return None;
+                    }
                     let both_arom = mol.atoms[here].arom && mol.atoms[there].arom;
-                    let ord = pending
-                        .or(open.order)
-                        .unwrap_or(if both_arom { AROM } else { 1 });
+                    let explicit_order = pending.or(open.order);
+                    let ord = explicit_order.unwrap_or(if both_arom { AROM } else { 1 });
                     mol.add_bond(there, here, ord);
+                    explicit_arom_bonds.push(explicit_order == Some(AROM));
                     order[there][open.slot] = here;
                     order[here].push(there);
                     if open.dir != 0 {
@@ -1302,6 +1330,7 @@ fn parse_smiles_raw(s: &str) -> Option<Mol> {
         if let Some(p) = prev {
             let both_arom = mol.atoms[here].arom && mol.atoms[p].arom;
             mol.add_bond(p, here, pending.unwrap_or(if both_arom { AROM } else { 1 }));
+            explicit_arom_bonds.push(pending == Some(AROM));
             order[p].push(here);
             order[here].push(p);
             if dir != 0 {
@@ -1318,6 +1347,38 @@ fn parse_smiles_raw(s: &str) -> Option<Mol> {
     }
     if !rings.is_empty() || !stack.is_empty() || mol.atoms.is_empty() || pending.is_some() {
         return None;
+    }
+    if mol.bonds.iter().any(|b| b.order == AROM) {
+        let in_ring = mol.ring_bonds();
+        let mut atom_in_ring = vec![false; mol.atoms.len()];
+        for (bi, b) in mol.bonds.iter().enumerate() {
+            if in_ring[bi] {
+                atom_in_ring[b.a] = true;
+                atom_in_ring[b.b] = true;
+            }
+        }
+        for (bi, b) in mol.bonds.iter_mut().enumerate() {
+            if b.order != AROM {
+                continue;
+            }
+            if !in_ring[bi] {
+                if explicit_arom_bonds[bi] || !atom_in_ring[b.a] || !atom_in_ring[b.b] {
+                    return None;
+                }
+                // Implicit bond between two distinct aromatic ring systems (e.g. `c1ccccc1c2ccccc2`)
+                // is a single inter-ring bond.
+                b.order = 1;
+                continue;
+            }
+            if explicit_arom_bonds[bi] {
+                for x in [b.a, b.b] {
+                    if !matches!(mol.atoms[x].z, B | C | N | O | P | S | SE | 33 | 52) {
+                        return None;
+                    }
+                    mol.atoms[x].arom = true;
+                }
+            }
+        }
     }
     for x in 0..mol.atoms.len() {
         if mol.atoms[x].z == 0 {
@@ -1788,7 +1849,9 @@ fn normalized(mut mol: Mol) -> Mol {
                 mol.bonds[b].order == 2 && mol.atoms[y].z == O && mol.degree(y) == 1
             })
             .collect();
-        let valence: u8 = mol.neighbors(x).map(|(_, o)| o).sum();
+        let valence: u8 = mol
+            .neighbors(x)
+            .fold(0u8, |acc, (_, o)| acc.saturating_add(o));
         if valence == 5 && !oxo.is_empty() {
             let y = mol.bonds[oxo[0]].other(x);
             mol.bonds[oxo[0]].order = 1;

@@ -15,7 +15,7 @@ use std::path::Path;
 use chem_rdkit_bridge::{ELECTRON_MASS_U, Layout, StereoKind};
 use serde_json::Value;
 
-use crate::{OracleError, SuiteReport};
+use crate::{OracleError, SuiteReport, update_max_err};
 
 fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or_else(|| panic!("expected f64: {v}"))
@@ -137,8 +137,8 @@ pub fn run_v1_chemistry(oracle_root: &Path) -> Result<SuiteReport, OracleError> 
         let got_avg_charged = props.average_mw - f64::from(net_charge) * ELECTRON_MASS_U;
         let want_avg = f(&rec["avg_mw_ciaaw2021"]);
         let avg_diff = (got_avg_charged - want_avg).abs();
-        max_avg_mw_diff = max_avg_mw_diff.max(avg_diff);
-        if avg_diff > 1e-4 {
+        update_max_err(&mut max_avg_mw_diff, avg_diff);
+        if !(avg_diff <= 1e-4) {
             failures.push(format!(
                 "{id} ({name}): avg_mw_ciaaw2021 diff={avg_diff:.6} > 1e-4 (got={got_avg_charged:.6} want={want_avg:.6})"
             ));
@@ -148,8 +148,8 @@ pub fn run_v1_chemistry(oracle_root: &Path) -> Result<SuiteReport, OracleError> 
         // 5. CODATA 2022 / AME2020 monoisotopic exact mass (<= 1e-6 Da)
         let want_exact = f(&rec["exact_mass_codata2022"]);
         let exact_diff = (props.monoisotopic_mass - want_exact).abs();
-        max_exact_mass_diff = max_exact_mass_diff.max(exact_diff);
-        if exact_diff > 1e-6 {
+        update_max_err(&mut max_exact_mass_diff, exact_diff);
+        if !(exact_diff <= 1e-6) {
             failures.push(format!(
                 "{id} ({name}): exact_mass diff={exact_diff:.9} > 1e-6 (got={:.9} want={want_exact:.9})",
                 props.monoisotopic_mass
@@ -168,8 +168,8 @@ pub fn run_v1_chemistry(oracle_root: &Path) -> Result<SuiteReport, OracleError> 
                 ] {
                     let want_val = f(&want_adducts[label]);
                     let d = (got_val - want_val).abs();
-                    max_adduct_diff = max_adduct_diff.max(d);
-                    if d > 1e-6 {
+                    update_max_err(&mut max_adduct_diff, d);
+                    if !(d <= 1e-6) {
                         failures.push(format!(
                             "{id} ({name}): adduct {label} diff={d:.9} > 1e-6 (got={got_val:.9} want={want_val:.9})"
                         ));

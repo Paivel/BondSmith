@@ -542,6 +542,15 @@ impl Varian1D {
                 ),
             });
         }
+        if header.tbytes < 0 || header.bbytes < 0 || header.nbheaders < 0 {
+            return Err(SpectraIoError::MissingParameter {
+                file: "varian fid",
+                key: format!(
+                    "negative header sizes/count (tbytes={}, bbytes={}, nbheaders={})",
+                    header.tbytes, header.bbytes, header.nbheaders
+                ),
+            });
+        }
         let np = usize::try_from(header.np).map_err(|_| SpectraIoError::missing("varian fid", "np"))?;
         if np > MAX_VARIAN_POINTS {
             return Err(SpectraIoError::MissingParameter {

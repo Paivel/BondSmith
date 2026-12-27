@@ -33,7 +33,7 @@ import type {
 import type {
   LabExampleDescriptor,
   LabExampleId,
-} from "../components/ExamplesGalleryModal";
+} from "../data/labExamples";
 import type {
   EsiAdduct,
   IsotopeEnvelopePointDto,
@@ -81,10 +81,12 @@ import {
   decodeNmr2Buffer,
   type Contour2DFrame,
   type Contour2DLevel,
-  type CrossPeak2DItem,
-  type Nmr2DExperiment,
-  type Projection1DTrack,
-  type Spectra2DView,
+} from "./wire";
+import type {
+  CrossPeak2DItem,
+  Nmr2DExperiment,
+  Projection1DTrack,
+  Spectra2DView,
 } from "../canvas/Spectra2DCanvas";
 import type {
   BatchExperimentKind,
@@ -395,6 +397,7 @@ export interface CompoundPropertiesDto {
   readonly cip_labels: readonly string[];
   readonly active_style_id: StyleSheetId;
   readonly rdkit_ready: boolean;
+  readonly rdkit_error?: string | null;
   readonly warnings?: readonly StructureWarningDto[];
 }
 
@@ -1351,7 +1354,7 @@ export async function getRuntimeStatus(): Promise<RuntimeStatus> {
   }
   return {
     app_name: "BondSmith",
-    version: "1.3.0",
+    version: "1.3.1",
     promotion_status: "non_mac_os",
     low_power_mode: false,
     rdkit_ready: false,
@@ -2279,6 +2282,7 @@ export interface AiSettingsSummary {
 export type ProviderAuthStatus =
   | "signed_in"
   | "signed_out"
+  | "unknown"
   | "not_installed"
   | "api_key_configured"
   | "api_key_missing"
@@ -2711,6 +2715,7 @@ export interface AiStreamEvent {
   readonly text?: string;
   readonly phase?: string;
   readonly name?: string;
+  readonly ok?: boolean;
   readonly summary?: string;
   readonly message?: string;
 }
@@ -2860,8 +2865,12 @@ export async function exportOpenInFigsmith(): Promise<ActionReceipt> {
   }
   if (isWasmRuntime()) {
     const t0 = performance.now();
-    const payload = await studioInvoke<ExportPayloadBytesDto>("export_open_in_figsmith", {
+    const payload = await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "structure",
       format: "svg",
+      transparentBg: true,
+      outlineText: false,
+      dpi: 600,
     });
     const suggestedName = payload.suggested_name || "bondsmith-figsmith.svg";
     const mimeType = payload.mime_type || "image/svg+xml";
@@ -3874,6 +3883,22 @@ export async function exportConformerXyz(
 
 // 5. Chemical Interchange Export & Clipboard Copy
 
+export async function exportChemicalPayloadBytes(
+  format: ChemicalExportFormat,
+): Promise<ExportPayloadBytesDto | null> {
+  if (!hasNativeBondSmithPlugin() && !isWasmRuntime() && !isOsiMobileHost()) {
+    return null;
+  }
+  try {
+    return await studioInvoke<ExportPayloadBytesDto>("export_payload_bytes", {
+      kind: "chemical",
+      format,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function exportChemicalFormatDialog(
   format: ChemicalExportFormat,
 ): Promise<ChemicalExportDialogResult> {
@@ -4715,9 +4740,7 @@ export async function pick2DSpectrumPath(folder = true): Promise<string | null> 
 
 export async function pickMzmlPath(): Promise<string | null> {
   if (isDesktopNativeRuntime()) {
-    const picked = await openStudyDialog();
-    if (!picked.cancelled && picked.result?.document_path) return picked.result.document_path;
-    return null;
+    return desktopOnlyInvoke<string | null>("spectra_pick_mzml_dialog", {}, "LC-MS import");
   }
   if (isOsiMobileHost()) {
     const picked = await osiPlatform.pickFiles(["mzml", "xml"], false);
@@ -5158,11 +5181,14 @@ export type FitPseudo2DResult =
 
 export interface BatchProcessNmrFolderRequest {
   readonly root_folder: string;
+  readonly dry_run?: boolean;
   readonly auto_phase_and_baseline?: boolean;
   readonly auto_reference_solvent?: boolean;
   readonly screen_fulmer_impurities?: boolean;
   readonly auto_link_2d_correlations?: boolean;
   readonly sample_ids?: readonly string[] | null;
+  readonly experiment_ids?: readonly string[] | null;
+  readonly compound_assignments?: Readonly<Record<string, string>> | null;
 }
 
 export interface BatchProcessNmrFolderResult {
@@ -5665,6 +5691,7 @@ export interface ChiralEeSummaryDto {
   readonly minor_area_pct: number;
   readonly ee_pct: number;
   readonly er_label: string;
+  readonly major_enantiomer?: 1 | 2 | null;
 }
 
 export interface MzmlRunSummaryDto {
@@ -5687,6 +5714,7 @@ export interface MzmlRunSummaryDto {
   readonly uv_dad_traces?: readonly UvDadTraceDto[];
   readonly pda_available?: boolean;
   readonly chiral_ee?: ChiralEeSummaryDto | null;
+  readonly chiral_summary?: ChiralEeSummaryDto | null;
   readonly elapsed_ms: number;
 }
 
@@ -6079,6 +6107,7 @@ export interface NmreDataAssignmentDto {
 
 export interface ExportNmreDataRequest {
   readonly compound_id?: string | null;
+  readonly compound_ids?: readonly string[] | null;
   readonly level?: 0 | 1;
   readonly ctfile_version?: "Auto" | "V2000" | "V3000";
   readonly solvent?: string | null;
@@ -8172,6 +8201,7 @@ export interface LookupStatusDto {
   readonly zero_egress_locked: boolean;
   readonly pack_dir?: string | null;
   readonly pack_source?: string;
+  readonly pack_warning?: string | null;
   readonly loaded_shards?: readonly string[];
   readonly reaction_count?: number;
   readonly compound_count?: number;
@@ -8437,6 +8467,7 @@ export interface LitNmrOverlaySpecDto {
 
 export interface NmrRefLookupQueryDto {
   readonly inchikey?: string | null;
+  readonly smiles?: string | null;
   readonly compound_name?: string | null;
   readonly nucleus?: string | null;
   readonly solvent?: string | null;
@@ -8634,6 +8665,7 @@ function normalizeLookupStatus(raw: Record<string, unknown> | null | undefined):
     zero_egress_locked: zeroLocked,
     pack_dir: (raw?.pack_dir as string | null | undefined) ?? (raw?.pack_source as string | null | undefined) ?? null,
     pack_source: typeof raw?.pack_source === "string" ? raw.pack_source : undefined,
+    pack_warning: typeof raw?.pack_warning === "string" ? raw.pack_warning : null,
     loaded_shards: loadedNames,
     reaction_count: asNum(raw?.reaction_count, 0),
     compound_count: asNum(raw?.compound_count, 0),

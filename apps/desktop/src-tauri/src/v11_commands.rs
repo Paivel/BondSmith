@@ -2254,6 +2254,88 @@ fn target_dto_to_covalent_spec(
     })
 }
 
+fn materialize_full_mzml_run(loaded: &LoadedMzmlSession) -> Result<Arc<MzmlRun>, String> {
+    if !(loaded.streaming_indexed && loaded.run.spectra.len() < loaded.total_spectrum_count) {
+        return Ok(Arc::clone(&loaded.run));
+    }
+
+    let source_path = &loaded.source_path;
+    let meta = fs::symlink_metadata(source_path).map_err(|e| {
+        format!(
+            "cannot stat active streaming mzML file `{}`: {e}",
+            source_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to read mzML through symbolic link `{}`",
+            source_path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "active mzML source is not a regular file: `{}`",
+            source_path.display()
+        ));
+    }
+    if let Some(parent) = source_path.parent() {
+        for anc in parent.ancestors() {
+            if anc.as_os_str().is_empty() || anc == Path::new("/") {
+                break;
+            }
+            if let Ok(pmeta) = fs::symlink_metadata(anc)
+                && pmeta.file_type().is_symlink()
+                && !is_macos_system_dir_symlink(anc)
+            {
+                return Err(format!(
+                    "refusing to read mzML through symbolic link directory `{}`",
+                    anc.display()
+                ));
+            }
+        }
+    }
+
+    match spectra_io::indexed_mzml::IndexedMzmlReader::open(source_path) {
+        Ok(mut reader) => {
+            let mut spectra = Vec::with_capacity(loaded.total_spectrum_count.min(65_536));
+            for item in reader.stream_spectra_in_rt_range(-1.0e9, 1.0e9) {
+                let spec = item.map_err(|e| {
+                    format!(
+                        "streaming mzML spectrum decode failed ({}): {e}",
+                        source_path.display()
+                    )
+                })?;
+                if spec.ms_level == 1 || spec.ms_level == 2 {
+                    spectra.push(spec);
+                }
+            }
+            Ok(Arc::new(MzmlRun {
+                run_id: loaded.run.run_id.clone(),
+                start_time_stamp: loaded.run.start_time_stamp.clone(),
+                sha256: loaded.run.sha256.clone(),
+                spectra,
+                chromatograms: loaded.run.chromatograms.clone(),
+                tic: loaded.run.tic.clone(),
+                bpc: loaded.run.bpc.clone(),
+                tic_synthesized: loaded.run.tic_synthesized,
+                bpc_synthesized: loaded.run.bpc_synthesized,
+            }))
+        }
+        Err(stream_err) if meta.len() <= MAX_MZML_BYTES as u64 => MzmlRun::read(source_path)
+            .map(Arc::new)
+            .map_err(|read_err| {
+                format!(
+                    "mzML reopen failed ({}): streaming={stream_err}; full-read={read_err}",
+                    source_path.display()
+                )
+            }),
+        Err(stream_err) => Err(format!(
+            "streaming indexed mzML reopen failed ({}): {stream_err}",
+            source_path.display()
+        )),
+    }
+}
+
 fn load_or_reuse_mzml_run(
     mzml_path: Option<&str>,
     active_mzml: Option<&LoadedMzmlSession>,
@@ -2312,16 +2394,18 @@ fn load_or_reuse_mzml_run(
             ));
         }
 
-        // Reuse the cached active run if it points to the exact same canonical path.
+        // Reuse the cached active run if it points to the exact same canonical path,
+        // materializing all MS1/MS2 spectra when the session only cached a 1-scan streaming stub.
         if let Some(loaded) = active_mzml
             && (loaded.source_path == canonical
                 || loaded.source_path == path
                 || fs::canonicalize(&loaded.source_path).ok().as_deref()
                     == Some(canonical.as_path()))
         {
+            let run = materialize_full_mzml_run(loaded)?;
             return Ok((
                 Some(loaded.source_path.to_string_lossy().into_owned()),
-                Arc::clone(&loaded.run),
+                run,
             ));
         }
 
@@ -2351,9 +2435,10 @@ fn load_or_reuse_mzml_run(
         "no active .mzML LC-HRMS/MS run is loaded; load an .mzML file or provide `mzml_path`"
             .to_owned()
     })?;
+    let run = materialize_full_mzml_run(loaded)?;
     Ok((
         Some(loaded.source_path.to_string_lossy().into_owned()),
-        Arc::clone(&loaded.run),
+        run,
     ))
 }
 
@@ -3851,6 +3936,8 @@ H 0.0 0.0 0.76
             streaming_indexed: false,
             total_spectrum_count: spectrum_count,
             pda_available: false,
+            pda_matrix: None,
+            raw_mzml_bytes: None,
         });
         let modal_req = AdductScreenRequestDto {
             mzml_path: None,

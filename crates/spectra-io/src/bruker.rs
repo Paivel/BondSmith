@@ -397,13 +397,18 @@ impl ProcessingParams {
             .and_then(|v| usize::try_from(v).ok())
             .filter(|&v| (1..=MAX_BRUKER_SPECTRUM_POINTS).contains(&v))
             .ok_or_else(|| SpectraIoError::missing("procs", "SI"))?;
+        let sw_p_hz = req_pos_f("SW_p")?;
+        let sf = req_pos_f("SF")?;
+        if !(sw_p_hz / sf).is_finite() {
+            return Err(SpectraIoError::missing("procs", "SF"));
+        }
         Ok(Self {
             si,
             dtypp: SampleType::from_code(p.get_i64("DTYPP").unwrap_or(0))?,
             bytordp: ByteOrder::from_code(p.get_i64("BYTORDP").unwrap_or(0)),
             nc_proc: clamp_nc(p.get_i64("NC_proc").unwrap_or(0)),
-            sw_p_hz: req_pos_f("SW_p")?,
-            sf: req_pos_f("SF")?,
+            sw_p_hz,
+            sf,
             offset_ppm: req_finite_f("OFFSET")?,
             phc0: opt_finite_f("PHC0", 0.0)?,
             phc1: opt_finite_f("PHC1", 0.0)?,
@@ -1155,18 +1160,23 @@ pub fn find_dir_case_insensitive(dir: &Path, target: &str) -> Option<PathBuf> {
 }
 
 fn has_procs_and_1r(pdir: &Path) -> bool {
-    find_file_case_insensitive(pdir, "procs").is_some()
-        && find_file_case_insensitive(pdir, "1r").is_some()
+    find_entry_for_open_case_insensitive(pdir, "procs").is_some()
+        && find_entry_for_open_case_insensitive(pdir, "1r").is_some()
 }
 
 /// Locate a valid `pdata/<n>` directory containing both `procs` and `1r` (case-insensitively),
 /// preferring `procno` when `Some` and falling back to the lowest numeric `pdata/<n>`.
 #[must_use]
 pub fn resolve_pdata_dir(exp_dir: &Path, procno: Option<u32>) -> Option<(u32, PathBuf)> {
+    reject_dir_symlink(exp_dir).ok()?;
     let pdata_root = find_dir_case_insensitive(exp_dir, "pdata")?;
+    reject_dir_symlink(&pdata_root).ok()?;
     if let Some(preferred_procno) = procno {
         let preferred = pdata_root.join(preferred_procno.to_string());
-        if path_is_dir(&preferred) && has_procs_and_1r(&preferred) {
+        if reject_dir_symlink(&preferred).is_ok()
+            && path_is_dir(&preferred)
+            && has_procs_and_1r(&preferred)
+        {
             return Some((preferred_procno, preferred));
         }
     }
@@ -1176,7 +1186,7 @@ pub fn resolve_pdata_dir(exp_dir: &Path, procno: Option<u32>) -> Option<(u32, Pa
         .filter_map(|e| {
             let num = e.file_name().to_str()?.parse::<u32>().ok()?;
             let p = e.path();
-            if path_is_dir(&p) && has_procs_and_1r(&p) {
+            if reject_dir_symlink(&p).is_ok() && path_is_dir(&p) && has_procs_and_1r(&p) {
                 Some((num, p))
             } else {
                 None
@@ -1478,20 +1488,42 @@ impl Bruker1D {
     fn read_procs_meta(
         pdir: &Path,
     ) -> Result<(ProcessingParams, ParamSet, bool, String), SpectraIoError> {
-        let procs_path = find_file_case_insensitive(pdir, "procs")
+        if let Some(pdata_root) = pdir.parent() {
+            if let Some(exp_dir) = pdata_root.parent() {
+                reject_dir_symlink(exp_dir)?;
+            }
+            reject_dir_symlink(pdata_root)?;
+        }
+        reject_dir_symlink(pdir)?;
+        let procs_path = find_entry_for_open_case_insensitive(pdir, "procs")
             .unwrap_or_else(|| pdir.join("procs"));
         let (text, procs_bytes) = read_text(&procs_path)?;
         let procs_sha = sha256_hex(&procs_bytes);
         let procs_raw = ParamSet::parse(&text);
         let procs = ProcessingParams::from_params(&procs_raw)?;
         let sample_width = procs.dtypp.width() as u64;
-        let has_nonempty_1r = find_file_case_insensitive(pdir, "1r")
-            .and_then(|p| fs::metadata(p).ok())
-            .is_some_and(|m| m.len() > 0 && m.len().is_multiple_of(sample_width));
+        let has_nonempty_1r = find_entry_for_open_case_insensitive(pdir, "1r")
+            .and_then(|p| {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    fs::symlink_metadata(p).ok()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    fs::metadata(p).ok()
+                }
+            })
+            .is_some_and(|m| m.is_file() && m.len() > 0 && m.len().is_multiple_of(sample_width));
         Ok((procs, procs_raw, has_nonempty_1r, procs_sha))
     }
 
     fn read_pdata_with_hash(pdir: &Path) -> Result<(ProcessedSpectrum, String), SpectraIoError> {
+        if let Some(pdata_root) = pdir.parent() {
+            if let Some(exp_dir) = pdata_root.parent() {
+                reject_dir_symlink(exp_dir)?;
+            }
+            reject_dir_symlink(pdata_root)?;
+        }
         reject_dir_symlink(pdir)?;
         let procs_path = find_entry_for_open_case_insensitive(pdir, "procs")
             .unwrap_or_else(|| pdir.join("procs"));

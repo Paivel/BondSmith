@@ -460,21 +460,26 @@ struct SpectrumRef<'a> {
 
 fn canonical_nucleus(raw: &str) -> &'static str {
     let up = raw.trim().to_ascii_uppercase();
-    if up.contains("HSQC") {
+    let obs = up.split('{').next().unwrap_or(&up).trim();
+    if obs.contains("HSQC") || up.contains("HSQC") {
         "2D_HSQC"
-    } else if up.contains("HMBC") {
+    } else if obs.contains("HMBC") || up.contains("HMBC") {
         "2D_HMBC"
-    } else if up.contains("COSY") {
+    } else if obs.contains("COSY") || up.contains("COSY") {
         "2D_COSY"
-    } else if up.contains("NOESY") || up.contains("ROESY") {
+    } else if obs.contains("NOESY")
+        || obs.contains("ROESY")
+        || up.contains("NOESY")
+        || up.contains("ROESY")
+    {
         "2D_NOESY"
-    } else if up.contains("19F") || up == "F19" || up.contains("¹⁹F") {
+    } else if obs.contains("19F") || obs == "F19" || obs.contains("¹⁹F") {
         "19F"
-    } else if up.contains("31P") || up == "P31" || up.contains("³¹P") {
+    } else if obs.contains("31P") || obs == "P31" || obs.contains("³¹P") {
         "31P"
-    } else if up.contains("13C") || up == "C13" || up.contains("¹³C") {
+    } else if obs.contains("13C") || obs == "C13" || obs.contains("¹³C") {
         "13C"
-    } else if up.contains("1H") || up == "H1" || up.contains("¹H") || up == "H" {
+    } else if obs.contains("1H") || obs == "H1" || obs.contains("¹H") || obs == "H" {
         "1H"
     } else {
         "OTHER"
@@ -730,10 +735,13 @@ fn check_duplicate_fids(compounds: &[AuditCompoundInput], blockers: &mut Vec<Har
                 continue;
             }
 
-            // Cross-compound (or distinct same-nucleus) solvent-masked spectral cosine check
-            // catches renamed / re-saved copy-paste FIDs whose container bytes/SHA-256 changed.
+            // Cross-compound solvent-masked spectral cosine check catches renamed / re-saved
+            // copy-paste FIDs across different compounds whose container bytes/SHA-256 changed.
+            // Same-compound spectra with distinct SHA-256 are excluded so replicate or
+            // differently decoupled acquisitions on the same compound do not false-positive.
             let is_1d = matches!(a.canonical_nuc, "1H" | "13C" | "19F" | "31P");
-            if is_1d
+            if a.cmpd.compound_id != b.cmpd.compound_id
+                && is_1d
                 && a.canonical_nuc == b.canonical_nuc
                 && let Some(cos) = masked_spectral_cosine(a.spec, b.spec, a.canonical_nuc)
                 && cos > DUPLICATE_FID_COSINE_THRESHOLD
@@ -1539,34 +1547,94 @@ fn resolve_element_counts(cmpd: &AuditCompoundInput) -> BTreeMap<String, u32> {
     BTreeMap::new()
 }
 
+/// Splits a condensed formula on salt/solvate separators (`·`, `•`, or `.`), keeping `.`
+/// intact when it lies between ASCII digits (fractional stoichiometric coefficients such as
+/// `0.5H2O` or `1.4C2HF3O2`).
+fn split_formula_components(formula: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let bytes = formula.as_bytes();
+    for (byte_idx, ch) in formula.char_indices() {
+        let is_sep = match ch {
+            '·' | '•' => true,
+            '.' => {
+                let prev_is_digit = byte_idx > 0 && bytes[byte_idx - 1].is_ascii_digit();
+                let next_is_digit =
+                    byte_idx + 1 < bytes.len() && bytes[byte_idx + 1].is_ascii_digit();
+                !(prev_is_digit && next_is_digit)
+            }
+            _ => false,
+        };
+        if is_sep {
+            parts.push(&formula[start..byte_idx]);
+            start = byte_idx + ch.len_utf8();
+        }
+    }
+    parts.push(&formula[start..]);
+    parts
+}
+
 /// Parses an IUPAC/Hill condensed molecular formula (including parenthesized groups and dotted
-/// salts/solvates such as `"C8H7F3O"`, `"(C6H5)3PO"`, `"C13H12O·HCl"`, `"C12H10Cl2Pd"`) into
-/// exact element counts without false substring matches (`Fe` ≠ `F`, `Pd` ≠ `P`, `Cl` ≠ `C`).
+/// or fractional salts/solvates such as `"C8H7F3O"`, `"(C6H5)3PO"`, `"C13H12O·HCl"`,
+/// `"C10H15N·0.5H2O"`, `"C12H18N2O·1.4C2HF3O2"`, `"C12H10Cl2Pd"`) into expected element counts
+/// without false substring matches (`Fe` ≠ `F`, `Pd` ≠ `P`, `Cl` ≠ `C`).
 #[must_use]
 pub fn parse_molecular_formula_counts(formula: &str) -> BTreeMap<String, u32> {
-    let mut total = BTreeMap::new();
-    for part in formula.split(['·', '•', '.']) {
+    let mut accum: BTreeMap<String, f64> = BTreeMap::new();
+    for part in split_formula_components(formula) {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
         }
         let chars: Vec<char> = trimmed.chars().collect();
         let mut idx = 0usize;
-        // Optional leading stoichiometric coefficient (e.g. `2H2O`).
-        let mut coeff = 0u32;
-        while idx < chars.len() && chars[idx].is_ascii_digit() {
-            coeff = coeff
-                .saturating_mul(10)
-                .saturating_add(chars[idx] as u32 - '0' as u32);
-            idx += 1;
+        // Optional leading integer or decimal stoichiometric coefficient (e.g. `2H2O`, `0.5H2O`, `1.4C2HF3O2`).
+        let mut seen_digit = false;
+        let mut seen_dot = false;
+        while idx < chars.len() {
+            let ch = chars[idx];
+            if ch.is_ascii_digit() {
+                seen_digit = true;
+                idx += 1;
+            } else if ch == '.'
+                && seen_digit
+                && !seen_dot
+                && idx + 1 < chars.len()
+                && chars[idx + 1].is_ascii_digit()
+            {
+                seen_dot = true;
+                idx += 1;
+            } else {
+                break;
+            }
         }
-        let mult = if coeff == 0 { 1 } else { coeff.min(1000) };
+        let mult = if seen_digit {
+            let coeff_str: String = chars[..idx].iter().collect();
+            coeff_str
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0)
+                .min(1000.0)
+        } else {
+            1.0
+        };
         let sub = parse_formula_group(&chars, &mut idx, 0);
         for (el, c) in sub {
-            *total.entry(el).or_insert(0) += c.saturating_mul(mult);
+            *accum.entry(el).or_insert(0.0) += f64::from(c) * mult;
         }
     }
-    total
+    accum
+        .into_iter()
+        .filter_map(|(el, v)| {
+            if v.is_finite() && v > 0.0 {
+                let count = v.round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                Some((el, count))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn parse_formula_group(
@@ -1752,5 +1820,118 @@ mod tests {
         assert_eq!(pph3_o.get("H"), Some(&15));
         assert_eq!(pph3_o.get("P"), Some(&1));
         assert_eq!(pph3_o.get("O"), Some(&1));
+    }
+
+    #[test]
+    fn formula_parser_handles_fractional_salts_and_solvates() {
+        let hemihydrate = parse_molecular_formula_counts("C10H15N·0.5H2O");
+        assert_eq!(hemihydrate.get("C"), Some(&10));
+        assert_eq!(hemihydrate.get("H"), Some(&16));
+        assert_eq!(hemihydrate.get("N"), Some(&1));
+        assert_eq!(hemihydrate.get("O"), Some(&1));
+
+        let ascii_dot = parse_molecular_formula_counts("C10H15N.0.5H2O");
+        assert_eq!(ascii_dot, hemihydrate);
+
+        let tfa_salt = parse_molecular_formula_counts("C12H18N2O·1.4C2HF3O2");
+        assert_eq!(tfa_salt.get("C"), Some(&15));
+        assert_eq!(tfa_salt.get("H"), Some(&19));
+        assert_eq!(tfa_salt.get("N"), Some(&2));
+        assert_eq!(tfa_salt.get("O"), Some(&4));
+        assert_eq!(tfa_salt.get("F"), Some(&4));
+
+        let ether_solvate = parse_molecular_formula_counts("0.5Et2O");
+        assert_eq!(ether_solvate.get("Et"), Some(&1));
+        assert_eq!(ether_solvate.get("O"), Some(&1));
+    }
+
+    #[test]
+    fn canonical_nucleus_strips_decoupler_suffix() {
+        assert_eq!(canonical_nucleus("13C{19F}"), "13C");
+        assert_eq!(canonical_nucleus("1H{19F}"), "1H");
+        assert_eq!(canonical_nucleus("13C{31P}"), "13C");
+        assert_eq!(canonical_nucleus("1H{13C}"), "1H");
+        assert_eq!(canonical_nucleus("19F{1H}"), "19F");
+        assert_eq!(canonical_nucleus("31P{1H}"), "31P");
+        assert_eq!(canonical_nucleus("1H-13C HSQC"), "2D_HSQC");
+    }
+
+    #[test]
+    fn duplicate_fid_cosine_blocker_is_cross_compound_only_while_sha256_always_blocks() {
+        let ppm_axis: Vec<f64> = (0..128).map(|k| 3.5 + (k as f64) * (3.0 / 127.0)).collect();
+        let intensities: Vec<f64> = ppm_axis
+            .iter()
+            .map(|&p| {
+                let d1 = (p - 4.8) / 0.04;
+                let d2 = (p - 5.6) / 0.03;
+                1.0 / (1.0 + d1 * d1) + 0.7 / (1.0 + d2 * d2)
+            })
+            .collect();
+        let make_spec = |id: &str, sha: &str| AuditSpectrumInput {
+            spectrum_id: id.to_owned(),
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: 500.0,
+            solvent: Some("CDCl3".to_owned()),
+            vendor: "Bruker".to_owned(),
+            raw_ref: Some(format!("{id}.fid")),
+            raw_sha256: sha.to_owned(),
+            ppm_axis: ppm_axis.clone(),
+            intensities: intensities.clone(),
+            digital_res_hz: None,
+            multiplets: Vec::new(),
+            peak_ids: Vec::new(),
+            cross_peak_ids: Vec::new(),
+            qnmr_claim: None,
+            coupled_pairs: Vec::new(),
+        };
+        let make_cmpd = |id: &str, spectra: Vec<AuditSpectrumInput>| AuditCompoundInput {
+            compound_id: id.to_owned(),
+            display_label: id.to_owned(),
+            name: String::new(),
+            formula: Some("C6H6".to_owned()),
+            structure: chem_model::SceneGraph::default(),
+            hrms_calcd_mz: Some(79.0542),
+            hrms_found_mz: Some(79.0542),
+            optical_rotation_provided: false,
+            chiral_authentication_provided: false,
+            disclosed_impurities: Vec::new(),
+            assignments: Vec::new(),
+            spectra,
+        };
+
+        // 1. Same compound, different SHA-256, identical trace -> NOT a cosine hard blocker.
+        let mut blockers = Vec::new();
+        check_duplicate_fids(
+            &[make_cmpd(
+                "cmpd_1",
+                vec![make_spec("s1", "aaaa1111"), make_spec("s2", "bbbb2222")],
+            )],
+            &mut blockers,
+        );
+        assert!(blockers.is_empty(), "same-compound distinct-SHA spectra should not trigger cosine blocker: {blockers:?}");
+
+        // 2. Same compound, identical SHA-256 -> STILL blocked.
+        let mut blockers_sha = Vec::new();
+        check_duplicate_fids(
+            &[make_cmpd(
+                "cmpd_1",
+                vec![make_spec("s1", "deadbeef"), make_spec("s2", "deadbeef")],
+            )],
+            &mut blockers_sha,
+        );
+        assert_eq!(blockers_sha.len(), 1);
+        assert_eq!(blockers_sha[0].kind, HardBlockerKind::DuplicateFid);
+
+        // 3. Cross-compound, different SHA-256, identical trace -> BLOCKED by cosine.
+        let mut blockers_cross = Vec::new();
+        check_duplicate_fids(
+            &[
+                make_cmpd("cmpd_1", vec![make_spec("s1", "aaaa1111")]),
+                make_cmpd("cmpd_2", vec![make_spec("s2", "bbbb2222")]),
+            ],
+            &mut blockers_cross,
+        );
+        assert_eq!(blockers_cross.len(), 1);
+        assert_eq!(blockers_cross[0].kind, HardBlockerKind::DuplicateFid);
     }
 }

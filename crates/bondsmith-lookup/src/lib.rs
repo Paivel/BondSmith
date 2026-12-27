@@ -52,7 +52,7 @@ pub use license_firewall::{
 };
 pub use nmr_ref::{
     LitNmrOverlaySpec, LitNmrPeak, NMR_OVERLAY_DISCLAIMER, NmrRefLookupQuery, NmrRefLookupResponse,
-    lookup_reference_nmr,
+    lookup_reference_nmr, normalize_solvent_token,
 };
 pub use ord_export::{
     OrdCharacterizationInput, OrdComponentInput, OrdComponentRole, OrdConditionInput,
@@ -62,8 +62,9 @@ pub use privacy::{
     BONDSMITH_ZERO_EGRESS_ENV, BlurredReactionOutboundPayload, BlurredReactionPreview,
     EgressAuditEntry, EgressLruCache, FEDERATED_HTTPS_ALLOWLIST, FederatedAllowlist,
     FederatedGateway, FederatedTransport, HostRateLimiter, KAnonymityOutboundPayload,
-    KAnonymityPrefixQuery, LookupPrivacyMode, blur_reaction_center, k_anonymity_inchikey_prefix,
-    resolve_privacy_mode, resolve_privacy_mode_with_env, validate_inchikey,
+    KAnonymityPrefixQuery, LookupPrivacyMode, MAX_SMILES_ATOMS, MAX_SMILES_BYTES,
+    blur_reaction_center, k_anonymity_inchikey_prefix, resolve_privacy_mode,
+    resolve_privacy_mode_with_env, validate_inchikey,
 };
 pub use reactions::{
     GreenSolventRating, OpenAlexMetaPointer, ReactionExemplar, ReactionLookupQuery,

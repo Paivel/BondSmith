@@ -40,7 +40,7 @@ import {
   resolveEffectiveModel,
   resolvePickerChoice,
 } from "../data/aiModels";
-import { MarkdownChem } from "./MarkdownChem";
+import { isSafeExternalUrl, MarkdownChem } from "./MarkdownChem";
 import { DEFAULT_PANE_LAYOUT, ResizeHandle } from "./ResizeHandle";
 
 type DrawerTab = "assistant" | "providers" | "mcp";
@@ -66,6 +66,7 @@ export { buildStructureReviewPrompt, type StructureReviewContext };
 interface RunningToolBadge {
   readonly name: string;
   readonly done: boolean;
+  readonly ok?: boolean;
   readonly summary?: string;
 }
 
@@ -73,6 +74,8 @@ interface ChatEntry {
   readonly id: number;
   readonly role: "user" | "assistant" | "error";
   readonly content: string;
+  /** Optional wire-only content sent to the model (avoids resending UI-expanded handoff markdown). */
+  readonly apiContent?: string;
   readonly thinking?: string;
   readonly thinkingSeconds?: number;
   readonly handoffBadge?: string;
@@ -83,7 +86,59 @@ interface ChatEntry {
   readonly streaming?: boolean;
   readonly statusPhase?: string;
   readonly sceneChanged?: boolean;
+  readonly sceneNote?: string;
   readonly meta?: string;
+}
+
+function formatToolSummary(raw: string | undefined, ok: boolean): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return ok ? "" : "Tool failed without details";
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const code = typeof parsed.code === "string" ? parsed.code : "";
+      const errMsg =
+        typeof parsed.message === "string"
+          ? parsed.message
+          : typeof parsed.error === "string"
+            ? parsed.error
+            : "";
+      const unknownArgs = Array.isArray(parsed.unknown_arguments)
+        ? parsed.unknown_arguments.map(String)
+        : Array.isArray(parsed.unknown_args)
+          ? parsed.unknown_args.map(String)
+          : typeof parsed.argument === "string"
+            ? [parsed.argument]
+            : [];
+      const allowedArgs = Array.isArray(parsed.allowed_arguments)
+        ? parsed.allowed_arguments.map(String)
+        : Array.isArray(parsed.expected_arguments)
+          ? parsed.expected_arguments.map(String)
+          : [];
+      const hint = typeof parsed.hint === "string" ? parsed.hint : "";
+      if (code === "UNKNOWN_ARGUMENT" || unknownArgs.length > 0) {
+        const parts: string[] = [];
+        if (unknownArgs.length > 0) {
+          parts.push(`Unknown argument${unknownArgs.length === 1 ? "" : "s"}: ${unknownArgs.join(", ")}`);
+        } else if (errMsg) {
+          parts.push(errMsg);
+        } else {
+          parts.push("Unknown tool argument");
+        }
+        if (allowedArgs.length > 0) {
+          parts.push(`Allowed: ${allowedArgs.join(", ")}`);
+        }
+        if (hint) parts.push(hint);
+        return parts.join(". ");
+      }
+      if (errMsg) {
+        return hint ? `${errMsg} (${hint})` : errMsg;
+      }
+    } catch {
+      // Not valid JSON; display raw text below
+    }
+  }
+  return trimmed;
 }
 
 export interface AiAssistantDrawerProps {
@@ -754,20 +809,24 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
           ),
         );
       } else if (evKind === "tool_finish" && ev.name) {
+        const toolOk = ev.ok !== false;
         setMessages((prev) =>
-          prev.map((m) =>
-            m.id === entryId
-              ? {
-                  ...m,
-                  statusPhase: "Analyzing tool output…",
-                  runningTools: (m.runningTools ?? []).map((rt) =>
-                    rt.name === ev.name && !rt.done
-                      ? { ...rt, done: true, summary: ev.summary }
-                      : rt,
-                  ),
-                }
-              : m,
-          ),
+          prev.map((m) => {
+            if (m.id !== entryId) return m;
+            let matched = false;
+            const nextTools = (m.runningTools ?? []).map((rt) => {
+              if (!matched && rt.name === ev.name && !rt.done) {
+                matched = true;
+                return { ...rt, done: true, ok: toolOk, summary: ev.summary };
+              }
+              return rt;
+            });
+            return {
+              ...m,
+              statusPhase: toolOk ? "Analyzing tool output…" : `Tool ${ev.name} failed…`,
+              runningTools: nextTools,
+            };
+          }),
         );
       } else if (evKind === "error" && ev.message) {
         const wasCancelled =
@@ -806,7 +865,8 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     if (!providers) void detect();
     if (tab === "providers") void refreshModels();
     if (tab === "mcp") void loadHub();
-    window.setTimeout(() => inputRef.current?.focus(), 30);
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 30);
+    return () => window.clearTimeout(timer);
   }, [open, tab]);
 
   useEffect(() => {
@@ -825,6 +885,19 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
   }, [messages, busy]);
+
+  // Cancel any in-flight stream on genuine unmount so orphaned backend streams are cleaned up.
+  useEffect(() => {
+    return () => {
+      if (activeReqRef.current) {
+        const staleReqId = activeReqRef.current.requestId;
+        cancelledReqIdsRef.current.add(staleReqId);
+        activeReqRef.current = null;
+        busyRef.current = false;
+        void aiChatCancel(staleReqId).catch(() => undefined);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!busy) {
@@ -1040,6 +1113,112 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     [activeRequestId, onToast],
   );
 
+  const runCompactOrHandoff = useCallback(
+    async (opts: {
+      readonly toProvider: AiProviderKind;
+      readonly toModel: string;
+      readonly note?: string | null;
+      readonly switchProvider?: boolean;
+    }) => {
+      if (busyRef.current || compacting) return;
+      const isSwitch =
+        opts.switchProvider === true ||
+        opts.toProvider !== activeKind ||
+        (opts.toModel && opts.toModel !== activeSavedModel);
+      const cleanTranscript: AiChatMessage[] = messages
+        .filter((m) => m.role === "user" || m.role === "assistant")
+        .map((m) => ({ role: m.role as "user" | "assistant", content: m.apiContent ?? m.content }));
+
+      setCompacting(true);
+      try {
+        if (isSwitch) {
+          const summary = await aiSaveSettings({
+            provider: opts.toProvider,
+            model: opts.toModel || null,
+          });
+          setProviders((prev) => (prev ? { ...prev, settings: summary } : prev));
+          if (selectedKind === opts.toProvider) {
+            setModelChoice(opts.toModel || getDefaultModelForProvider(opts.toProvider));
+            setCustomModelDraft("");
+          }
+        }
+
+        if (cleanTranscript.length > 0 && (opts.toProvider !== activeKind || !isSwitch || opts.note)) {
+          const capsule = await aiCompactHandoff({
+            from_provider: activeKind,
+            from_model: activeDisplayModel || activeKind,
+            to_provider: opts.toProvider,
+            to_model: opts.toModel || getDefaultModelForProvider(opts.toProvider) || opts.toProvider,
+            messages: cleanTranscript,
+            keep_recent_turns: opts.toProvider !== activeKind ? 4 : 2,
+            note: opts.note ?? null,
+          });
+          const rebuilt: ChatEntry[] = capsule.compacted_messages.map((m, idx) => {
+            seqRef.current += 1;
+            const isLeadInUser = idx === 0 && m.role === "user" && m.content.startsWith("[BondSmith Chemistry Handoff Capsule");
+            const isLeadInAck = idx === 1 && m.role === "assistant" && m.content.startsWith("Context handoff received");
+            if (isLeadInUser) {
+              return {
+                id: seqRef.current,
+                role: "user",
+                content: m.content,
+                hiddenFromUi: true,
+              };
+            }
+            if (isLeadInAck) {
+              const badgeText =
+                opts.toProvider !== activeKind
+                  ? `Handoff: ${shortProviderLabel(activeKind)} → ${shortProviderLabel(opts.toProvider)}`
+                  : `Compacted ${capsule.compacted_turn_count} turn${capsule.compacted_turn_count === 1 ? "" : "s"}`;
+              return {
+                id: seqRef.current,
+                role: "assistant",
+                content: capsule.summary_markdown,
+                apiContent: m.content,
+                handoffBadge: badgeText,
+                meta: `${capsule.tokens_before} → ${capsule.tokens_after} est. tokens · ${capsule.pinned_facts.length} pinned lab fact${capsule.pinned_facts.length === 1 ? "" : "s"}`,
+              };
+            }
+            return {
+              id: seqRef.current,
+              role: m.role,
+              content: m.content,
+            };
+          });
+          setMessages(rebuilt);
+          onToast(
+            "ok",
+            opts.toProvider !== activeKind
+              ? `Handed off to ${shortProviderLabel(opts.toProvider)} (${opts.toModel || "default"}) with pinned chemistry context`
+              : `Compacted context (${capsule.tokens_before} → ${capsule.tokens_after} est. tokens)`,
+          );
+        } else if (isSwitch) {
+          onToast(
+            "ok",
+            `Switched to ${shortProviderLabel(opts.toProvider)} · ${opts.toModel || "default"}`,
+          );
+        } else {
+          onToast("info", "Nothing to compact yet");
+        }
+      } catch (err) {
+        onToast("error", `Handoff/compact failed: ${errorText(err)}`);
+      } finally {
+        setCompacting(false);
+        setSwitcherOpen(false);
+      }
+    },
+    [
+      activeDisplayModel,
+      activeKind,
+      activeSavedModel,
+      compacting,
+      messages,
+      onToast,
+      selectedKind,
+      setMessages,
+    ],
+  );
+
   const send = useCallback(
     async (text: string, opts?: { readonly includeAttachments?: boolean }) => {
       const trimmed = text.trim();
@@ -1067,15 +1246,34 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         });
         return;
       }
-      const sliced = cleanEntries.slice(-12);
-      while (sliced.length > 0 && sliced[0]!.role !== "user") {
-        sliced.shift();
+      // Pin the latest handoff lead-in pair ahead of the recent 12-message window so context survives long chats.
+      let leadInIndex = -1;
+      for (let i = cleanEntries.length - 2; i >= 0; i--) {
+        if (cleanEntries[i]?.hiddenFromUi && cleanEntries[i + 1]?.handoffBadge) {
+          leadInIndex = i;
+          break;
+        }
+      }
+      const recentStart = Math.max(0, cleanEntries.length - 12);
+      let windowEntries: ChatEntry[];
+      if (leadInIndex >= 0 && leadInIndex < recentStart) {
+        const pinnedPair = [cleanEntries[leadInIndex]!, cleanEntries[leadInIndex + 1]!];
+        const tail = cleanEntries.slice(recentStart);
+        while (tail.length > 0 && tail[0]!.role !== "user") {
+          tail.shift();
+        }
+        windowEntries = [...pinnedPair, ...tail];
+      } else {
+        windowEntries = cleanEntries.slice(recentStart);
+        while (windowEntries.length > 0 && windowEntries[0]!.role !== "user") {
+          windowEntries.shift();
+        }
       }
 
       const streamMessages: AiStreamMessage[] = [
-        ...sliced.map((m) => ({
+        ...windowEntries.map((m) => ({
           role: m.role as "user" | "assistant",
-          content: m.content,
+          content: m.apiContent ?? m.content,
           ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
         })),
         {
@@ -1148,6 +1346,7 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
               thinkingStartedAtRef.current !== null
                 ? Math.max(0.1, (Date.now() - thinkingStartedAtRef.current) / 1000)
                 : m.thinkingSeconds;
+            const sceneNote = res.scene_note?.trim() || undefined;
             return {
               ...m,
               content: res.assistant_text || m.content || "(no text reply)",
@@ -1156,7 +1355,8 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
               runningTools: undefined,
               streaming: false,
               sceneChanged: res.scene_changed === true,
-              meta: res.scene_note ? `${meta} · ${res.scene_note}` : meta,
+              ...(sceneNote ? { sceneNote } : {}),
+              meta,
             };
           }),
         );
@@ -1195,7 +1395,17 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
         }
       }
     },
-    [messages, attachments, activeCompoundId, onSceneChanged, onToast],
+    [
+      messages,
+      attachments,
+      activeCompoundId,
+      activeKind,
+      activeSavedModel,
+      activeDisplayModel,
+      runCompactOrHandoff,
+      onSceneChanged,
+      onToast,
+    ],
   );
 
   const dispatchWithProviderCheck = useCallback(
@@ -1421,111 +1631,6 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
     [onToast, stopSignInPolling],
   );
 
-  const runCompactOrHandoff = useCallback(
-    async (opts: {
-      readonly toProvider: AiProviderKind;
-      readonly toModel: string;
-      readonly note?: string | null;
-      readonly switchProvider?: boolean;
-    }) => {
-      if (busyRef.current || compacting) return;
-      const isSwitch =
-        opts.switchProvider === true ||
-        opts.toProvider !== activeKind ||
-        (opts.toModel && opts.toModel !== activeSavedModel);
-      const cleanTranscript: AiChatMessage[] = messages
-        .filter((m) => m.role === "user" || m.role === "assistant")
-        .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
-
-      setCompacting(true);
-      try {
-        if (isSwitch) {
-          const summary = await aiSaveSettings({
-            provider: opts.toProvider,
-            model: opts.toModel || null,
-          });
-          setProviders((prev) => (prev ? { ...prev, settings: summary } : prev));
-          if (selectedKind === opts.toProvider) {
-            setModelChoice(opts.toModel || getDefaultModelForProvider(opts.toProvider));
-            setCustomModelDraft("");
-          }
-        }
-
-        if (cleanTranscript.length > 0 && (opts.toProvider !== activeKind || !isSwitch || opts.note)) {
-          const capsule = await aiCompactHandoff({
-            from_provider: activeKind,
-            from_model: activeDisplayModel || activeKind,
-            to_provider: opts.toProvider,
-            to_model: opts.toModel || getDefaultModelForProvider(opts.toProvider) || opts.toProvider,
-            messages: cleanTranscript,
-            keep_recent_turns: opts.toProvider !== activeKind ? 4 : 2,
-            note: opts.note ?? null,
-          });
-          const rebuilt: ChatEntry[] = capsule.compacted_messages.map((m, idx) => {
-            seqRef.current += 1;
-            const isLeadInUser = idx === 0 && m.role === "user" && m.content.startsWith("[BondSmith Chemistry Handoff Capsule");
-            const isLeadInAck = idx === 1 && m.role === "assistant" && m.content.startsWith("Context handoff received");
-            if (isLeadInUser) {
-              return {
-                id: seqRef.current,
-                role: "user",
-                content: m.content,
-                hiddenFromUi: true,
-              };
-            }
-            if (isLeadInAck) {
-              const badgeText =
-                opts.toProvider !== activeKind
-                  ? `Handoff: ${shortProviderLabel(activeKind)} → ${shortProviderLabel(opts.toProvider)}`
-                  : `Compacted ${capsule.compacted_turn_count} turn${capsule.compacted_turn_count === 1 ? "" : "s"}`;
-              return {
-                id: seqRef.current,
-                role: "assistant",
-                content: capsule.summary_markdown,
-                handoffBadge: badgeText,
-                meta: `${capsule.tokens_before} → ${capsule.tokens_after} est. tokens · ${capsule.pinned_facts.length} pinned lab fact${capsule.pinned_facts.length === 1 ? "" : "s"}`,
-              };
-            }
-            return {
-              id: seqRef.current,
-              role: m.role,
-              content: m.content,
-            };
-          });
-          setMessages(rebuilt);
-          onToast(
-            "ok",
-            opts.toProvider !== activeKind
-              ? `Handed off to ${shortProviderLabel(opts.toProvider)} (${opts.toModel || "default"}) with pinned chemistry context`
-              : `Compacted context (${capsule.tokens_before} → ${capsule.tokens_after} est. tokens)`,
-          );
-        } else if (isSwitch) {
-          onToast(
-            "ok",
-            `Switched to ${shortProviderLabel(opts.toProvider)} · ${opts.toModel || "default"}`,
-          );
-        } else {
-          onToast("info", "Nothing to compact yet");
-        }
-      } catch (err) {
-        onToast("error", `Handoff/compact failed: ${errorText(err)}`);
-      } finally {
-        setCompacting(false);
-        setSwitcherOpen(false);
-      }
-    },
-    [
-      activeDisplayModel,
-      activeKind,
-      activeSavedModel,
-      compacting,
-      messages,
-      onToast,
-      selectedKind,
-      setMessages,
-    ],
-  );
-
   const contextStats = useMemo(() => {
     const limit = estimateContextLimitForModel(activeKind, activeDisplayModel);
     const chars = messages.reduce((acc, m) => acc + m.content.length, 0);
@@ -1542,6 +1647,9 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
       }
       if (detected?.auth_status === "signed_out") {
         return { label: "Sign in", tone: "is-signin" };
+      }
+      if (detected?.auth_status === "unknown") {
+        return { label: "Installed", tone: "is-ready" };
       }
       if (detected?.auth_status === "not_installed") {
         return { label: "Not installed", tone: "is-missing" };
@@ -1811,16 +1919,21 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 <span>{signInBanner.message}</span>
               </div>
               <div className="ai-signin-card-actions">
-                {signInBanner.url && (
-                  <a
-                    className="chrome-pill-btn is-primary"
-                    href={signInBanner.url}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open Login URL
-                  </a>
-                )}
+                {signInBanner.url &&
+                  (isSafeExternalUrl(signInBanner.url) ? (
+                    <a
+                      className="chrome-pill-btn is-primary"
+                      href={signInBanner.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Open Login URL
+                    </a>
+                  ) : (
+                    <span className="chrome-pill-btn" aria-disabled="true">
+                      {signInBanner.url}
+                    </span>
+                  ))}
                 <button
                   type="button"
                   className="chrome-pill-btn"
@@ -1938,11 +2051,23 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                 )}
                 {m.runningTools && m.runningTools.length > 0 && (
                   <div className="ai-tool-pills">
-                    {m.runningTools.map((rt, i) => (
-                      <span key={i} className={`ai-tool-pill ${rt.done ? "is-ok" : "is-running"}`}>
-                        {rt.done ? `✓ ${rt.name}` : `Running ${rt.name}…`}
-                      </span>
-                    ))}
+                    {m.runningTools.map((rt, i) => {
+                      const failed = rt.done && rt.ok === false;
+                      const formatted = rt.done ? formatToolSummary(rt.summary, !failed) : "";
+                      return (
+                        <span
+                          key={i}
+                          className={`ai-tool-pill ${rt.done ? (failed ? "is-fail" : "is-ok") : "is-running"}`}
+                        >
+                          <span>
+                            {rt.done ? `${failed ? "✕" : "✓"} ${rt.name}` : `Running ${rt.name}…`}
+                          </span>
+                          {failed && formatted && (
+                            <span className="ai-tool-summary">{formatted}</span>
+                          )}
+                        </span>
+                      );
+                    })}
                   </div>
                 )}
                 {m.toolCalls && m.toolCalls.length > 0 && (
@@ -1950,21 +2075,29 @@ export const AiAssistantDrawer: React.FC<AiAssistantDrawerProps> = ({
                     {m.toolCalls.map((t, i) => {
                       const key = `${m.id}:${i}`;
                       const isOpen = expanded[key] ?? !t.ok;
+                      const formattedSummary = formatToolSummary(t.summary, t.ok);
                       return (
                         <button
                           key={key}
                           type="button"
                           className={`ai-tool-pill ${t.ok ? "is-ok" : "is-fail"} ${isOpen ? "is-open" : ""}`}
                           onClick={() => setExpanded((prev) => ({ ...prev, [key]: !isOpen }))}
-                          title={t.summary}
+                          title={formattedSummary || t.name}
                         >
                           <span>
                             {t.ok ? "✓" : "✕"} {t.name}
                           </span>
-                          {isOpen && t.summary && <span className="ai-tool-summary">{t.summary}</span>}
+                          {isOpen && formattedSummary && (
+                            <span className="ai-tool-summary">{formattedSummary}</span>
+                          )}
                         </button>
                       );
                     })}
+                  </div>
+                )}
+                {m.sceneNote && (
+                  <div className="ai-scene-note" role="status">
+                    {m.sceneNote}
                   </div>
                 )}
                 {m.sceneChanged && (

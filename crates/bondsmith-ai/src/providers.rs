@@ -223,6 +223,8 @@ pub enum ProviderAuthStatus {
     SignedIn,
     /// Subscription CLI is installed on PATH, but the user has not signed in yet.
     SignedOut,
+    /// Subscription CLI is installed, but auth probe timed out or could not be determined.
+    Unknown,
     /// Subscription CLI binary was not found on PATH.
     #[default]
     NotInstalled,
@@ -356,7 +358,7 @@ pub enum StreamEvent {
     ThinkingDelta { text: String },
     Status { phase: String },
     ToolStart { name: String },
-    ToolFinish { name: String, summary: String },
+    ToolFinish { name: String, summary: String, ok: bool },
     Done { response: ChatResponse },
     Error { message: String },
 }
@@ -463,6 +465,12 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
                                             bin_path.display()
                                         )
                                     }
+                                    (ProviderAuthStatus::Unknown, _) => {
+                                        format!(
+                                            "Installed ({}) — auth status unknown",
+                                            bin_path.display()
+                                        )
+                                    }
                                     _ => format!("{desc} ({})", bin_path.display()),
                                 };
                                 DetectedProvider {
@@ -528,35 +536,56 @@ pub fn detect_available_providers(settings: Option<&AiSettings>) -> Vec<Detected
     // 2. Local offline servers (strict 400 ms probe timeout)
     match resolve_ollama_base_url(cfg) {
         Ok(ollama_url) => {
-            let ollama_models = probe_ollama_models(&ollama_url, Duration::from_millis(400));
-            let ollama_avail = ollama_models.as_ref().is_some_and(|m| !m.is_empty());
-            let model_count = ollama_models.as_ref().map_or(0, Vec::len);
-            out.push(DetectedProvider {
-                kind: ProviderKind::OllamaLocal,
-                name: ProviderKind::OllamaLocal.display_name().to_owned(),
-                available: ollama_avail,
-                mode: "local_server".to_owned(),
-                detail: match &ollama_models {
-                    Some(m) if m.is_empty() => {
-                        format!("Ollama running at {ollama_url} (0 models pulled)")
-                    }
-                    Some(m) => format!("Ollama running at {ollama_url} ({} model(s))", m.len()),
-                    None => format!("Ollama not reachable at {ollama_url}"),
-                },
-                models: ollama_models.unwrap_or_default(),
-                auth_status: if ollama_avail {
-                    ProviderAuthStatus::LocalRunning
-                } else {
-                    ProviderAuthStatus::LocalStopped
-                },
-                account_hint: if ollama_avail {
-                    Some(format!("Local · {model_count} model(s)"))
-                } else {
-                    None
-                },
-                cli_login_supported: false,
-                install_hint: Some("https://ollama.com/download".to_owned()),
-            });
+            if let Err(err) = crate::tools::enforce_privacy_egress(
+                ProviderKind::OllamaLocal,
+                Some(&ollama_url),
+                None,
+            ) {
+                out.push(DetectedProvider {
+                    kind: ProviderKind::OllamaLocal,
+                    name: ProviderKind::OllamaLocal.display_name().to_owned(),
+                    available: false,
+                    mode: "local_server".to_owned(),
+                    detail: err.to_string(),
+                    models: Vec::new(),
+                    auth_status: ProviderAuthStatus::LocalStopped,
+                    account_hint: None,
+                    cli_login_supported: false,
+                    install_hint: Some("https://ollama.com/download".to_owned()),
+                });
+            } else {
+                let ollama_models = probe_ollama_models(&ollama_url, Duration::from_millis(400));
+                let ollama_avail = ollama_models.as_ref().is_some_and(|m| !m.is_empty());
+                let model_count = ollama_models.as_ref().map_or(0, Vec::len);
+                out.push(DetectedProvider {
+                    kind: ProviderKind::OllamaLocal,
+                    name: ProviderKind::OllamaLocal.display_name().to_owned(),
+                    available: ollama_avail,
+                    mode: "local_server".to_owned(),
+                    detail: match &ollama_models {
+                        Some(m) if m.is_empty() => {
+                            format!("Ollama running at {ollama_url} (0 models pulled)")
+                        }
+                        Some(m) => {
+                            format!("Ollama running at {ollama_url} ({} model(s))", m.len())
+                        }
+                        None => format!("Ollama not reachable at {ollama_url}"),
+                    },
+                    models: ollama_models.unwrap_or_default(),
+                    auth_status: if ollama_avail {
+                        ProviderAuthStatus::LocalRunning
+                    } else {
+                        ProviderAuthStatus::LocalStopped
+                    },
+                    account_hint: if ollama_avail {
+                        Some(format!("Local · {model_count} model(s)"))
+                    } else {
+                        None
+                    },
+                    cli_login_supported: false,
+                    install_hint: Some("https://ollama.com/download".to_owned()),
+                });
+            }
         }
         Err(err) => {
             out.push(DetectedProvider {
@@ -904,25 +933,25 @@ fn probe_cli_auth_status(
         ProviderKind::ClaudeCli => {
             let mut cmd = Command::new(bin_path);
             cmd.env("PATH", path_env).args(["auth", "status"]);
-            match run_command_with_timeout(cmd, None, Duration::from_millis(1200), "claude_auth") {
+            match run_command_with_timeout(cmd, None, Duration::from_millis(4000), "claude_auth") {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     parse_claude_auth_status(out.status.success(), &stdout, &stderr)
                 }
-                Err(_) => (ProviderAuthStatus::SignedOut, None),
+                Err(_) => (ProviderAuthStatus::Unknown, None),
             }
         }
         ProviderKind::CodexCli => {
             let mut cmd = Command::new(bin_path);
             cmd.env("PATH", path_env).args(["login", "status"]);
-            match run_command_with_timeout(cmd, None, Duration::from_millis(1200), "codex_auth") {
+            match run_command_with_timeout(cmd, None, Duration::from_millis(4000), "codex_auth") {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     parse_codex_login_status(out.status.success(), &stdout, &stderr)
                 }
-                Err(_) => (ProviderAuthStatus::SignedOut, None),
+                Err(_) => (ProviderAuthStatus::Unknown, None),
             }
         }
         ProviderKind::GeminiCli => probe_gemini_cli_auth_local(),
@@ -1747,12 +1776,29 @@ impl AiClient {
                     .and_then(|f| f.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let args = match raw_args {
-                    Value::String(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
-                    other => other,
+                let args_res: Result<Value, (String, String)> = match raw_args {
+                    Value::String(s) if s.trim().is_empty() => Ok(json!({})),
+                    Value::String(s) => serde_json::from_str(&s).map_err(|e| (s, e.to_string())),
+                    other => Ok(other),
                 };
-                let (content_str, _) =
-                    self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
+                let content_str = match args_res {
+                    Ok(args) => {
+                        let (content_str, _) =
+                            self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
+                        content_str
+                    }
+                    Err((raw_json, parse_err)) => {
+                        let err_msg =
+                            format!("invalid or truncated tool arguments JSON: {parse_err}");
+                        traces.push(ToolCallTrace {
+                            name: name.clone(),
+                            arguments: json!({ "raw": raw_json }),
+                            summary: err_msg.clone(),
+                            ok: false,
+                        });
+                        json!({ "error": err_msg }).to_string()
+                    }
+                };
                 convo.push(json!({
                     "role": "tool",
                     "tool_call_id": id,
@@ -2004,12 +2050,29 @@ impl AiClient {
                     .and_then(|f| f.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let args = match raw_args {
-                    Value::String(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
-                    other => other,
+                let args_res: Result<Value, (String, String)> = match raw_args {
+                    Value::String(s) if s.trim().is_empty() => Ok(json!({})),
+                    Value::String(s) => serde_json::from_str(&s).map_err(|e| (s, e.to_string())),
+                    other => Ok(other),
                 };
-                let (content_str, _) =
-                    self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
+                let content_str = match args_res {
+                    Ok(args) => {
+                        let (content_str, _) =
+                            self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
+                        content_str
+                    }
+                    Err((raw_json, parse_err)) => {
+                        let err_msg =
+                            format!("invalid or truncated tool arguments JSON: {parse_err}");
+                        traces.push(ToolCallTrace {
+                            name: name.clone(),
+                            arguments: json!({ "raw": raw_json }),
+                            summary: err_msg.clone(),
+                            ok: false,
+                        });
+                        json!({ "error": err_msg }).to_string()
+                    }
+                };
                 convo.push(json!({
                     "role": "tool",
                     "tool_name": name,
@@ -2080,13 +2143,15 @@ impl AiClient {
                 last_scene = outcome.mutated_scene;
             }
             let call_sig = round_tool_signature(&outcome.traces);
+            let has_tool_error = outcome.outputs.iter().any(|(_, _, is_err)| *is_err)
+                || outcome.traces.iter().any(|t| !t.ok);
             all_traces.extend(outcome.traces);
 
             let has_read_tools = outcome
                 .outputs
                 .iter()
-                .any(|(name, _, _)| is_read_or_analysis_tool(name));
-            if !has_read_tools {
+                .any(|(name, _, _)| self.is_read_or_analysis_tool(name));
+            if !(has_read_tools || has_tool_error) {
                 return Ok(ChatResponse {
                     text: outcome.text,
                     provider: ProviderKind::OllamaLocal,
@@ -2099,7 +2164,7 @@ impl AiClient {
 
             if round >= max_rounds || prev_call_sig.as_deref() == Some(call_sig.as_str()) {
                 return Ok(ChatResponse {
-                    text: append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
+                    text: self.append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
                     provider: ProviderKind::OllamaLocal,
                     model: settings.ollama_model.clone(),
                     rounds: round,
@@ -2249,11 +2314,12 @@ impl AiClient {
                 summaries.join("; ")
             )
         } else {
-            cleaned
+            cleaned.clone()
         };
 
         CliToolBlockOutcome {
             text: final_text,
+            visible_text: cleaned,
             traces,
             outputs,
             mutated_scene: last_scene,
@@ -2274,39 +2340,64 @@ impl AiClient {
         if payload_str.is_empty() {
             return;
         }
-        let parsed: Value = match serde_json::from_str(payload_str) {
-            Ok(v) => v,
-            Err(err) => {
-                traces.push(ToolCallTrace {
-                    name: "bondsmith_tool".to_owned(),
-                    arguments: json!({ "raw": payload_str }),
-                    summary: format!("invalid bondsmith_tool JSON: {err}"),
-                    ok: false,
-                });
-                return;
+        let mut items: Vec<Value> = Vec::new();
+        for parsed_res in serde_json::Deserializer::from_str(payload_str).into_iter::<Value>() {
+            match parsed_res {
+                Ok(Value::Array(arr)) => items.extend(arr),
+                Ok(other) => items.push(other),
+                Err(err) => {
+                    let msg = format!("invalid bondsmith_tool JSON: {err}");
+                    traces.push(ToolCallTrace {
+                        name: "bondsmith_tool".to_owned(),
+                        arguments: json!({ "raw": payload_str }),
+                        summary: msg.clone(),
+                        ok: false,
+                    });
+                    outputs.push((
+                        "bondsmith_tool".to_owned(),
+                        json!({ "error": msg }).to_string(),
+                        true,
+                    ));
+                    break;
+                }
             }
-        };
-
-        let items: Vec<Value> = match parsed {
-            Value::Array(arr) => arr,
-            other => vec![other],
-        };
+        }
 
         for item in items {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
+                let msg = "bondsmith_tool block missing string `name` field".to_owned();
                 traces.push(ToolCallTrace {
                     name: "bondsmith_tool".to_owned(),
                     arguments: item,
-                    summary: "bondsmith_tool block missing string `name` field".to_owned(),
+                    summary: msg.clone(),
                     ok: false,
                 });
+                outputs.push((
+                    "bondsmith_tool".to_owned(),
+                    json!({ "error": msg }).to_string(),
+                    true,
+                ));
                 continue;
             };
             let args = item
                 .get("arguments")
                 .or_else(|| item.get("input"))
+                .or_else(|| item.get("args"))
+                .or_else(|| item.get("parameters"))
                 .cloned()
-                .unwrap_or_else(|| json!({}));
+                .unwrap_or_else(|| {
+                    if let Some(map) = item.as_object() {
+                        let siblings: serde_json::Map<String, Value> = map
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != "name")
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        if !siblings.is_empty() {
+                            return Value::Object(siblings);
+                        }
+                    }
+                    json!({})
+                });
             on_event(StreamEvent::ToolStart {
                 name: name.to_owned(),
             });
@@ -2320,6 +2411,7 @@ impl AiClient {
             on_event(StreamEvent::ToolFinish {
                 name: name.to_owned(),
                 summary,
+                ok: !is_error,
             });
             outputs.push((name.to_owned(), result_json, is_error));
         }
@@ -2352,14 +2444,16 @@ impl AiClient {
                 last_scene = outcome.mutated_scene;
             }
             let call_sig = round_tool_signature(&outcome.traces);
+            let has_tool_error = outcome.outputs.iter().any(|(_, _, is_err)| *is_err)
+                || outcome.traces.iter().any(|t| !t.ok);
             all_traces.extend(outcome.traces);
 
             let has_read_tools = outcome
                 .outputs
                 .iter()
-                .any(|(name, _, _)| is_read_or_analysis_tool(name));
+                .any(|(name, _, _)| self.is_read_or_analysis_tool(name));
 
-            if !has_read_tools {
+            if !(has_read_tools || has_tool_error) {
                 return Ok(ChatResponse {
                     text: outcome.text,
                     provider,
@@ -2372,7 +2466,7 @@ impl AiClient {
 
             if round >= max_rounds || prev_call_sig.as_deref() == Some(call_sig.as_str()) {
                 return Ok(ChatResponse {
-                    text: append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
+                    text: self.append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
                     provider,
                     model: model_label.to_owned(),
                     rounds: round,
@@ -2423,10 +2517,10 @@ impl AiClient {
             let path_env = augmented_path_env();
             let work_dir = ensure_cli_working_dir()?;
 
-            // ALWAYS wire `--strict-mcp-config --mcp-config <temp_file>` (`0600` RAII file) even
-            // when `mcp_binary_path` is `None` (`{"mcpServers":{}}`) so ambient `.mcp.json` or
-            // `~/.claude.json` MCP servers can never be triggered.
-            let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
+            // ALWAYS wire `--strict-mcp-config --mcp-config <temp_file>` (`0600` RAII file) with
+            // `{"mcpServers":{}}` so in-app `claude_cli` turns execute exclusively through
+            // BondSmith's in-process fenced `bondsmith_tool` channel without ambient or dual MCP.
+            let temp_mcp_guard = create_claude_mcp_config_file()?;
 
             let configured_model = normalize_cli_model(settings.claude_cli_model.as_deref())?;
             let reported_model = configured_model
@@ -2446,13 +2540,16 @@ impl AiClient {
                         &bin,
                         &path_env,
                         &work_dir,
-                        prompt,
                         effective_model.as_deref(),
                         &temp_mcp_guard,
                         false,
                     );
-                    let mut output =
-                        run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "claude_cli")?;
+                    let mut output = run_command_with_timeout(
+                        cmd,
+                        Some(prompt.as_bytes()),
+                        CLI_SUBPROCESS_TIMEOUT,
+                        "claude_cli",
+                    )?;
                     if let Some((err_msg, is_model_404)) = parse_claude_cli_error(&output) {
                         // If the user's `~/.claude` default model is unavailable (e.g. stale preview
                         // model returning 404 not_found_error) and no explicit override was set,
@@ -2463,14 +2560,13 @@ impl AiClient {
                                 &bin,
                                 &path_env,
                                 &work_dir,
-                                prompt,
                                 Some("sonnet"),
                                 &temp_mcp_guard,
                                 false,
                             );
                             output = run_command_with_timeout(
                                 retry_cmd,
-                                None,
+                                Some(prompt.as_bytes()),
                                 CLI_SUBPROCESS_TIMEOUT,
                                 "claude_cli",
                             )?;
@@ -2616,9 +2712,13 @@ impl AiClient {
                     if let Some(ref model) = configured_model {
                         cmd.arg("--model").arg(model);
                     }
-                    cmd.args(["-p", prompt]);
-                    let output =
-                        run_command_with_timeout(cmd, None, CLI_SUBPROCESS_TIMEOUT, "gemini_cli")?;
+                    cmd.args(["-p", ""]);
+                    let output = run_command_with_timeout(
+                        cmd,
+                        Some(prompt.as_bytes()),
+                        CLI_SUBPROCESS_TIMEOUT,
+                        "gemini_cli",
+                    )?;
                     if !output.status.success() {
                         return Err(AiError::Provider {
                             provider: "gemini_cli".to_owned(),
@@ -2683,6 +2783,8 @@ impl AiClient {
 
         let mut traces = Vec::new();
         let mut last_scene: Option<SceneGraph> = None;
+        let mut accumulated_text = String::new();
+        let mut emitted_any_prose = false;
 
         for round in 1..=max_rounds {
             if cancel.load(Ordering::Relaxed) {
@@ -2711,136 +2813,161 @@ impl AiClient {
                 initial_input: Option<Value>,
             }
             let mut text_out = String::new();
+            let mut need_round_sep = emitted_any_prose;
+            let mut round_emitted_prose = false;
+            type ParsedToolInput = Result<Value, (String, String)>;
             let mut content_blocks: Vec<Value> = Vec::new();
-            let mut tool_uses: Vec<(String, String, Value)> = Vec::new();
+            let mut tool_uses: Vec<(String, String, ParsedToolInput)> = Vec::new();
             let mut blocks: BTreeMap<usize, BlockAccum> = BTreeMap::new();
             let mut collector = SseOrJsonCollector::new();
             let mut finished_early = false;
 
-            let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
-                let data = raw_data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    return Ok(());
-                }
-                let Ok(ev) = serde_json::from_str::<Value>(data) else {
-                    return Ok(());
-                };
-                match ev.get("type").and_then(Value::as_str) {
-                    Some("content_block_start") => {
-                        let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        if let Some(cb) = ev.get("content_block") {
-                            let kind = cb
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let mut acc = BlockAccum {
-                                kind: kind.clone(),
-                                ..Default::default()
-                            };
-                            if kind == "text" {
-                                if let Some(t) = cb.get("text").and_then(Value::as_str)
-                                    && !t.is_empty()
-                                {
-                                    acc.text.push_str(t);
-                                    text_out.push_str(t);
-                                    on_event(StreamEvent::Delta {
-                                        text: t.to_owned(),
-                                    });
-                                }
-                            } else if kind == "thinking" {
-                                on_event(StreamEvent::Status {
-                                    phase: "Reasoning…".to_owned(),
-                                });
-                                if let Some(t) = cb.get("thinking").and_then(Value::as_str)
-                                    && !t.is_empty()
-                                {
-                                    on_event(StreamEvent::ThinkingDelta {
-                                        text: t.to_owned(),
-                                    });
-                                }
-                            } else if kind == "tool_use" {
-                                acc.id = cb
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool_call")
-                                    .to_owned();
-                                acc.name = cb
-                                    .get("name")
+            {
+                let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
+                    let data = raw_data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        return Ok(());
+                    }
+                    let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                        return Ok(());
+                    };
+                    if let Some(err_msg) = extract_stream_error_message(&ev, Some(&api_key)) {
+                        return Err(AiError::Provider {
+                            provider: "anthropic".to_owned(),
+                            message: err_msg,
+                        });
+                    }
+                    match ev.get("type").and_then(Value::as_str) {
+                        Some("content_block_start") => {
+                            let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            if let Some(cb) = ev.get("content_block") {
+                                let kind = cb
+                                    .get("type")
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_owned();
-                                if let Some(inp) = cb.get("input")
-                                    && inp.as_object().is_some_and(|m| !m.is_empty())
-                                {
-                                    acc.initial_input = Some(inp.clone());
-                                }
-                            }
-                            blocks.insert(idx, acc);
-                        }
-                    }
-                    Some("content_block_delta") => {
-                        let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let entry = blocks.entry(idx).or_default();
-                        if let Some(delta) = ev.get("delta") {
-                            match delta.get("type").and_then(Value::as_str) {
-                                Some("text_delta") => {
-                                    if let Some(t) = delta.get("text").and_then(Value::as_str)
+                                let mut acc = BlockAccum {
+                                    kind: kind.clone(),
+                                    ..Default::default()
+                                };
+                                if kind == "text" {
+                                    if let Some(t) = cb.get("text").and_then(Value::as_str)
                                         && !t.is_empty()
                                     {
-                                        entry.kind = "text".to_owned();
-                                        entry.text.push_str(t);
+                                        acc.text.push_str(t);
                                         text_out.push_str(t);
+                                        if need_round_sep {
+                                            on_event(StreamEvent::Delta {
+                                                text: "\n\n".to_owned(),
+                                            });
+                                            need_round_sep = false;
+                                        }
+                                        round_emitted_prose = true;
                                         on_event(StreamEvent::Delta {
                                             text: t.to_owned(),
                                         });
                                     }
-                                }
-                                Some("thinking_delta") => {
-                                    if let Some(t) = delta.get("thinking").and_then(Value::as_str)
+                                } else if kind == "thinking" {
+                                    on_event(StreamEvent::Status {
+                                        phase: "Reasoning…".to_owned(),
+                                    });
+                                    if let Some(t) = cb.get("thinking").and_then(Value::as_str)
                                         && !t.is_empty()
                                     {
                                         on_event(StreamEvent::ThinkingDelta {
                                             text: t.to_owned(),
                                         });
                                     }
-                                }
-                                Some("input_json_delta") => {
-                                    if let Some(pj) =
-                                        delta.get("partial_json").and_then(Value::as_str)
+                                } else if kind == "tool_use" {
+                                    acc.id = cb
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool_call")
+                                        .to_owned();
+                                    acc.name = cb
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    if let Some(inp) = cb.get("input")
+                                        && inp.as_object().is_some_and(|m| !m.is_empty())
                                     {
-                                        entry.input_json.push_str(pj);
+                                        acc.initial_input = Some(inp.clone());
                                     }
                                 }
-                                _ => {}
+                                blocks.insert(idx, acc);
                             }
                         }
+                        Some("content_block_delta") => {
+                            let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let entry = blocks.entry(idx).or_default();
+                            if let Some(delta) = ev.get("delta") {
+                                match delta.get("type").and_then(Value::as_str) {
+                                    Some("text_delta") => {
+                                        if let Some(t) = delta.get("text").and_then(Value::as_str)
+                                            && !t.is_empty()
+                                        {
+                                            entry.kind = "text".to_owned();
+                                            entry.text.push_str(t);
+                                            text_out.push_str(t);
+                                            if need_round_sep {
+                                                on_event(StreamEvent::Delta {
+                                                    text: "\n\n".to_owned(),
+                                                });
+                                                need_round_sep = false;
+                                            }
+                                            round_emitted_prose = true;
+                                            on_event(StreamEvent::Delta {
+                                                text: t.to_owned(),
+                                            });
+                                        }
+                                    }
+                                    Some("thinking_delta") => {
+                                        if let Some(t) = delta.get("thinking").and_then(Value::as_str)
+                                            && !t.is_empty()
+                                        {
+                                            on_event(StreamEvent::ThinkingDelta {
+                                                text: t.to_owned(),
+                                            });
+                                        }
+                                    }
+                                    Some("input_json_delta") => {
+                                        if let Some(pj) =
+                                            delta.get("partial_json").and_then(Value::as_str)
+                                        {
+                                            entry.input_json.push_str(pj);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some("message_stop") => {
+                            finished_early = true;
+                            return Err(AiError::Cancelled);
+                        }
+                        _ => {}
                     }
-                    Some("message_stop") => {
-                        finished_early = true;
-                        return Err(AiError::Cancelled);
-                    }
-                    _ => {}
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
 
-            let stream_res = crate::async_stream::post_json_stream_cancellable(
-                &url,
-                &headers,
-                &body,
-                Duration::from_secs(120),
-                Arc::clone(cancel),
-                |line| collector.feed_line(line, &mut handle_sse_event),
-            );
-            match stream_res {
-                Ok(_) => match collector.flush_trailing_sse(&mut handle_sse_event) {
-                    Ok(()) => {}
+                let stream_res = crate::async_stream::post_json_stream_cancellable(
+                    &url,
+                    &headers,
+                    &body,
+                    Duration::from_secs(120),
+                    Arc::clone(cancel),
+                    |line| collector.feed_line(line, &mut handle_sse_event),
+                );
+                match stream_res {
+                    Ok(_) => match collector.flush_trailing_sse(&mut handle_sse_event) {
+                        Ok(()) => {}
+                        Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                        Err(err) => return Err(map_async_stream_error("anthropic", err)),
+                    },
                     Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
                     Err(err) => return Err(map_async_stream_error("anthropic", err)),
-                },
-                Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
-                Err(err) => return Err(map_async_stream_error("anthropic", err)),
+                }
             }
 
             if collector.is_plain_json() {
@@ -2849,6 +2976,12 @@ impl AiClient {
                 let payload: Value = serde_json::from_str(&raw_json).map_err(|e| {
                     AiError::Http(format!("Anthropic response parse failed: {e}"))
                 })?;
+                if let Some(err_msg) = extract_stream_error_message(&payload, Some(&api_key)) {
+                    return Err(AiError::Provider {
+                        provider: "anthropic".to_owned(),
+                        message: err_msg,
+                    });
+                }
                 content_blocks = payload
                     .get("content")
                     .and_then(Value::as_array)
@@ -2862,9 +2995,18 @@ impl AiClient {
                                     text_out.push('\n');
                                 }
                                 text_out.push_str(t);
-                                on_event(StreamEvent::Delta {
-                                    text: t.to_owned(),
-                                });
+                                if !t.is_empty() {
+                                    if need_round_sep {
+                                        on_event(StreamEvent::Delta {
+                                            text: "\n\n".to_owned(),
+                                        });
+                                        need_round_sep = false;
+                                    }
+                                    round_emitted_prose = true;
+                                    on_event(StreamEvent::Delta {
+                                        text: t.to_owned(),
+                                    });
+                                }
                             }
                         }
                         Some("tool_use") => {
@@ -2879,7 +3021,7 @@ impl AiClient {
                                 .unwrap_or("")
                                 .to_owned();
                             let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                            tool_uses.push((id, name, input));
+                            tool_uses.push((id, name, Ok(input)));
                         }
                         _ => {}
                     }
@@ -2889,26 +3031,41 @@ impl AiClient {
                     if acc.kind == "text" {
                         content_blocks.push(json!({ "type": "text", "text": acc.text }));
                     } else if acc.kind == "tool_use" {
-                        let input = if !acc.input_json.trim().is_empty() {
-                            serde_json::from_str::<Value>(&acc.input_json)
-                                .unwrap_or_else(|_| json!({}))
-                        } else {
-                            acc.initial_input.unwrap_or_else(|| json!({}))
+                        let input_res: Result<Value, (String, String)> =
+                            if !acc.input_json.trim().is_empty() {
+                                serde_json::from_str::<Value>(&acc.input_json)
+                                    .map_err(|e| (acc.input_json.clone(), e.to_string()))
+                            } else {
+                                Ok(acc.initial_input.unwrap_or_else(|| json!({})))
+                            };
+                        let history_input = match &input_res {
+                            Ok(v) => v.clone(),
+                            Err(_) => json!({}),
                         };
                         content_blocks.push(json!({
                             "type": "tool_use",
                             "id": acc.id,
                             "name": acc.name,
-                            "input": input,
+                            "input": history_input,
                         }));
-                        tool_uses.push((acc.id, acc.name, input));
+                        tool_uses.push((acc.id, acc.name, input_res));
                     }
                 }
             }
 
+            if round_emitted_prose {
+                emitted_any_prose = true;
+            }
+            if !text_out.trim().is_empty() {
+                if !accumulated_text.is_empty() {
+                    accumulated_text.push_str("\n\n");
+                }
+                accumulated_text.push_str(&text_out);
+            }
+
             if tool_uses.is_empty() {
                 return Ok(ChatResponse {
-                    text: text_out,
+                    text: accumulated_text,
                     provider: ProviderKind::AnthropicApi,
                     model: settings.anthropic_model.clone(),
                     rounds: round,
@@ -2919,20 +3076,42 @@ impl AiClient {
 
             convo.push(json!({ "role": "assistant", "content": content_blocks }));
             let mut result_blocks = Vec::with_capacity(tool_uses.len());
-            for (id, name, input) in tool_uses {
+            for (id, name, input_res) in tool_uses {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(AiError::Cancelled);
                 }
                 on_event(StreamEvent::ToolStart { name: name.clone() });
-                let (content_str, is_error) =
-                    self.run_tool_and_record(&name, input, ctx, &mut traces, &mut last_scene);
-                let summary = traces
-                    .last()
-                    .map(|t| t.summary.clone())
-                    .unwrap_or_default();
+                let (content_str, is_error, summary) = match input_res {
+                    Ok(input) => {
+                        let (content_str, is_error) = self.run_tool_and_record(
+                            &name,
+                            input,
+                            ctx,
+                            &mut traces,
+                            &mut last_scene,
+                        );
+                        let summary = traces
+                            .last()
+                            .map(|t| t.summary.clone())
+                            .unwrap_or_default();
+                        (content_str, is_error, summary)
+                    }
+                    Err((raw_json, parse_err)) => {
+                        let err_msg =
+                            format!("invalid or truncated tool arguments JSON: {parse_err}");
+                        traces.push(ToolCallTrace {
+                            name: name.clone(),
+                            arguments: json!({ "raw": raw_json }),
+                            summary: err_msg.clone(),
+                            ok: false,
+                        });
+                        (json!({ "error": err_msg }).to_string(), true, err_msg)
+                    }
+                };
                 on_event(StreamEvent::ToolFinish {
                     name: name.clone(),
                     summary,
+                    ok: !is_error,
                 });
                 result_blocks.push(json!({
                     "type": "tool_result",
@@ -2997,6 +3176,8 @@ impl AiClient {
 
         let mut traces = Vec::new();
         let mut last_scene: Option<SceneGraph> = None;
+        let mut accumulated_text = String::new();
+        let mut emitted_any_prose = false;
 
         for round in 1..=max_rounds {
             if cancel.load(Ordering::Relaxed) {
@@ -3021,92 +3202,111 @@ impl AiClient {
             }
 
             let mut text_out = String::new();
+            let mut need_round_sep = emitted_any_prose;
+            let mut round_emitted_prose = false;
             let mut tool_map: BTreeMap<usize, AccToolCall> = BTreeMap::new();
             let mut collector = SseOrJsonCollector::new();
             let mut finished_early = false;
 
-            let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
-                let data = raw_data.trim();
-                if data.is_empty() {
-                    return Ok(());
-                }
-                if data == "[DONE]" {
-                    finished_early = true;
-                    return Err(AiError::Cancelled);
-                }
-                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-                    return Ok(());
-                };
-                let Some(delta) = chunk
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .and_then(|c| c.first())
-                    .and_then(|c| c.get("delta"))
-                else {
-                    return Ok(());
-                };
+            {
+                let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
+                    let data = raw_data.trim();
+                    if data.is_empty() {
+                        return Ok(());
+                    }
+                    if data == "[DONE]" {
+                        finished_early = true;
+                        return Err(AiError::Cancelled);
+                    }
+                    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                        return Ok(());
+                    };
+                    if let Some(err_msg) =
+                        extract_stream_error_message(&chunk, api_key.as_deref())
+                    {
+                        return Err(AiError::Provider {
+                            provider: "openai_compatible".to_owned(),
+                            message: err_msg,
+                        });
+                    }
+                    let Some(delta) = chunk
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .and_then(|c| c.first())
+                        .and_then(|c| c.get("delta"))
+                    else {
+                        return Ok(());
+                    };
 
-                if let Some(r) = delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning"))
-                    .and_then(Value::as_str)
-                    && !r.is_empty()
-                {
-                    on_event(StreamEvent::ThinkingDelta {
-                        text: r.to_owned(),
-                    });
-                }
+                    if let Some(r) = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !r.is_empty()
+                    {
+                        on_event(StreamEvent::ThinkingDelta {
+                            text: r.to_owned(),
+                        });
+                    }
 
-                if let Some(t) = delta.get("content").and_then(Value::as_str)
-                    && !t.is_empty()
-                {
-                    text_out.push_str(t);
-                    on_event(StreamEvent::Delta {
-                        text: t.to_owned(),
-                    });
-                }
-
-                if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tc_arr {
-                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let acc = tool_map.entry(idx).or_default();
-                        if let Some(id) = tc.get("id").and_then(Value::as_str)
-                            && !id.is_empty()
-                        {
-                            acc.id = id.to_owned();
+                    if let Some(t) = delta.get("content").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        text_out.push_str(t);
+                        if need_round_sep {
+                            on_event(StreamEvent::Delta {
+                                text: "\n\n".to_owned(),
+                            });
+                            need_round_sep = false;
                         }
-                        if let Some(func) = tc.get("function") {
-                            if let Some(name) = func.get("name").and_then(Value::as_str)
-                                && !name.is_empty()
-                                && name != acc.name
+                        round_emitted_prose = true;
+                        on_event(StreamEvent::Delta {
+                            text: t.to_owned(),
+                        });
+                    }
+
+                    if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tc_arr {
+                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let acc = tool_map.entry(idx).or_default();
+                            if let Some(id) = tc.get("id").and_then(Value::as_str)
+                                && !id.is_empty()
                             {
-                                acc.name.push_str(name);
+                                acc.id = id.to_owned();
                             }
-                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                                acc.arguments.push_str(args);
+                            if let Some(func) = tc.get("function") {
+                                if let Some(name) = func.get("name").and_then(Value::as_str)
+                                    && !name.is_empty()
+                                    && name != acc.name
+                                {
+                                    acc.name.push_str(name);
+                                }
+                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                    acc.arguments.push_str(args);
+                                }
                             }
                         }
                     }
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
 
-            let stream_res = crate::async_stream::post_json_stream_cancellable(
-                &url,
-                &headers,
-                &body,
-                stream_timeout,
-                Arc::clone(cancel),
-                |line| collector.feed_line(line, &mut handle_sse_event),
-            );
-            match stream_res {
-                Ok(_) => match collector.flush_trailing_sse(&mut handle_sse_event) {
-                    Ok(()) => {}
+                let stream_res = crate::async_stream::post_json_stream_cancellable(
+                    &url,
+                    &headers,
+                    &body,
+                    stream_timeout,
+                    Arc::clone(cancel),
+                    |line| collector.feed_line(line, &mut handle_sse_event),
+                );
+                match stream_res {
+                    Ok(_) => match collector.flush_trailing_sse(&mut handle_sse_event) {
+                        Ok(()) => {}
+                        Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
+                        Err(err) => return Err(map_async_stream_error("openai_compatible", err)),
+                    },
                     Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
                     Err(err) => return Err(map_async_stream_error("openai_compatible", err)),
-                },
-                Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
-                Err(err) => return Err(map_async_stream_error("openai_compatible", err)),
+                }
             }
 
             if collector.is_plain_json() {
@@ -3115,6 +3315,14 @@ impl AiClient {
                 let payload: Value = serde_json::from_str(&raw_json).map_err(|e| {
                     AiError::Http(format!("OpenAI response parse failed: {e}"))
                 })?;
+                if let Some(err_msg) =
+                    extract_stream_error_message(&payload, api_key.as_deref())
+                {
+                    return Err(AiError::Provider {
+                        provider: "openai_compatible".to_owned(),
+                        message: err_msg,
+                    });
+                }
                 if let Some(msg) = payload
                     .get("choices")
                     .and_then(Value::as_array)
@@ -3135,6 +3343,12 @@ impl AiClient {
                         && !t.is_empty()
                     {
                         text_out.push_str(t);
+                        if std::mem::take(&mut need_round_sep) {
+                            on_event(StreamEvent::Delta {
+                                text: "\n\n".to_owned(),
+                            });
+                        }
+                        round_emitted_prose = true;
                         on_event(StreamEvent::Delta {
                             text: t.to_owned(),
                         });
@@ -3163,9 +3377,19 @@ impl AiClient {
                 }
             }
 
+            if round_emitted_prose {
+                emitted_any_prose = true;
+            }
+            if !text_out.trim().is_empty() {
+                if !accumulated_text.is_empty() {
+                    accumulated_text.push_str("\n\n");
+                }
+                accumulated_text.push_str(&text_out);
+            }
+
             if tool_map.is_empty() {
                 return Ok(ChatResponse {
-                    text: text_out,
+                    text: accumulated_text,
                     provider: ProviderKind::OpenAiCompatibleApi,
                     model: settings.openai_model.clone(),
                     rounds: round,
@@ -3207,20 +3431,45 @@ impl AiClient {
                 } else {
                     acc.id
                 };
-                let args: Value =
-                    serde_json::from_str(&acc.arguments).unwrap_or_else(|_| json!({}));
+                let args_res: Result<Value, String> = if acc.arguments.trim().is_empty() {
+                    Ok(json!({}))
+                } else {
+                    serde_json::from_str(&acc.arguments).map_err(|e| e.to_string())
+                };
                 on_event(StreamEvent::ToolStart {
                     name: acc.name.clone(),
                 });
-                let (content_str, _) =
-                    self.run_tool_and_record(&acc.name, args, ctx, &mut traces, &mut last_scene);
-                let summary = traces
-                    .last()
-                    .map(|t| t.summary.clone())
-                    .unwrap_or_default();
+                let (content_str, is_error, summary) = match args_res {
+                    Ok(args) => {
+                        let (content_str, is_error) = self.run_tool_and_record(
+                            &acc.name,
+                            args,
+                            ctx,
+                            &mut traces,
+                            &mut last_scene,
+                        );
+                        let summary = traces
+                            .last()
+                            .map(|t| t.summary.clone())
+                            .unwrap_or_default();
+                        (content_str, is_error, summary)
+                    }
+                    Err(parse_err) => {
+                        let err_msg =
+                            format!("invalid or truncated tool arguments JSON: {parse_err}");
+                        traces.push(ToolCallTrace {
+                            name: acc.name.clone(),
+                            arguments: json!({ "raw": acc.arguments }),
+                            summary: err_msg.clone(),
+                            ok: false,
+                        });
+                        (json!({ "error": err_msg }).to_string(), true, err_msg)
+                    }
+                };
                 on_event(StreamEvent::ToolFinish {
                     name: acc.name,
                     summary,
+                    ok: !is_error,
                 });
                 convo.push(json!({
                     "role": "tool",
@@ -3286,6 +3535,8 @@ impl AiClient {
 
         let mut traces = Vec::new();
         let mut last_scene: Option<SceneGraph> = None;
+        let mut accumulated_text = String::new();
+        let mut emitted_any_prose = false;
 
         for round in 1..=max_rounds {
             if cancel.load(Ordering::Relaxed) {
@@ -3301,11 +3552,19 @@ impl AiClient {
             let headers = vec![("x-goog-api-key".to_owned(), api_key.clone())];
 
             let mut text_out = String::new();
+            let mut need_round_sep = emitted_any_prose;
+            let mut round_emitted_prose = false;
             let mut model_parts: Vec<Value> = Vec::new();
             let mut fn_calls: Vec<(String, Value)> = Vec::new();
             let mut collector = SseOrJsonCollector::new();
 
-            let mut consume_gemini_chunk = |chunk: &Value| {
+            let mut consume_gemini_chunk = |chunk: &Value| -> Result<(), AiError> {
+                if let Some(err_msg) = extract_stream_error_message(chunk, Some(&api_key)) {
+                    return Err(AiError::Provider {
+                        provider: "gemini".to_owned(),
+                        message: err_msg,
+                    });
+                }
                 let parts = chunk
                     .get("candidates")
                     .and_then(Value::as_array)
@@ -3326,6 +3585,13 @@ impl AiClient {
                             });
                         } else {
                             text_out.push_str(t);
+                            if need_round_sep {
+                                on_event(StreamEvent::Delta {
+                                    text: "\n\n".to_owned(),
+                                });
+                                need_round_sep = false;
+                            }
+                            round_emitted_prose = true;
                             on_event(StreamEvent::Delta {
                                 text: t.to_owned(),
                             });
@@ -3342,35 +3608,37 @@ impl AiClient {
                     }
                     model_parts.push(p);
                 }
-            };
-
-            let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
-                let data = raw_data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    return Ok(());
-                }
-                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-                    return Ok(());
-                };
-                consume_gemini_chunk(&chunk);
                 Ok(())
             };
 
-            let stream_res = crate::async_stream::post_json_stream_cancellable(
-                &url,
-                &headers,
-                &body,
-                Duration::from_secs(120),
-                Arc::clone(cancel),
-                |line| collector.feed_line(line, &mut handle_sse_event),
-            );
-            match stream_res {
-                Ok(_) => {
-                    if let Err(err) = collector.flush_trailing_sse(&mut handle_sse_event) {
-                        return Err(map_async_stream_error("gemini", err));
+            {
+                let mut handle_sse_event = |raw_data: &str| -> Result<(), AiError> {
+                    let data = raw_data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        return Ok(());
                     }
+                    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                        return Ok(());
+                    };
+                    consume_gemini_chunk(&chunk)
+                };
+
+                let stream_res = crate::async_stream::post_json_stream_cancellable(
+                    &url,
+                    &headers,
+                    &body,
+                    Duration::from_secs(120),
+                    Arc::clone(cancel),
+                    |line| collector.feed_line(line, &mut handle_sse_event),
+                );
+                match stream_res {
+                    Ok(_) => {
+                        if let Err(err) = collector.flush_trailing_sse(&mut handle_sse_event) {
+                            return Err(map_async_stream_error("gemini", err));
+                        }
+                    }
+                    Err(err) => return Err(map_async_stream_error("gemini", err)),
                 }
-                Err(err) => return Err(map_async_stream_error("gemini", err)),
             }
 
             if collector.is_plain_json() {
@@ -3381,16 +3649,27 @@ impl AiClient {
                 })?;
                 if let Some(arr) = payload.as_array() {
                     for chunk in arr {
-                        consume_gemini_chunk(chunk);
+                        consume_gemini_chunk(chunk)?;
                     }
                 } else {
-                    consume_gemini_chunk(&payload);
+                    consume_gemini_chunk(&payload)?;
                 }
+            }
+
+            drop(consume_gemini_chunk);
+            if round_emitted_prose {
+                emitted_any_prose = true;
+            }
+            if !text_out.trim().is_empty() {
+                if !accumulated_text.is_empty() {
+                    accumulated_text.push_str("\n\n");
+                }
+                accumulated_text.push_str(&text_out);
             }
 
             if fn_calls.is_empty() {
                 return Ok(ChatResponse {
-                    text: text_out,
+                    text: accumulated_text,
                     provider: ProviderKind::GeminiApi,
                     model: settings.gemini_model.clone(),
                     rounds: round,
@@ -3406,7 +3685,7 @@ impl AiClient {
                     return Err(AiError::Cancelled);
                 }
                 on_event(StreamEvent::ToolStart { name: name.clone() });
-                let (content_str, _) =
+                let (content_str, is_error) =
                     self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
                 let summary = traces
                     .last()
@@ -3415,6 +3694,7 @@ impl AiClient {
                 on_event(StreamEvent::ToolFinish {
                     name: name.clone(),
                     summary,
+                    ok: !is_error,
                 });
                 let result_val: Value = serde_json::from_str(&content_str)
                     .unwrap_or_else(|_| json!({ "output": content_str }));
@@ -3462,6 +3742,8 @@ impl AiClient {
 
         let mut traces = Vec::new();
         let mut last_scene: Option<SceneGraph> = None;
+        let mut accumulated_text = String::new();
+        let mut emitted_any_prose = false;
 
         for round in 1..=max_rounds {
             if cancel.load(Ordering::Relaxed) {
@@ -3474,6 +3756,8 @@ impl AiClient {
                 "tools": tools,
             });
             let mut text_out = String::new();
+            let mut need_round_sep = emitted_any_prose;
+            let mut round_emitted_prose = false;
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut finished_early = false;
 
@@ -3491,6 +3775,12 @@ impl AiClient {
                     let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
                         return Ok(());
                     };
+                    if let Some(err_msg) = extract_stream_error_message(&chunk, None) {
+                        return Err(AiError::Provider {
+                            provider: "ollama".to_owned(),
+                            message: err_msg,
+                        });
+                    }
                     if let Some(msg) = chunk.get("message") {
                         if let Some(th) = msg.get("thinking").and_then(Value::as_str)
                             && !th.is_empty()
@@ -3503,6 +3793,13 @@ impl AiClient {
                             && !t.is_empty()
                         {
                             text_out.push_str(t);
+                            if need_round_sep {
+                                on_event(StreamEvent::Delta {
+                                    text: "\n\n".to_owned(),
+                                });
+                                need_round_sep = false;
+                            }
+                            round_emitted_prose = true;
                             on_event(StreamEvent::Delta {
                                 text: t.to_owned(),
                             });
@@ -3532,9 +3829,19 @@ impl AiClient {
                 Err(err) => return Err(map_async_stream_error("ollama", err)),
             }
 
+            if round_emitted_prose {
+                emitted_any_prose = true;
+            }
+            if !text_out.trim().is_empty() {
+                if !accumulated_text.is_empty() {
+                    accumulated_text.push_str("\n\n");
+                }
+                accumulated_text.push_str(&text_out);
+            }
+
             if tool_calls.is_empty() {
                 return Ok(ChatResponse {
-                    text: text_out,
+                    text: accumulated_text,
                     provider: ProviderKind::OllamaLocal,
                     model: settings.ollama_model.clone(),
                     rounds: round,
@@ -3563,20 +3870,43 @@ impl AiClient {
                     .and_then(|f| f.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let args = match raw_args {
-                    Value::String(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
-                    other => other,
+                let args_res: Result<Value, (String, String)> = match raw_args {
+                    Value::String(s) if s.trim().is_empty() => Ok(json!({})),
+                    Value::String(s) => serde_json::from_str(&s).map_err(|e| (s, e.to_string())),
+                    other => Ok(other),
                 };
                 on_event(StreamEvent::ToolStart { name: name.clone() });
-                let (content_str, _) =
-                    self.run_tool_and_record(&name, args, ctx, &mut traces, &mut last_scene);
-                let summary = traces
-                    .last()
-                    .map(|t| t.summary.clone())
-                    .unwrap_or_default();
+                let (content_str, is_error, summary) = match args_res {
+                    Ok(args) => {
+                        let (content_str, is_error) = self.run_tool_and_record(
+                            &name,
+                            args,
+                            ctx,
+                            &mut traces,
+                            &mut last_scene,
+                        );
+                        let summary = traces
+                            .last()
+                            .map(|t| t.summary.clone())
+                            .unwrap_or_default();
+                        (content_str, is_error, summary)
+                    }
+                    Err((raw_json, parse_err)) => {
+                        let err_msg =
+                            format!("invalid or truncated tool arguments JSON: {parse_err}");
+                        traces.push(ToolCallTrace {
+                            name: name.clone(),
+                            arguments: json!({ "raw": raw_json }),
+                            summary: err_msg.clone(),
+                            ok: false,
+                        });
+                        (json!({ "error": err_msg }).to_string(), true, err_msg)
+                    }
+                };
                 on_event(StreamEvent::ToolFinish {
                     name: name.clone(),
                     summary,
+                    ok: !is_error,
                 });
                 convo.push(json!({
                     "role": "tool",
@@ -3617,6 +3947,8 @@ impl AiClient {
         let mut all_traces = Vec::new();
         let mut last_scene: Option<SceneGraph> = None;
         let mut prev_call_sig: Option<String> = None;
+        let mut accumulated_text = String::new();
+        let mut emitted_any_prose = false;
 
         for round in 1..=max_rounds {
             if cancel.load(Ordering::Relaxed) {
@@ -3628,6 +3960,9 @@ impl AiClient {
                 "messages": convo,
             });
             let mut raw_text = String::new();
+            let mut filter = ToolFenceStreamFilter::new();
+            let mut need_round_sep = emitted_any_prose;
+            let mut round_emitted_prose = false;
             let mut finished_early = false;
             let stream_res = crate::async_stream::post_json_stream_cancellable(
                 url,
@@ -3641,6 +3976,12 @@ impl AiClient {
                         return Ok(());
                     }
                     if let Ok(chunk) = serde_json::from_str::<Value>(trimmed) {
+                        if let Some(err_msg) = extract_stream_error_message(&chunk, None) {
+                            return Err(AiError::Provider {
+                                provider: "ollama".to_owned(),
+                                message: err_msg,
+                            });
+                        }
                         if let Some(th) = chunk
                             .get("message")
                             .and_then(|m| m.get("thinking"))
@@ -3658,9 +3999,18 @@ impl AiClient {
                             && !t.is_empty()
                         {
                             raw_text.push_str(t);
-                            on_event(StreamEvent::Delta {
-                                text: t.to_owned(),
-                            });
+                            for clean in filter.push(t) {
+                                if !clean.is_empty() {
+                                    if need_round_sep {
+                                        on_event(StreamEvent::Delta {
+                                            text: "\n\n".to_owned(),
+                                        });
+                                        need_round_sep = false;
+                                    }
+                                    round_emitted_prose = true;
+                                    on_event(StreamEvent::Delta { text: clean });
+                                }
+                            }
                         }
                         if chunk.get("done").and_then(Value::as_bool) == Some(true) {
                             finished_early = true;
@@ -3675,22 +4025,49 @@ impl AiClient {
                 Err(AiError::Cancelled) if finished_early && !cancel.load(Ordering::Acquire) => {}
                 Err(err) => return Err(map_async_stream_error("ollama", err)),
             }
+            if let Some(tail) = filter.finish()
+                && !tail.is_empty()
+            {
+                if need_round_sep {
+                    on_event(StreamEvent::Delta {
+                        text: "\n\n".to_owned(),
+                    });
+                }
+                round_emitted_prose = true;
+                on_event(StreamEvent::Delta { text: tail });
+            }
+            if round_emitted_prose {
+                emitted_any_prose = true;
+            }
 
             let outcome =
                 self.execute_cli_tool_blocks_with_events(&raw_text, ctx, &mut *on_event);
             if outcome.mutated_scene.is_some() {
                 last_scene = outcome.mutated_scene;
             }
+            if !outcome.visible_text.is_empty() {
+                if !accumulated_text.is_empty() {
+                    accumulated_text.push_str("\n\n");
+                }
+                accumulated_text.push_str(&outcome.visible_text);
+            }
             let call_sig = round_tool_signature(&outcome.traces);
+            let has_tool_error = outcome.outputs.iter().any(|(_, _, is_err)| *is_err)
+                || outcome.traces.iter().any(|t| !t.ok);
             all_traces.extend(outcome.traces);
 
             let has_read_tools = outcome
                 .outputs
                 .iter()
-                .any(|(name, _, _)| is_read_or_analysis_tool(name));
-            if !has_read_tools {
+                .any(|(name, _, _)| self.is_read_or_analysis_tool(name));
+            if !(has_read_tools || has_tool_error) {
+                let text = if !accumulated_text.is_empty() {
+                    accumulated_text
+                } else {
+                    outcome.text
+                };
                 return Ok(ChatResponse {
-                    text: outcome.text,
+                    text,
                     provider: ProviderKind::OllamaLocal,
                     model: settings.ollama_model.clone(),
                     rounds: round,
@@ -3699,8 +4076,13 @@ impl AiClient {
                 });
             }
             if round >= max_rounds || prev_call_sig.as_deref() == Some(call_sig.as_str()) {
+                let base_text = if !accumulated_text.is_empty() {
+                    accumulated_text
+                } else {
+                    outcome.text
+                };
                 return Ok(ChatResponse {
-                    text: append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
+                    text: self.append_tool_outputs_to_text(&base_text, &outcome.outputs),
                     provider: ProviderKind::OllamaLocal,
                     model: settings.ollama_model.clone(),
                     rounds: round,
@@ -3733,7 +4115,7 @@ impl AiClient {
         mut invoke_once: F,
     ) -> Result<ChatResponse, AiError>
     where
-        F: FnMut(&str, &mut E) -> Result<String, AiError>,
+        F: FnMut(&str, &mut dyn FnMut(StreamEvent)) -> Result<String, AiError>,
         E: FnMut(StreamEvent) + Send,
     {
         let mut convo: Vec<ChatMessage> = messages
@@ -3746,6 +4128,8 @@ impl AiClient {
         let mut all_traces = Vec::new();
         let mut last_scene: Option<SceneGraph> = None;
         let mut prev_call_sig: Option<String> = None;
+        let mut accumulated_text = String::new();
+        let mut emitted_any_prose = false;
 
         for round in 1..=max_rounds {
             if cancel.load(Ordering::Relaxed) {
@@ -3759,24 +4143,59 @@ impl AiClient {
                 },
             });
             let prompt = self.build_cli_prompt_with_context(&convo, ctx);
-            let raw_text = invoke_once(&prompt, on_event)?;
+            let mut need_round_sep = emitted_any_prose;
+            let mut round_emitted_prose = false;
+            let raw_text = {
+                let mut round_emit = |ev: StreamEvent| match ev {
+                    StreamEvent::Delta { text } => {
+                        if !text.is_empty() {
+                            if need_round_sep {
+                                on_event(StreamEvent::Delta {
+                                    text: "\n\n".to_owned(),
+                                });
+                                need_round_sep = false;
+                            }
+                            round_emitted_prose = true;
+                            on_event(StreamEvent::Delta { text });
+                        }
+                    }
+                    other => on_event(other),
+                };
+                invoke_once(&prompt, &mut round_emit)?
+            };
+            if round_emitted_prose {
+                emitted_any_prose = true;
+            }
 
             let outcome =
                 self.execute_cli_tool_blocks_with_events(&raw_text, ctx, &mut *on_event);
             if outcome.mutated_scene.is_some() {
                 last_scene = outcome.mutated_scene;
             }
+            if !outcome.visible_text.is_empty() {
+                if !accumulated_text.is_empty() {
+                    accumulated_text.push_str("\n\n");
+                }
+                accumulated_text.push_str(&outcome.visible_text);
+            }
             let call_sig = round_tool_signature(&outcome.traces);
+            let has_tool_error = outcome.outputs.iter().any(|(_, _, is_err)| *is_err)
+                || outcome.traces.iter().any(|t| !t.ok);
             all_traces.extend(outcome.traces);
 
             let has_read_tools = outcome
                 .outputs
                 .iter()
-                .any(|(name, _, _)| is_read_or_analysis_tool(name));
+                .any(|(name, _, _)| self.is_read_or_analysis_tool(name));
 
-            if !has_read_tools {
+            if !(has_read_tools || has_tool_error) {
+                let text = if !accumulated_text.is_empty() {
+                    accumulated_text
+                } else {
+                    outcome.text
+                };
                 return Ok(ChatResponse {
-                    text: outcome.text,
+                    text,
                     provider,
                     model: model_label.to_owned(),
                     rounds: round,
@@ -3786,8 +4205,13 @@ impl AiClient {
             }
 
             if round >= max_rounds || prev_call_sig.as_deref() == Some(call_sig.as_str()) {
+                let base_text = if !accumulated_text.is_empty() {
+                    accumulated_text
+                } else {
+                    outcome.text
+                };
                 return Ok(ChatResponse {
-                    text: append_tool_outputs_to_text(&outcome.text, &outcome.outputs),
+                    text: self.append_tool_outputs_to_text(&base_text, &outcome.outputs),
                     provider,
                     model: model_label.to_owned(),
                     rounds: round,
@@ -3835,7 +4259,7 @@ impl AiClient {
             let path_env = augmented_path_env();
             let work_dir = ensure_cli_working_dir()?;
 
-            let temp_mcp_guard = create_claude_mcp_config_file(settings)?;
+            let temp_mcp_guard = create_claude_mcp_config_file()?;
 
             let configured_model = normalize_cli_model(settings.claude_cli_model.as_deref())?;
             let reported_model = configured_model
@@ -3858,13 +4282,12 @@ impl AiClient {
                     // prose streams live without leaking tool JSON. Also stays 100% compatible
                     // with single-JSON `--output-format json` responses (e.g. mock CLIs).
                     let run_once = |model_arg: Option<&str>,
-                                    emit: &mut F|
+                                    emit: &mut dyn FnMut(StreamEvent)|
                      -> Result<(Output, Option<Value>, String, bool), AiError> {
                         let cmd = build_claude_cli_command(
                             &bin,
                             &path_env,
                             &work_dir,
-                            prompt,
                             model_arg,
                             &temp_mcp_guard,
                             true,
@@ -3877,7 +4300,7 @@ impl AiClient {
 
                         let output = run_command_streaming_with_cancel(
                             cmd,
-                            None,
+                            Some(prompt.as_bytes()),
                             CLI_SUBPROCESS_TIMEOUT,
                             "claude_cli",
                             cancel,
@@ -4097,6 +4520,7 @@ impl AiClient {
                     let mut last_emitted = String::new();
                     let mut last_reasoning_emitted = String::new();
                     let mut announced_reasoning = false;
+                    let mut filter = ToolFenceStreamFilter::new();
                     let output = run_command_streaming_with_cancel(
                         cmd,
                         Some(prompt.as_bytes()),
@@ -4136,18 +4560,29 @@ impl AiClient {
                             {
                                 if let Some(suffix) = t.strip_prefix(last_emitted.as_str()) {
                                     if !suffix.is_empty() {
-                                        emit(StreamEvent::Delta {
-                                            text: suffix.to_owned(),
-                                        });
+                                        for clean in filter.push(suffix) {
+                                            if !clean.is_empty() {
+                                                emit(StreamEvent::Delta { text: clean });
+                                            }
+                                        }
                                         last_emitted = t;
                                     }
                                 } else if !last_emitted.starts_with(t.as_str()) {
-                                    emit(StreamEvent::Delta { text: t.clone() });
+                                    for clean in filter.push(&t) {
+                                        if !clean.is_empty() {
+                                            emit(StreamEvent::Delta { text: clean });
+                                        }
+                                    }
                                     last_emitted = t;
                                 }
                             }
                         },
                     )?;
+                    if let Some(tail) = filter.finish()
+                        && !tail.is_empty()
+                    {
+                        emit(StreamEvent::Delta { text: tail });
+                    }
                     if !output.status.success() {
                         return Err(AiError::Provider {
                             provider: "codex_cli".to_owned(),
@@ -4215,13 +4650,15 @@ impl AiClient {
                         if let Some(ref model) = configured_model {
                             cmd.arg("--model").arg(model);
                         }
-                        cmd.args(["-p", prompt]);
+                        cmd.args(["-p", ""]);
                         let mut assembled = String::new();
                         let mut saw_json = false;
+                        let mut saw_delta_chunks = false;
                         let mut announced_thinking = false;
+                        let mut filter = ToolFenceStreamFilter::new();
                         let output = run_command_streaming_with_cancel(
                             cmd,
-                            None,
+                            Some(prompt.as_bytes()),
                             CLI_SUBPROCESS_TIMEOUT,
                             "gemini_cli",
                             cancel,
@@ -4236,20 +4673,45 @@ impl AiClient {
                                     }
                                     emit(StreamEvent::ThinkingDelta { text: th });
                                 }
+                                GeminiStreamChunk::DeltaText(t) => {
+                                    saw_json = true;
+                                    saw_delta_chunks = true;
+                                    assembled.push_str(&t);
+                                    for clean in filter.push(&t) {
+                                        if !clean.is_empty() {
+                                            emit(StreamEvent::Delta { text: clean });
+                                        }
+                                    }
+                                }
                                 GeminiStreamChunk::Text(t) => {
                                     saw_json = true;
-                                    assembled.push_str(&t);
-                                    emit(StreamEvent::Delta { text: t });
+                                    if !saw_delta_chunks {
+                                        assembled.push_str(&t);
+                                        for clean in filter.push(&t) {
+                                            if !clean.is_empty() {
+                                                emit(StreamEvent::Delta { text: clean });
+                                            }
+                                        }
+                                    }
                                 }
                                 GeminiStreamChunk::Plain(p) => {
                                     assembled.push_str(&p);
-                                    emit(StreamEvent::Delta { text: p });
+                                    for clean in filter.push(&p) {
+                                        if !clean.is_empty() {
+                                            emit(StreamEvent::Delta { text: clean });
+                                        }
+                                    }
                                 }
                                 GeminiStreamChunk::Ignore => {
                                     saw_json = true;
                                 }
                             },
                         )?;
+                        if let Some(tail) = filter.finish()
+                            && !tail.is_empty()
+                        {
+                            emit(StreamEvent::Delta { text: tail });
+                        }
                         Ok((output, assembled, saw_json))
                     };
 
@@ -4281,6 +4743,40 @@ impl AiClient {
                 },
             )
         }
+    }
+
+    fn is_read_or_analysis_tool(&self, name: &str) -> bool {
+        self.engine.tool_specs().iter().any(|spec| {
+            spec.name == name
+                && (spec.annotations.read_only_hint
+                    || matches!(
+                        spec.name.as_str(),
+                        "generate_dft_giao_deck" | "build_biopolymer_helm"
+                    ))
+        })
+    }
+
+    fn append_tool_outputs_to_text(
+        &self,
+        cleaned: &str,
+        outputs: &[(String, String, bool)],
+    ) -> String {
+        let mut out = cleaned.to_owned();
+        for (name, json_str, is_err) in outputs {
+            if !self.is_read_or_analysis_tool(name) && !*is_err {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            let pretty = serde_json::from_str::<Value>(json_str)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| json_str.clone());
+            let heading = if *is_err { "error" } else { "result" };
+            out.push_str(&format!("**{name} {heading}:**\n```json\n{pretty}\n```"));
+        }
+        out
     }
 
     fn run_tool_and_record(
@@ -4350,6 +4846,7 @@ fn tool_to_gemini(spec: ToolSpec) -> Value {
 
 struct CliToolBlockOutcome {
     text: String,
+    visible_text: String,
     traces: Vec<ToolCallTrace>,
     outputs: Vec<(String, String, bool)>,
     mutated_scene: Option<SceneGraph>,
@@ -4407,19 +4904,6 @@ impl Drop for TempMcpConfigFile {
     }
 }
 
-fn is_read_or_analysis_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "analyze_molecule"
-            | "lookup_reagent"
-            | "inspect_study"
-            | "validate_structure"
-            | "process_bruker_1d_nmr"
-            | "check_nmr_structure_consistency"
-            | "draft_experimental_section"
-    )
-}
-
 fn round_tool_signature(traces: &[ToolCallTrace]) -> String {
     traces
         .iter()
@@ -4437,24 +4921,6 @@ fn format_tool_results_followup(outputs: &[(String, String, bool)]) -> String {
         parts.push(format!("[{tag}: {name}]\n{json_str}"));
     }
     parts.join("\n\n")
-}
-
-fn append_tool_outputs_to_text(cleaned: &str, outputs: &[(String, String, bool)]) -> String {
-    let mut out = cleaned.to_owned();
-    for (name, json_str, _) in outputs {
-        if !is_read_or_analysis_tool(name) {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        let pretty = serde_json::from_str::<Value>(json_str)
-            .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            .unwrap_or_else(|| json_str.clone());
-        out.push_str(&format!("**{name} result:**\n```json\n{pretty}\n```"));
-    }
-    out
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -4489,23 +4955,11 @@ fn ensure_cli_working_dir() -> Result<PathBuf, AiError> {
 }
 
 #[cfg(not(target_os = "ios"))]
-fn create_claude_mcp_config_file(settings: &AiSettings) -> Result<TempMcpConfigFile, AiError> {
-    let cfg_json = match settings
-        .mcp_binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(mcp_bin) => json!({
-            "mcpServers": {
-                "bondsmith": {
-                    "command": mcp_bin,
-                    "args": []
-                }
-            }
-        }),
-        None => json!({ "mcpServers": {} }),
-    };
+fn create_claude_mcp_config_file() -> Result<TempMcpConfigFile, AiError> {
+    // For in-app `claude_cli` turns where BondSmith executes fenced `bondsmith_tool` blocks
+    // in-process, always isolate Claude CLI with an empty MCP server map so there is a single
+    // deterministic tool channel (no ambient or dual MCP execution).
+    let cfg_json = json!({ "mcpServers": {} });
     let bytes = serde_json::to_vec(&cfg_json)?;
     TempMcpConfigFile::create_private(&bytes)
 }
@@ -4551,14 +5005,12 @@ fn strip_bondsmith_tool_blocks(raw_text: &str) -> String {
 
 /// Incremental filter that streams prose deltas in real time while suppressing fenced
 /// ```` ```bondsmith_tool ```` blocks (even when fence markers span chunk boundaries).
-#[cfg(not(target_os = "ios"))]
 struct ToolFenceStreamFilter {
     in_tool_block: bool,
     pending_line: String,
     at_line_start: bool,
 }
 
-#[cfg(not(target_os = "ios"))]
 impl ToolFenceStreamFilter {
     fn new() -> Self {
         Self {
@@ -4592,7 +5044,7 @@ impl ToolFenceStreamFilter {
     }
 
     fn push(&mut self, chunk: &str) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut emitted = String::new();
         for ch in chunk.chars() {
             if ch == '\n' {
                 if self.in_tool_block {
@@ -4605,20 +5057,27 @@ impl ToolFenceStreamFilter {
                     self.pending_line.clear();
                 } else {
                     self.pending_line.push('\n');
-                    out.push(std::mem::take(&mut self.pending_line));
+                    emitted.push_str(&self.pending_line);
+                    self.pending_line.clear();
                 }
                 self.at_line_start = true;
             } else {
                 self.pending_line.push(ch);
                 if !self.in_tool_block
-                    && (!self.at_line_start || !Self::could_still_be_tool_fence_open(&self.pending_line))
+                    && (!self.at_line_start
+                        || !Self::could_still_be_tool_fence_open(&self.pending_line))
                 {
-                    out.push(std::mem::take(&mut self.pending_line));
+                    emitted.push_str(&self.pending_line);
+                    self.pending_line.clear();
                     self.at_line_start = false;
                 }
             }
         }
-        out
+        if emitted.is_empty() {
+            Vec::new()
+        } else {
+            vec![emitted]
+        }
     }
 
     fn finish(&mut self) -> Option<String> {
@@ -4641,7 +5100,6 @@ fn build_claude_cli_command(
     bin: &Path,
     path_env: &std::ffi::OsStr,
     work_dir: &Path,
-    prompt: &str,
     model_override: Option<&str>,
     temp_mcp_guard: &TempMcpConfigFile,
     stream_json: bool,
@@ -4649,7 +5107,6 @@ fn build_claude_cli_command(
     let mut cmd = Command::new(bin);
     cmd.current_dir(work_dir).env("PATH", path_env).args([
         "-p",
-        prompt,
         "--output-format",
         if stream_json { "stream-json" } else { "json" },
         "--no-session-persistence",
@@ -4851,6 +5308,73 @@ pub(crate) fn run_command_with_timeout(
     })
 }
 
+fn extract_stream_error_message(val: &Value, secret_key: Option<&str>) -> Option<String> {
+    let is_error_type = val.get("type").and_then(Value::as_str) == Some("error");
+    let err_field = val.get("error").filter(|v| !v.is_null());
+    if !is_error_type && err_field.is_none() {
+        return None;
+    }
+
+    let raw_msg = if let Some(err) = err_field {
+        if let Some(s) = err.as_str() {
+            s.trim().to_owned()
+        } else if let Some(obj) = err.as_object() {
+            let kind = obj
+                .get("type")
+                .or_else(|| obj.get("status"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    obj.get("code").and_then(|c| {
+                        c.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| c.as_i64().map(|n| n.to_string()))
+                    })
+                });
+            let msg = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (kind, msg) {
+                (Some(k), Some(m)) => format!("{k}: {m}"),
+                (None, Some(m)) => m.to_owned(),
+                _ => err.to_string(),
+            }
+        } else {
+            err.to_string()
+        }
+    } else {
+        val.get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| val.to_string())
+    };
+
+    let secrets: Vec<String> = secret_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| vec![k.to_owned()])
+        .unwrap_or_default();
+    let redacted = crate::async_stream::redact_secrets_in_text(&raw_msg, &secrets);
+    let redacted = crate::async_stream::scrub_common_credential_patterns(&redacted);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        Some("upstream provider stream error".to_owned())
+    } else if trimmed.chars().count() > 2048 {
+        let truncated: String = trimmed.chars().take(2048).collect();
+        Some(format!("{truncated}… [truncated]"))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 fn format_active_study_context(summary: &Value) -> String {
     let pretty =
         serde_json::to_string_pretty(summary).unwrap_or_else(|_| summary.to_string());
@@ -4866,7 +5390,13 @@ fn append_live_context_prompts(
         parts.push(VISION_SCENE_GUIDANCE.to_owned());
     }
     if let Some(ref summary) = ctx.active_study_summary {
-        parts.push(format_active_study_context(summary));
+        if ctx.privacy_tier.redacts_paths() {
+            let mut redacted = summary.clone();
+            crate::tools::redact_active_study_host_paths(&mut redacted);
+            parts.push(format_active_study_context(&redacted));
+        } else {
+            parts.push(format_active_study_context(summary));
+        }
     }
     if let Some(topo) = ctx.resolved_atom_topology() {
         parts.push(format!("[Live Canvas Atom Topology]\n{topo}"));
@@ -5314,11 +5844,12 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                         models: Vec::new(),
                     };
                 };
+                let path_env = augmented_path_env();
                 let mut cmd = Command::new(&bin);
                 if let Ok(work_dir) = ensure_cli_working_dir() {
                     cmd.current_dir(work_dir);
                 }
-                cmd.env("PATH", augmented_path_env()).arg("--version");
+                cmd.env("PATH", &path_env).arg("--version");
                 match run_command_with_timeout(cmd, None, Duration::from_secs(5), provider_tag) {
                     Ok(out) if out.status.success() => {
                         let combined = format!(
@@ -5331,6 +5862,21 @@ pub fn test_connection(settings: &AiSettings) -> ConnectionTestResult {
                             .map(str::trim)
                             .find(|l| !l.is_empty())
                             .map(ToOwned::to_owned);
+                        let (auth_status, _) =
+                            probe_cli_auth_status(settings.active_provider, &bin, &path_env);
+                        if auth_status == ProviderAuthStatus::SignedOut {
+                            return ConnectionTestResult {
+                                ok: false,
+                                latency_ms: elapsed_ms(started),
+                                summary: format!(
+                                    "{} is installed ({}) but not signed in",
+                                    settings.active_provider.display_name(),
+                                    ver.as_deref().unwrap_or("version unknown")
+                                ),
+                                detected_version: ver,
+                                models: Vec::new(),
+                            };
+                        }
                         let models = list_models(settings).unwrap_or_default();
                         ConnectionTestResult {
                             ok: true,
@@ -6511,6 +7057,7 @@ pub(crate) fn extract_codex_jsonl_reasoning(line: &str) -> Option<String> {
 #[cfg(not(target_os = "ios"))]
 enum GeminiStreamChunk {
     Thinking(String),
+    DeltaText(String),
     Text(String),
     Plain(String),
     Ignore,
@@ -6568,12 +7115,14 @@ fn parse_gemini_stream_line(line: &str) -> GeminiStreamChunk {
                     .unwrap_or("");
                 if text.is_empty() {
                     GeminiStreamChunk::Ignore
+                } else if v.get("delta").and_then(Value::as_bool) == Some(true) {
+                    GeminiStreamChunk::DeltaText(text.to_owned())
                 } else {
                     GeminiStreamChunk::Text(text.to_owned())
                 }
             }
         }
-        "delta" | "content" | "text" => {
+        "delta" => {
             let text = v
                 .get("content")
                 .or_else(|| v.get("text"))
@@ -6582,6 +7131,21 @@ fn parse_gemini_stream_line(line: &str) -> GeminiStreamChunk {
                 .unwrap_or("");
             if text.is_empty() {
                 GeminiStreamChunk::Ignore
+            } else {
+                GeminiStreamChunk::DeltaText(text.to_owned())
+            }
+        }
+        "content" | "text" => {
+            let text = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("delta"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.is_empty() {
+                GeminiStreamChunk::Ignore
+            } else if v.get("delta").and_then(Value::as_bool) == Some(true) {
+                GeminiStreamChunk::DeltaText(text.to_owned())
             } else {
                 GeminiStreamChunk::Text(text.to_owned())
             }
@@ -6921,5 +7485,702 @@ mod tests {
             latency < Duration::from_millis(50),
             "CLI streaming cancellation latency was {latency:?}, exceeding < 50 ms budget"
         );
+    }
+
+    #[test]
+    fn fix3_is_read_or_analysis_tool_derived_from_tool_specs() {
+        let client = AiClient::new();
+        let specs = client.engine.tool_specs();
+        let read_only_count = specs
+            .iter()
+            .filter(|s| s.annotations.read_only_hint)
+            .count();
+        assert!(
+            read_only_count >= 20,
+            "expected >= 20 read-only tools in ToolEngine, found {read_only_count}"
+        );
+        for spec in &specs {
+            let expected = spec.annotations.read_only_hint
+                || matches!(
+                    spec.name.as_str(),
+                    "generate_dft_giao_deck" | "build_biopolymer_helm"
+                );
+            assert_eq!(
+                client.is_read_or_analysis_tool(&spec.name),
+                expected,
+                "is_read_or_analysis_tool mismatch for {}",
+                spec.name
+            );
+        }
+        // Previously dropped read-only analysis tools must now return true
+        assert!(client.is_read_or_analysis_tool("calculate_stoichiometry"));
+        assert!(client.is_read_or_analysis_tool("predict_nmr_shifts"));
+        assert!(client.is_read_or_analysis_tool("generate_dft_giao_deck"));
+        // Mutating tools must return false
+        assert!(!client.is_read_or_analysis_tool("add_molecule_to_canvas"));
+        assert!(!client.is_read_or_analysis_tool("build_reaction_scheme"));
+    }
+
+    #[test]
+    fn fix3_dispatch_cli_tool_payload_flexible_envelopes_jsonl_and_parse_errors() {
+        let client = AiClient::new();
+        let mut ctx = ToolContext::new();
+        let mut traces = Vec::new();
+        let mut outputs = Vec::new();
+        let mut last_scene = None;
+        let mut events = Vec::new();
+
+        // Multi-object JSONL with `"args"`, `"parameters"`, and flat sibling keys
+        let payload = concat!(
+            r#"{"name":"lookup_reagent","args":{"query":"HATU"}}"#,
+            "\n",
+            r#"{"name":"lookup_reagent","parameters":{"query":"K2CO3"}}"#,
+            "\n",
+            r#"{"name":"lookup_reagent","query":"DMAP"}"#,
+        );
+        client.dispatch_cli_tool_payload(
+            payload,
+            &mut ctx,
+            &mut traces,
+            &mut outputs,
+            &mut last_scene,
+            &mut |ev| events.push(ev),
+        );
+        assert_eq!(traces.len(), 3, "expected 3 JSONL tool calls: {traces:?}");
+        assert!(traces.iter().all(|t| t.ok));
+        assert_eq!(outputs.len(), 3);
+        assert!(outputs.iter().all(|(_, _, is_err)| !is_err));
+        let finishes: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolFinish { ok, .. } => Some(*ok),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finishes, vec![true, true, true]);
+
+        // Malformed JSON pushes parse error into `outputs` with `is_err = true`
+        let mut bad_traces = Vec::new();
+        let mut bad_outputs = Vec::new();
+        client.dispatch_cli_tool_payload(
+            r#"{"name":"lookup_reagent","args":{"query":"HATU""#,
+            &mut ctx,
+            &mut bad_traces,
+            &mut bad_outputs,
+            &mut last_scene,
+            &mut |_| {},
+        );
+        assert_eq!(bad_traces.len(), 1);
+        assert!(!bad_traces[0].ok);
+        assert_eq!(bad_outputs.len(), 1);
+        assert_eq!(bad_outputs[0].0, "bondsmith_tool");
+        assert!(bad_outputs[0].2, "parse error output must have is_err = true");
+        assert!(bad_outputs[0].1.contains("invalid bondsmith_tool JSON"));
+
+        // Failing tool call emits StreamEvent::ToolFinish { ok: false }
+        let mut err_events = Vec::new();
+        let mut err_traces = Vec::new();
+        let mut err_outputs = Vec::new();
+        client.dispatch_cli_tool_payload(
+            r#"{"name":"nonexistent_tool_xyz","args":{}}"#,
+            &mut ctx,
+            &mut err_traces,
+            &mut err_outputs,
+            &mut last_scene,
+            &mut |ev| err_events.push(ev),
+        );
+        assert!(err_events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolFinish { name, ok: false, .. } if name == "nonexistent_tool_xyz"
+        )));
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn fix3_claude_mcp_config_and_command_flags_stdin_only() {
+        let guard = create_claude_mcp_config_file().expect("temp mcp config");
+        let raw = fs::read_to_string(guard.path()).expect("read mcp config");
+        let val: Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(val, json!({ "mcpServers": {} }));
+
+        let cmd = build_claude_cli_command(
+            Path::new("/usr/bin/claude"),
+            std::ffi::OsStr::new("/usr/bin"),
+            Path::new("/tmp"),
+            Some("sonnet"),
+            &guard,
+            true,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let p_pos = args.iter().position(|a| a == "-p").expect("must pass -p");
+        assert_eq!(
+            args.get(p_pos + 1).map(String::as_str),
+            Some("--output-format"),
+            "Claude CLI `-p` must NOT carry inline prompt text on argv: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(args.iter().any(|a| a == "--mcp-config"));
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn fix3_parse_gemini_stream_line_distinguishes_delta_and_aggregate() {
+        assert!(matches!(
+            parse_gemini_stream_line(
+                r#"{"type":"message","role":"assistant","content":"Hello ","delta":true}"#
+            ),
+            GeminiStreamChunk::DeltaText(ref s) if s == "Hello "
+        ));
+        assert!(matches!(
+            parse_gemini_stream_line(
+                r#"{"type":"message","role":"assistant","content":"Hello world"}"#
+            ),
+            GeminiStreamChunk::Text(ref s) if s == "Hello world"
+        ));
+        assert!(matches!(
+            parse_gemini_stream_line(r#"{"type":"delta","content":"world"}"#),
+            GeminiStreamChunk::DeltaText(ref s) if s == "world"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix3_probe_cli_auth_status_timeout_returns_unknown_not_signed_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "bondsmith-probe-timeout-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let slow_bin = dir.join("slow-claude");
+        fs::write(&slow_bin, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (status, hint) =
+            probe_cli_auth_status(ProviderKind::ClaudeCli, &slow_bin, &augmented_path_env());
+        assert_eq!(
+            status,
+            ProviderAuthStatus::Unknown,
+            "timed-out CLI auth probe must return Unknown, never SignedOut"
+        );
+        assert!(hint.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    static BH5_PROVIDER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn bh5_p1_1_is_read_or_analysis_tool_covers_all_22_tools_and_keeps_28_specs() {
+        let client = AiClient::new();
+        let specs = client.engine.tool_specs();
+        assert_eq!(specs.len(), 28, "ToolEngine::tool_specs().len() MUST remain 28");
+
+        let read_or_analysis: Vec<&str> = specs
+            .iter()
+            .filter(|s| client.is_read_or_analysis_tool(&s.name))
+            .map(|s| s.name.as_str())
+            .collect();
+        let expected_count = specs
+            .iter()
+            .filter(|s| {
+                s.annotations.read_only_hint
+                    || matches!(
+                        s.name.as_str(),
+                        "generate_dft_giao_deck" | "build_biopolymer_helm"
+                    )
+            })
+            .count();
+        assert_eq!(expected_count, 23);
+        assert_eq!(
+            read_or_analysis.len(),
+            expected_count,
+            "expected all {expected_count} read/analysis tools, got {}: {read_or_analysis:?}",
+            read_or_analysis.len()
+        );
+        assert!(client.is_read_or_analysis_tool("generate_dft_giao_deck"));
+        assert!(client.is_read_or_analysis_tool("build_biopolymer_helm"));
+        assert!(client.is_read_or_analysis_tool("resolve_name_or_cas"));
+        assert!(client.is_read_or_analysis_tool("compute_medchem_descriptors"));
+        assert!(!client.is_read_or_analysis_tool("add_molecule_to_canvas"));
+        assert!(!client.is_read_or_analysis_tool("build_reaction_scheme"));
+    }
+
+    #[test]
+    fn bh5_p0_4_inspect_study_and_live_context_prompt_redact_host_paths() {
+        let client = AiClient::new();
+        let raw_study = json!({
+            "document_path": "/Users/alice/secret_project/synthesis_2026.chemz",
+            "nmr_experiment": {
+                "nucleus": "1H",
+                "folder": "/Users/alice/nmr_archive/exp_10"
+            },
+            "compounds": [{ "id": "c1", "label": "1a" }]
+        });
+
+        for tier in [
+            crate::tools::PrivacyTier::SummaryOnly,
+            crate::tools::PrivacyTier::StrictOffline,
+        ] {
+            let mut ctx = ToolContext::new().with_privacy_tier(tier);
+            ctx.active_study_summary = Some(raw_study.clone());
+
+            let out = client
+                .engine
+                .execute("inspect_study", json!({}), &mut ctx)
+                .expect("inspect_study");
+            assert_eq!(out.result["document_path"], "synthesis_2026.chemz");
+            assert_eq!(out.result["nmr_experiment"]["folder"], "exp_10");
+            let serialized = out.result.to_string();
+            assert!(
+                !serialized.contains("/Users/alice"),
+                "inspect_study leaked host path under {tier:?}: {serialized}"
+            );
+
+            let prompt = client.build_cli_prompt_with_context(
+                &[ChatMessage {
+                    role: ChatRole::User,
+                    content: "Inspect active study".to_owned(),
+                }],
+                &ctx,
+            );
+            assert!(prompt.contains("synthesis_2026.chemz"));
+            assert!(prompt.contains("exp_10"));
+            assert!(
+                !prompt.contains("/Users/alice"),
+                "append_live_context_prompts leaked host path under {tier:?}"
+            );
+        }
+
+        // OpenLocalDefault preserves full paths.
+        let mut open_ctx =
+            ToolContext::new().with_privacy_tier(crate::tools::PrivacyTier::OpenLocalDefault);
+        open_ctx.active_study_summary = Some(raw_study);
+        let open_out = client
+            .engine
+            .execute("inspect_study", json!({}), &mut open_ctx)
+            .expect("inspect_study open");
+        assert_eq!(
+            open_out.result["document_path"],
+            "/Users/alice/secret_project/synthesis_2026.chemz"
+        );
+    }
+
+    #[allow(unsafe_code)]
+    #[test]
+    fn bh5_p0_3_zero_egress_env_enables_strict_offline_and_blocks_remote_ollama_probe() {
+        let _lock = BH5_PROVIDER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct EnvRestore(Option<String>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(ref prev) = self.0 {
+                        std::env::set_var("BONDSMITH_ZERO_EGRESS", prev);
+                    } else {
+                        std::env::remove_var("BONDSMITH_ZERO_EGRESS");
+                    }
+                }
+            }
+        }
+        let _restore = EnvRestore(std::env::var("BONDSMITH_ZERO_EGRESS").ok());
+
+        for val in ["1", "true", "yes", "on"] {
+            unsafe {
+                std::env::set_var("BONDSMITH_ZERO_EGRESS", val);
+            }
+            assert!(
+                crate::tools::is_strict_offline(None),
+                "BONDSMITH_ZERO_EGRESS={val} must activate strict offline mode"
+            );
+        }
+
+        // Non-loopback Ollama URL must be blocked by enforce_privacy_egress in detect_available_providers.
+        unsafe {
+            std::env::set_var("BONDSMITH_ZERO_EGRESS", "1");
+        }
+        let cfg = AiSettings {
+            ollama_base_url: "https://remote-ollama.example.invalid:11434".to_owned(),
+            ..AiSettings::default()
+        };
+        let detected = detect_available_providers(Some(&cfg));
+        let ollama = detected
+            .into_iter()
+            .find(|p| p.kind == ProviderKind::OllamaLocal)
+            .expect("OllamaLocal entry present");
+        assert!(!ollama.available);
+        assert_eq!(ollama.auth_status, ProviderAuthStatus::LocalStopped);
+        assert!(
+            ollama.detail.contains("STRICT_OFFLINE_BLOCKED"),
+            "expected STRICT_OFFLINE_BLOCKED detail, got: {}",
+            ollama.detail
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bh5_p1_2_claude_and_gemini_cli_pipe_prompt_via_stdin_not_argv() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _lock = BH5_PROVIDER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!(
+            "bondsmith-bh5-p1-2-stdin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let claude_argv = dir.join("claude-argv.txt");
+        let claude_stdin = dir.join("claude-stdin.txt");
+        let mock_claude = dir.join("mock-claude");
+        fs::write(
+            &mock_claude,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\ncat > \"{}\"\nprintf '%s\\n' '{{\"result\":\"claude-stdin-ok\"}}'\n",
+                claude_argv.display(),
+                claude_stdin.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gemini_argv = dir.join("gemini-argv.txt");
+        let gemini_stdin = dir.join("gemini-stdin.txt");
+        let mock_gemini = dir.join("mock-gemini");
+        fs::write(
+            &mock_gemini,
+            format!(
+                "#!/bin/sh\nprintf '<%s>\\n' \"$@\" > \"{}\"\ncat > \"{}\"\nprintf '%s\\n' 'gemini-stdin-ok'\n",
+                gemini_argv.display(),
+                gemini_stdin.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_gemini, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let large_marker = format!("LARGE_PROMPT_MARKER_{}", "Z".repeat(40_000));
+        let client = AiClient::new();
+        let mut ctx = ToolContext::new();
+        let msgs = vec![ChatMessage {
+            role: ChatRole::User,
+            content: large_marker.clone(),
+        }];
+
+        let r_claude = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::ClaudeCli,
+                    claude_cli_path: Some(mock_claude.to_string_lossy().into_owned()),
+                    ..AiSettings::default()
+                },
+                &msgs,
+                &mut ctx,
+            )
+            .expect("claude_cli stdin chat");
+        assert_eq!(r_claude.text, "claude-stdin-ok");
+        assert!(!fs::read_to_string(&claude_argv).unwrap().contains("LARGE_PROMPT_MARKER_"));
+        assert!(fs::read_to_string(&claude_stdin).unwrap().contains(&large_marker));
+
+        let r_gemini = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::GeminiCli,
+                    gemini_cli_path: Some(mock_gemini.to_string_lossy().into_owned()),
+                    ..AiSettings::default()
+                },
+                &msgs,
+                &mut ctx,
+            )
+            .expect("gemini_cli stdin chat");
+        assert_eq!(r_gemini.text, "gemini-stdin-ok");
+        let g_args = fs::read_to_string(&gemini_argv).unwrap();
+        assert!(!g_args.contains("LARGE_PROMPT_MARKER_"));
+        assert!(g_args.contains("<-p>\n<>"), "expected `-p \"\"` in gemini args: {g_args}");
+        assert!(fs::read_to_string(&gemini_stdin).unwrap().contains(&large_marker));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_single_http_response(response_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 8192];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(&response_bytes);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn bh5_p1_3_all_four_streaming_clients_abort_on_in_stream_error_and_redact_secrets() {
+        let _lock = BH5_PROVIDER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let client = AiClient::new();
+        let msg = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "Hello".to_owned(),
+        }];
+
+        // 1. Anthropic SSE `type: "error"`
+        let ant_body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded key sk-ant-secret1234567890\"}}\n\n";
+        let ant_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ant_body.len(),
+            ant_body
+        );
+        let (ant_url, ant_h) = spawn_single_http_response(ant_http.into_bytes());
+        let mut ctx = ToolContext::new();
+        let err = client
+            .chat_stream(
+                &AiSettings {
+                    active_provider: ProviderKind::AnthropicApi,
+                    anthropic_api_key: Some(crate::config::SecretString::new(
+                        "sk-ant-secret1234567890",
+                    )),
+                    anthropic_base_url: Some(ant_url),
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect_err("Anthropic in-stream error must return Err");
+        let _ = ant_h.join();
+        match err {
+            AiError::Provider { provider, message } => {
+                assert_eq!(provider, "anthropic");
+                assert!(message.contains("overloaded_error"), "got: {message}");
+                assert!(!message.contains("sk-ant-secret1234567890"), "secret leaked: {message}");
+            }
+            other => panic!("expected Provider error, got: {other:?}"),
+        }
+
+        // 2. OpenAI-compatible SSE `chunk.error`
+        let oai_body = "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Limit hit for sk-proj-secret9876543210\"}}\n\n";
+        let oai_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oai_body.len(),
+            oai_body
+        );
+        let (oai_url, oai_h) = spawn_single_http_response(oai_http.into_bytes());
+        let err = client
+            .chat_stream(
+                &AiSettings {
+                    active_provider: ProviderKind::OpenAiCompatibleApi,
+                    openai_api_key: Some(crate::config::SecretString::new(
+                        "sk-proj-secret9876543210",
+                    )),
+                    openai_base_url: oai_url,
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect_err("OpenAI in-stream error must return Err");
+        let _ = oai_h.join();
+        match err {
+            AiError::Provider { provider, message } => {
+                assert_eq!(provider, "openai_compatible");
+                assert!(message.contains("rate_limit_exceeded"), "got: {message}");
+                assert!(!message.contains("sk-proj-secret9876543210"), "secret leaked: {message}");
+            }
+            other => panic!("expected Provider error, got: {other:?}"),
+        }
+
+        // 3. Gemini SSE `chunk.error`
+        let gem_body = "data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Quota exhausted AIzaSySecretKey1234567890\"}}\n\n";
+        let gem_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            gem_body.len(),
+            gem_body
+        );
+        let (gem_url, gem_h) = spawn_single_http_response(gem_http.into_bytes());
+        let err = client
+            .chat_stream(
+                &AiSettings {
+                    active_provider: ProviderKind::GeminiApi,
+                    gemini_api_key: Some(crate::config::SecretString::new(
+                        "AIzaSySecretKey1234567890",
+                    )),
+                    gemini_base_url: Some(gem_url),
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect_err("Gemini in-stream error must return Err");
+        let _ = gem_h.join();
+        match err {
+            AiError::Provider { provider, message } => {
+                assert_eq!(provider, "gemini");
+                assert!(message.contains("RESOURCE_EXHAUSTED"), "got: {message}");
+                assert!(
+                    !message.contains("AIzaSySecretKey1234567890"),
+                    "secret leaked: {message}"
+                );
+            }
+            other => panic!("expected Provider error, got: {other:?}"),
+        }
+
+        // 4. Ollama NDJSON `chunk.error`
+        let oll_body = "{\"error\":\"model 'missing:latest' not found\"}\n";
+        let oll_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oll_body.len(),
+            oll_body
+        );
+        let (oll_url, oll_h) = spawn_single_http_response(oll_http.into_bytes());
+        let err = client
+            .chat_stream(
+                &AiSettings {
+                    active_provider: ProviderKind::OllamaLocal,
+                    ollama_base_url: oll_url,
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+                Arc::new(AtomicBool::new(false)),
+                |_| {},
+            )
+            .expect_err("Ollama in-stream error must return Err");
+        let _ = oll_h.join();
+        match err {
+            AiError::Provider { provider, message } => {
+                assert_eq!(provider, "ollama");
+                assert!(message.contains("missing:latest"), "got: {message}");
+            }
+            other => panic!("expected Provider error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bh5_p2_1_non_streaming_openai_and_ollama_reject_malformed_tool_args_without_executing() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        let _lock = BH5_PROVIDER_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        fn spawn_two_round_mock(r1_body: String, r2_body: String) -> (String, thread::JoinHandle<Vec<String>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let mut seen = Vec::new();
+                for body in [r1_body, r2_body] {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 32768];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+                seen
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        let client = AiClient::new();
+        let msg = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "Add ethanol".to_owned(),
+        }];
+
+        // OpenAI non-streaming malformed JSON arguments
+        let oai_r1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_bad",
+                        "type": "function",
+                        "function": { "name": "add_molecule_to_canvas", "arguments": "{\"smiles\": \"CCO" }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let oai_r2 = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "Saw malformed args error." } }]
+        })
+        .to_string();
+        let (oai_url, oai_h) = spawn_two_round_mock(oai_r1, oai_r2);
+        let mut ctx = ToolContext::new();
+        let resp = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::OpenAiCompatibleApi,
+                    openai_base_url: oai_url,
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx,
+            )
+            .expect("openai chat recovers after malformed tool args");
+        let oai_reqs = oai_h.join().unwrap();
+        assert_eq!(resp.tool_calls_made.len(), 1);
+        assert!(!resp.tool_calls_made[0].ok);
+        assert!(resp.mutated_scene.is_none(), "malformed args must not execute tool");
+        assert!(oai_reqs[1].contains("invalid or truncated tool arguments JSON"));
+
+        // Ollama non-streaming malformed JSON arguments
+        let oll_r1 = json!({
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": { "name": "add_molecule_to_canvas", "arguments": "{bad json" }
+                }]
+            }
+        })
+        .to_string();
+        let oll_r2 = json!({
+            "message": { "role": "assistant", "content": "Recovered from error." }
+        })
+        .to_string();
+        let (oll_url, oll_h) = spawn_two_round_mock(oll_r1, oll_r2);
+        let mut ctx2 = ToolContext::new();
+        let resp2 = client
+            .chat(
+                &AiSettings {
+                    active_provider: ProviderKind::OllamaLocal,
+                    ollama_base_url: oll_url,
+                    ..AiSettings::default()
+                },
+                &msg,
+                &mut ctx2,
+            )
+            .expect("ollama chat recovers after malformed tool args");
+        let oll_reqs = oll_h.join().unwrap();
+        assert_eq!(resp2.tool_calls_made.len(), 1);
+        assert!(!resp2.tool_calls_made[0].ok);
+        assert!(resp2.mutated_scene.is_none(), "malformed args must not execute tool");
+        assert!(oll_reqs[1].contains("invalid or truncated tool arguments JSON"));
     }
 }

@@ -94,7 +94,7 @@ console.log(`chrome: ${chrome.version.product}`);
 const allErrors = [];
 const allUnmocked = new Set();
 // Commands that only read state; anything else logged during a canvas gesture counts as a mutation.
-const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|draw_validate_structure|scheme_list_templates|drag_phase_frame|ai_detect_providers|ai_list_models|ai_update_selection|mcp_get_hub_info|app_check_update|document_is_dirty|app_consume_pending_open_paths|spectra_get_multiplets|assign_list_links|chem_structure_to_name|chem_compute_descriptors|chem_simulate_isotope|chem_compute_stoichiometry|chem_search_names|chem_resolve_name|chem_list_templates|chem_generate_conformer_3d|nmr_predict_shifts|nmr_auto_assign|plugin:event\|.*)$/;
+const READ_ONLY = /^(get_runtime_status|list_dev_bmrb_fixtures|study_state|draw_get_scene_binary|draw_get_scene_json|draw_preview_edit|draw_refresh_properties|draw_validate_structure|scheme_list_templates|drag_phase_frame|ai_detect_providers|ai_list_models|ai_update_selection|mcp_get_hub_info|app_check_update|document_is_dirty|app_consume_pending_open_paths|spectra_get_multiplets|assign_list_links|chem_structure_to_name|chem_compute_descriptors|chem_simulate_isotope|chem_compute_stoichiometry|chem_search_names|chem_resolve_name|chem_list_templates|chem_generate_conformer_3d|nmr_predict_shifts|nmr_auto_assign|lookup_get_status|lookup_reaction_precedents|lookup_compound_novelty|lookup_reference_nmr|lookup_blur_reaction_preview|plugin:event\|.*)$/;
 let page;
 
 async function createAppPage({ clearStorage = true, extraInit = '', isolated = false, settleMs = 150 } = {}) {

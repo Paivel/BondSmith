@@ -269,6 +269,12 @@ impl IsolatedShardManager {
         self.privacy_mode
     }
 
+    /// Update the active [`LookupPrivacyMode`] in place without reopening shards or dropping
+    /// any attached BYOC catalog.
+    pub fn set_privacy_mode(&mut self, mode: LookupPrivacyMode) {
+        self.privacy_mode = mode;
+    }
+
     pub fn audit_meta(&self) -> &[ShardAuditMeta] {
         &self.audit_meta
     }

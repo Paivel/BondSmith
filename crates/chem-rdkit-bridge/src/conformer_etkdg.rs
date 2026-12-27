@@ -222,11 +222,33 @@ pub fn parse_native_conformer_json(
     smiles: &str,
     json: &str,
 ) -> Result<ConformerEnsemble, BridgeError> {
-    let mut payload: NativeEnsemblePayload = serde_json::from_str(json)?;
+    let payload: NativeEnsemblePayload = serde_json::from_str(json)?;
+    finalize_native_conformer_payload(smiles, payload)
+}
+
+fn finalize_native_conformer_payload(
+    smiles: &str,
+    mut payload: NativeEnsemblePayload,
+) -> Result<ConformerEnsemble, BridgeError> {
     if payload.conformers.is_empty() {
         return Err(BridgeError::Native {
             code: StatusCode::Internal,
             message: "conformer payload contained zero conformers".into(),
+        });
+    }
+
+    if let Some((idx, bad)) = payload
+        .conformers
+        .iter()
+        .enumerate()
+        .find(|(_, c)| !c.energy_kcal.is_finite())
+    {
+        return Err(BridgeError::Native {
+            code: StatusCode::Internal,
+            message: format!(
+                "conformer {idx} has non-finite energy_kcal ({})",
+                bad.energy_kcal
+            ),
         });
     }
 
@@ -235,11 +257,9 @@ pub fn parse_native_conformer_json(
         .filter(|&t| t.is_finite() && t > 0.0)
         .unwrap_or(ROOM_TEMPERATURE_K);
 
-    payload.conformers.sort_by(|a, b| {
-        a.energy_kcal
-            .partial_cmp(&b.energy_kcal)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    payload
+        .conformers
+        .sort_by(|a, b| a.energy_kcal.total_cmp(&b.energy_kcal));
 
     let energies: Vec<f64> = payload.conformers.iter().map(|c| c.energy_kcal).collect();
     let min_e = energies[0];
@@ -524,36 +544,39 @@ pub fn compute_boltzmann_noe_distances(
         return Vec::new();
     }
 
-    // Build adjacency list from the reference conformer topology for parent lookup & bond distance.
-    let max_idx = first
-        .atoms
-        .iter()
-        .map(|a| a.index)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); max_idx];
+    // Build dense adjacency list (0..n_atoms) from the reference conformer topology so sparse
+    // external atom indices (e.g. `1_000_000_000`) never trigger OOM allocations.
+    let n_atoms = first.atoms.len();
+    let mut idx_to_dense: HashMap<usize, usize> = HashMap::with_capacity(n_atoms);
+    for (dense, atom) in first.atoms.iter().enumerate() {
+        idx_to_dense.entry(atom.index).or_insert(dense);
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_atoms];
     for b in &first.bonds {
-        if b.begin_idx < max_idx && b.end_idx < max_idx {
-            adj[b.begin_idx].push(b.end_idx);
-            adj[b.end_idx].push(b.begin_idx);
+        if let (Some(&u), Some(&v)) = (idx_to_dense.get(&b.begin_idx), idx_to_dense.get(&b.end_idx))
+        {
+            adj[u].push(v);
+            adj[v].push(u);
         }
     }
     let heavy_parent = |h_idx: usize| -> Option<usize> {
-        adj.get(h_idx)?
-            .iter()
-            .copied()
-            .find(|&nbr| find_atom(first, nbr).is_some_and(|a| a.atomic_num > 1))
+        let &dense = idx_to_dense.get(&h_idx)?;
+        adj[dense].iter().copied().find_map(|nbr_dense| {
+            let atom = first.atoms.get(nbr_dense)?;
+            (atom.atomic_num > 1).then_some(atom.index)
+        })
     };
 
     // Precompute shortest topological bond distances from each proton via BFS.
-    let mut dist_maps: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+    let mut dist_maps: HashMap<usize, Vec<Option<usize>>> =
+        HashMap::with_capacity(proton_indices.len());
     for &p_idx in &proton_indices {
-        let mut d = vec![None; max_idx];
-        if p_idx < max_idx {
+        let mut d = vec![None; n_atoms];
+        if let Some(&start_dense) = idx_to_dense.get(&p_idx) {
             let mut q = VecDeque::new();
-            d[p_idx] = Some(0);
-            q.push_back(p_idx);
+            d[start_dense] = Some(0);
+            q.push_back(start_dense);
             while let Some(u) = q.pop_front() {
                 let du = d[u].unwrap_or(0);
                 for &v in &adj[u] {
@@ -605,9 +628,9 @@ pub fn compute_boltzmann_noe_distances(
             }
             let relative_intensity = (2.0 / r_eff).powi(6);
             let intensity_class = classify_noe_intensity(r_eff);
-            let bond_separation = dist_maps
-                .get(&atom_i)
-                .and_then(|m| m.get(atom_j).copied().flatten());
+            let bond_separation = idx_to_dense
+                .get(&atom_j)
+                .and_then(|&dense_j| dist_maps.get(&atom_i)?.get(dense_j).copied().flatten());
 
             results.push(InterprotonNoeDistance {
                 atom_i,
@@ -3214,5 +3237,117 @@ mod unit_tests {
             .position(|a| a.atomic_num == 7)
             .expect("aniline nitrogen");
         assert_eq!(aniline.hyb[an_n], Hybridization::Sp2);
+    }
+
+    #[test]
+    fn compute_boltzmann_noe_distances_handles_sparse_atom_indices_without_oom() {
+        let c_idx = 1_000_000_000usize;
+        let h1_idx = 1_000_000_001usize;
+        let h2_idx = 1_000_000_002usize;
+
+        let conf = Conformer3DEntry {
+            energy_kcal: 0.0,
+            rel_energy_kcal: 0.0,
+            boltzmann_weight: 1.0,
+            force_field: "mmff94s".to_owned(),
+            atoms: vec![
+                Atom3DCoord {
+                    index: c_idx,
+                    atomic_num: 6,
+                    symbol: "C".to_owned(),
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Atom3DCoord {
+                    index: h1_idx,
+                    atomic_num: 1,
+                    symbol: "H".to_owned(),
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Atom3DCoord {
+                    index: h2_idx,
+                    atomic_num: 1,
+                    symbol: "H".to_owned(),
+                    x: -1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            ],
+            bonds: vec![
+                Bond3DEdge {
+                    begin_idx: c_idx,
+                    end_idx: h1_idx,
+                    order: 1,
+                },
+                Bond3DEdge {
+                    begin_idx: c_idx,
+                    end_idx: h2_idx,
+                    order: 1,
+                },
+            ],
+        };
+        let ensemble = ConformerEnsemble {
+            smiles: "C".to_owned(),
+            method: METHOD_ETKDGV3_MMFF94S.to_owned(),
+            temperature_k: ROOM_TEMPERATURE_K,
+            conformers: vec![conf],
+        };
+
+        let noes = compute_boltzmann_noe_distances(&ensemble, 5.0);
+        assert_eq!(noes.len(), 1);
+        assert_eq!(noes[0].atom_i, h1_idx);
+        assert_eq!(noes[0].atom_j, h2_idx);
+        assert_eq!(noes[0].heavy_parent_i, Some(c_idx));
+        assert_eq!(noes[0].heavy_parent_j, Some(c_idx));
+        assert_eq!(noes[0].bond_separation, Some(2));
+        assert!((noes[0].r_eff_angstrom - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_native_conformer_rejects_non_finite_energies_and_sorts_deterministically() {
+        let make_conf = |energy_kcal: f64| Conformer3DEntry {
+            energy_kcal,
+            rel_energy_kcal: 0.0,
+            boltzmann_weight: 0.0,
+            force_field: "mmff94s".to_owned(),
+            atoms: Vec::new(),
+            bonds: Vec::new(),
+        };
+
+        for bad_energy in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let payload = NativeEnsemblePayload {
+                method: None,
+                temperature_k: Some(298.15),
+                conformers: vec![make_conf(1.0), make_conf(bad_energy)],
+            };
+            let err = finalize_native_conformer_payload("CC", payload).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    BridgeError::Native {
+                        code: StatusCode::Internal,
+                        ..
+                    }
+                ),
+                "expected Internal error for non-finite energy {bad_energy}, got {err:?}"
+            );
+        }
+
+        // Valid JSON with unsorted energies sorts cleanly via `f64::total_cmp`.
+        let json = r#"{
+            "temperature_k": 298.15,
+            "conformers": [
+                {"energy_kcal": 5.0, "rel_energy_kcal": 0.0, "boltzmann_weight": 0.0, "force_field": "mmff94s", "atoms": [], "bonds": []},
+                {"energy_kcal": 2.0, "rel_energy_kcal": 0.0, "boltzmann_weight": 0.0, "force_field": "mmff94s", "atoms": [], "bonds": []}
+            ]
+        }"#;
+        let ens = parse_native_conformer_json("CC", json).expect("valid conformer JSON");
+        assert!((ens.conformers[0].energy_kcal - 2.0).abs() < 1e-12);
+        assert!((ens.conformers[1].energy_kcal - 5.0).abs() < 1e-12);
+        assert!((ens.conformers[0].rel_energy_kcal - 0.0).abs() < 1e-12);
+        assert!((ens.conformers[1].rel_energy_kcal - 3.0).abs() < 1e-12);
     }
 }

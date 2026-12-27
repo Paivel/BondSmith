@@ -642,7 +642,7 @@ fn check_valence_and_charge(ctx: &LintContext<'_>, out: &mut Vec<StructureWarnin
         let charge = atom.formal_charge;
 
         // Main-group extreme formal charge check (|charge| > 3).
-        if is_main_group_element(elem) && charge.abs() > 3 {
+        if is_main_group_element(elem) && charge.unsigned_abs() > 3 {
             out.push(StructureWarning {
                 id: format!("charge:extreme:{}", atom.id),
                 code: "EXTREME_FORMAL_CHARGE".to_owned(),
@@ -3669,5 +3669,23 @@ mod tests {
         assert_eq!(rep_sc.warnings[0].code, "COLLINEAR_STEREOCENTER");
         assert!(rep_sc.warnings[0].message.contains("lone pair"));
         assert!(!rep_sc.warnings[0].message.contains("implicit hydrogen"));
+    }
+
+    #[test]
+    fn extreme_formal_charge_handles_i8_min_without_overflow() {
+        let mut g = SceneGraph::default();
+        let mut atom = SceneAtom::new(AtomId(1), "C", 0.0, 0.0);
+        atom.formal_charge = i8::MIN;
+        g.atoms.push(atom);
+
+        let report = lint_scene(&g);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.code == "EXTREME_FORMAL_CHARGE"),
+            "i8::MIN formal charge must emit EXTREME_FORMAL_CHARGE without panicking, got {:?}",
+            report.warnings
+        );
     }
 }

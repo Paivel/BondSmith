@@ -206,12 +206,38 @@ pub fn extract_svg_primitives(svg: &str) -> Result<VectorPrimitives, CaptureErro
     Ok(out)
 }
 
+fn skip_named_xml_block(r: &str, name: &str) -> Option<usize> {
+    let rest = r.strip_prefix('<')?.strip_prefix(name)?;
+    if !matches!(
+        rest.as_bytes().first().copied(),
+        Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    ) {
+        return None;
+    }
+    let Some(open_end) = find_xml_tag_end(r, 0) else {
+        return Some(r.len());
+    };
+    if r[1..open_end].trim_end().ends_with('/') {
+        return Some(open_end + 1);
+    }
+    let close_tag = format!("</{name}>");
+    Some(
+        r[open_end + 1..]
+            .find(&close_tag)
+            .map_or(r.len(), |e| open_end + 1 + e + close_tag.len()),
+    )
+}
+
 fn skip_xml_block(r: &str) -> Option<usize> {
-    if r.starts_with("<!--") { Some(r.find("-->").map_or(r.len(), |e| e + 3)) }
-    else if r.starts_with("<?") || r.starts_with("<!") { Some(r.find('>').map_or(r.len(), |e| e + 1)) }
-    else if r.starts_with("<metadata") { Some(r.find("</metadata>").map_or(r.len(), |e| e + 11)) }
-    else if r.starts_with("<defs") { Some(r.find("</defs>").map_or(r.len(), |e| e + 7)) }
-    else { None }
+    if r.starts_with("<!--") {
+        Some(r.find("-->").map_or(r.len(), |e| e + 3))
+    } else if r.starts_with("<?") || r.starts_with("<!") {
+        Some(r.find('>').map_or(r.len(), |e| e + 1))
+    } else if let Some(skip) = skip_named_xml_block(r, "metadata") {
+        Some(skip)
+    } else {
+        skip_named_xml_block(r, "defs")
+    }
 }
 
 fn apply_svg_state(parent: &SvgPaintState, attrs: &BTreeMap<String, String>) -> SvgPaintState {
@@ -288,7 +314,11 @@ fn parse_svg_path_into(d: &str, st: &SvgPaintState, out: &mut VectorPrimitives) 
                 sample_cubic(cur, q1, q2, p2, &mut pts);
                 cur = p2; curves = true;
             }
-            _ => { let _ = next_path_f64(d, &mut i); }
+            _ => {
+                if next_path_f64(d, &mut i).is_none() {
+                    break;
+                }
+            }
         }
     }
     flush(&mut pts, false, &mut curves, out);
@@ -363,7 +393,7 @@ fn extract_pdf_content_streams(pdf: &[u8]) -> Result<Vec<Vec<u8>>, CaptureError>
         if de > ds && pdf[de - 1] == b'\n' { de -= 1; }
         if de > ds && pdf[de - 1] == b'\r' { de -= 1; }
         pos = ds + re + 9;
-        let dict = String::from_utf8_lossy(&pdf[kw.saturating_sub(512)..kw]);
+        let dict = String::from_utf8_lossy(pdf_stream_dict_slice(pdf, kw));
         if ["/Subtype /XML", "/Type /Metadata", "/Subtype /Image", "/Length1", "/Subtype /Type1C", "/Subtype /CIDFontType0C", "/ToUnicode"].iter().any(|k| dict.contains(k)) { continue; }
         let (raw, flate) = (&pdf[ds..de], dict.contains("/FlateDecode"));
         if dict.contains("/Filter") && !flate { continue; }
@@ -381,6 +411,44 @@ fn extract_pdf_content_streams(pdf: &[u8]) -> Result<Vec<Vec<u8>>, CaptureError>
         if !decoded.is_empty() { out.push(decoded); }
     }
     Ok(out)
+}
+
+fn pdf_stream_dict_slice(pdf: &[u8], kw: usize) -> &[u8] {
+    let win_start = kw.saturating_sub(4096);
+    let window = &pdf[win_start..kw];
+    let after_endobj = window
+        .windows(6)
+        .rposition(|w| w == b"endobj")
+        .map_or(win_start, |p| win_start + p + 6);
+    let after_endstream = window
+        .windows(9)
+        .rposition(|w| w == b"endstream")
+        .map_or(win_start, |p| win_start + p + 9);
+    let boundary = after_endobj.max(after_endstream);
+
+    let mut end = kw;
+    while end > boundary && pdf[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end >= boundary + 2 && &pdf[end - 2..end] == b">>" {
+        let mut depth = 1usize;
+        let mut i = end - 2;
+        while i >= boundary + 2 && depth > 0 {
+            if &pdf[i - 2..i] == b">>" {
+                depth += 1;
+                i -= 2;
+            } else if &pdf[i - 2..i] == b"<<" {
+                depth -= 1;
+                i -= 2;
+            } else {
+                i -= 1;
+            }
+        }
+        if depth == 0 {
+            return &pdf[i..end];
+        }
+    }
+    &pdf[boundary..kw]
 }
 
 fn interpret_pdf_content_stream(stream: &[u8], out: &mut VectorPrimitives) {
@@ -471,6 +539,25 @@ fn emit_pdf_text(raw: &str, gs: &PdfGState, tm: &mut Affine2D, out: &mut VectorP
     *tm = tm.mul(Affine2D::translate(raw.chars().count() as f64 * gs.font_size * 0.55, 0.0));
 }
 
+fn skip_pdf_dict(b: &[u8], i: &mut usize) {
+    *i += 2;
+    let mut d = 1usize;
+    while *i + 1 < b.len() && d > 0 {
+        if &b[*i..*i + 2] == b"<<" {
+            d += 1;
+            *i += 2;
+        } else if &b[*i..*i + 2] == b">>" {
+            d -= 1;
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+    }
+    if d > 0 {
+        *i = b.len();
+    }
+}
+
 fn tokenize_pdf_stream(b: &[u8]) -> Vec<PdfTok> {
     let (mut out, mut i) = (Vec::new(), 0usize);
     while i < b.len() {
@@ -478,13 +565,7 @@ fn tokenize_pdf_stream(b: &[u8]) -> Vec<PdfTok> {
         if i >= b.len() { break; }
         match b[i] {
             b'(' => out.push(PdfTok::Str(read_pdf_lit(b, &mut i))),
-            b'<' if b.get(i + 1) == Some(&b'<') => {
-                i += 2;
-                let mut d = 1usize;
-                while i + 1 < b.len() && d > 0 {
-                    if &b[i..i + 2] == b"<<" { d += 1; i += 2; } else if &b[i..i + 2] == b">>" { d -= 1; i += 2; } else { i += 1; }
-                }
-            }
+            b'<' if b.get(i + 1) == Some(&b'<') => skip_pdf_dict(b, &mut i),
             b'<' => out.push(PdfTok::Str(read_pdf_hex(b, &mut i))),
             b'[' => {
                 i += 1;
@@ -494,8 +575,21 @@ fn tokenize_pdf_stream(b: &[u8]) -> Vec<PdfTok> {
                     if i >= b.len() || b[i] == b']' { if i < b.len() { i += 1; } break; }
                     match b[i] {
                         b'(' => arr.push(PdfTok::Str(read_pdf_lit(b, &mut i))),
+                        b'<' if b.get(i + 1) == Some(&b'<') => skip_pdf_dict(b, &mut i),
                         b'<' => arr.push(PdfTok::Str(read_pdf_hex(b, &mut i))),
-                        _ => if let Ok(n) = read_pdf_word(b, &mut i).parse::<f64>() && n.is_finite() { arr.push(PdfTok::Num(n)); },
+                        b'/' => {
+                            i += 1;
+                            let _ = read_pdf_word(b, &mut i);
+                        }
+                        _ => {
+                            let start = i;
+                            let w = read_pdf_word(b, &mut i);
+                            if i == start {
+                                i += 1;
+                            } else if let Ok(n) = w.parse::<f64>() && n.is_finite() {
+                                arr.push(PdfTok::Num(n));
+                            }
+                        }
                     }
                 }
                 out.push(PdfTok::Arr(arr));
@@ -1188,3 +1282,79 @@ fn next_path_f64(s: &str, i: &mut usize) -> Option<f64> {
 fn next_n_path_f64<const N: usize>(s: &str, i: &mut usize) -> Option<[f64; N]> { let mut a = [0.0; N]; for slot in &mut a { *slot = next_path_f64(s, i)?; } Some(a) }
 fn strip_inner_tags(s: &str) -> String { let (mut o, mut t) = (String::with_capacity(s.len()), false); for ch in s.chars() { match ch { '<' => t = true, '>' => t = false, _ if !t => o.push(ch), _ => {} } } o }
 fn unescape_xml(s: &str) -> String { if !s.contains('&') { s.to_owned() } else { s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&") } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bh2_p0_1_tokenize_pdf_stream_array_handles_names_dicts_and_delimiters_without_hanging() {
+        let stream = b"[/Name << /Key /Val >> ) [ 12.5 (hi) <4142> ] TJ 10 20 m 30 40 l S";
+        let toks = tokenize_pdf_stream(stream);
+        assert!(toks.iter().any(|t| matches!(t, PdfTok::Op(op) if op == "TJ")));
+        assert!(toks.iter().any(|t| matches!(t, PdfTok::Op(op) if op == "S")));
+        // Unclosed dict inside array must also terminate cleanly.
+        let unclosed = b"[ << /Unclosed ] 0 0 m 10 10 l S";
+        let _ = tokenize_pdf_stream(unclosed);
+    }
+
+    #[test]
+    fn bh2_p0_2_svg_path_unsupported_cmd_with_bad_token_terminates() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <path d="M 0 0 L 10 0 A !" stroke="black" fill="none"/>
+            <path d="M 0 10 S ?" stroke="black" fill="none"/>
+            <line x1="20" y1="20" x2="40" y2="20" stroke="black"/>
+        </svg>"#;
+        let prims = extract_svg_primitives(svg).expect("must terminate without hanging");
+        assert!(
+            prims.segments.len() >= 2,
+            "expected valid segments before and after malformed path commands"
+        );
+    }
+
+    #[test]
+    fn bh2_p1_1_skip_xml_block_handles_self_closing_defs_and_metadata() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+            <metadata id="m1"/>
+            <defs id="d1" data-note="a>b" />
+            <line x1="0" y1="0" x2="14.4" y2="0" stroke="black"/>
+            <line x1="14.4" y1="0" x2="28.8" y2="0" stroke="black"/>
+        </svg>"#;
+        let prims = extract_svg_primitives(svg).expect("extract svg with self-closing defs/metadata");
+        assert_eq!(
+            prims.segments.len(),
+            2,
+            "self-closing <defs/> and <metadata/> must not discard subsequent SVG geometry"
+        );
+        // Tag boundary check: `<defs_custom>` must not match `<defs>`.
+        assert_eq!(skip_xml_block("<defs_custom></defs_custom>"), None);
+        assert_eq!(skip_xml_block("<metadata2></metadata2>"), None);
+    }
+
+    #[test]
+    fn bh2_p1_2_pdf_content_stream_dict_lookback_does_not_cross_object_boundary() {
+        let pdf = concat!(
+            "%PDF-1.4\n",
+            "1 0 obj << /Type /Metadata /Subtype /XML /Filter /DCTDecode /Length 4 >>\n",
+            "stream\n",
+            "<x/>\n",
+            "endstream\n",
+            "endobj\n",
+            "2 0 obj << /Length 26 >>\n",
+            "stream\n",
+            "10 10 m 24.4 10 l S\n",
+            "endstream\n",
+            "endobj\n",
+            "%%EOF\n"
+        )
+        .as_bytes();
+        let streams = extract_pdf_content_streams(pdf).expect("extract streams");
+        assert_eq!(
+            streams.len(),
+            1,
+            "content stream immediately following metadata object must not be skipped"
+        );
+        let prims = extract_pdf_primitives(pdf).expect("extract pdf primitives");
+        assert_eq!(prims.segments.len(), 1);
+    }
+}

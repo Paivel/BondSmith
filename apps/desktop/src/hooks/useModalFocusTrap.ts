@@ -60,6 +60,16 @@ export function useModalFocusTrap(
   }, [open, dialogRef]);
 
   useEffect(() => {
+    return () => {
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key !== "Tab") return;

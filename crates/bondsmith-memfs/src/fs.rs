@@ -37,7 +37,21 @@ fn tree() -> MutexGuard<'static, BTreeMap<PathBuf, Node>> {
 
 /// Relative paths resolve against `/`; `.` and `..` are folded. (`Path::is_absolute` is always
 /// false on wasm32-unknown-unknown, so it must not be used here.)
-fn absolute(path: &Path) -> PathBuf {
+///
+/// Rejects empty paths (`ErrorKind::NotFound`) and paths containing NUL bytes
+/// (`ErrorKind::InvalidInput`) so callers can never accidentally target `"/"`.
+fn resolve_path(path: &Path) -> io::Result<PathBuf> {
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return Err(not_found(path));
+    }
+    if raw.as_encoded_bytes().contains(&0) {
+        return Err(error(
+            ErrorKind::InvalidInput,
+            "path contains NUL byte",
+            path,
+        ));
+    }
     let mut out = PathBuf::from("/");
     for component in path.components() {
         match component {
@@ -48,7 +62,7 @@ fn absolute(path: &Path) -> PathBuf {
             Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    out
+    Ok(out)
 }
 
 fn not_found(path: &Path) -> io::Error {
@@ -137,8 +151,9 @@ impl Metadata {
 
 pub fn metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
     let path = path.as_ref();
+    let resolved = resolve_path(path)?;
     tree()
-        .get(&absolute(path))
+        .get(&resolved)
         .map(Metadata::of)
         .ok_or_else(|| not_found(path))
 }
@@ -148,7 +163,12 @@ pub fn symlink_metadata<P: AsRef<Path>>(path: P) -> io::Result<Metadata> {
 }
 
 pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
-    metadata(path.as_ref()).map(|_| absolute(path.as_ref()))
+    let path = path.as_ref();
+    let resolved = resolve_path(path)?;
+    tree()
+        .get(&resolved)
+        .map(|_| resolved)
+        .ok_or_else(|| not_found(path))
 }
 
 pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
@@ -166,7 +186,7 @@ pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result
 }
 
 pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    let path = absolute(path.as_ref());
+    let path = resolve_path(path.as_ref())?;
     let mut tree = tree();
     if tree.contains_key(&path) {
         return Err(error(ErrorKind::AlreadyExists, "already exists", &path));
@@ -177,7 +197,7 @@ pub fn create_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
 }
 
 pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    let path = absolute(path.as_ref());
+    let path = resolve_path(path.as_ref())?;
     let mut tree = tree();
     if let Some(file) = path
         .ancestors()
@@ -218,7 +238,7 @@ impl DirBuilder {
 }
 
 pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    let path = absolute(path.as_ref());
+    let path = resolve_path(path.as_ref())?;
     let mut tree = tree();
     match tree.get(&path) {
         Some(Node::File(_)) => {
@@ -231,7 +251,14 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> io::Result<()> {
 }
 
 pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
-    let path = absolute(path.as_ref());
+    let path = resolve_path(path.as_ref())?;
+    if path == Path::new("/") {
+        return Err(error(
+            ErrorKind::InvalidInput,
+            "cannot remove root directory",
+            &path,
+        ));
+    }
     let mut tree = tree();
     match tree.get(&path) {
         Some(Node::Dir) => {
@@ -244,7 +271,7 @@ pub fn remove_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
 }
 
 pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> io::Result<()> {
-    let (from, to) = (absolute(from.as_ref()), absolute(to.as_ref()));
+    let (from, to) = (resolve_path(from.as_ref())?, resolve_path(to.as_ref())?);
     let mut tree = tree();
     let source = tree.get(&from).cloned().ok_or_else(|| not_found(&from))?;
     require_parent(&tree, &to)?;
@@ -324,7 +351,7 @@ impl Iterator for ReadDir {
 
 pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
     let given = path.as_ref();
-    let dir = absolute(given);
+    let dir = resolve_path(given)?;
     let tree = tree();
     match tree.get(&dir) {
         Some(Node::Dir) => {}
@@ -387,7 +414,7 @@ impl OpenOptions {
 
     pub fn open<P: AsRef<Path>>(&self, path: P) -> io::Result<File> {
         let given = path.as_ref();
-        let path = absolute(given);
+        let path = resolve_path(given)?;
         let mut tree = tree();
         let contents = match tree.get(&path) {
             Some(_) if self.create_new => {
@@ -596,9 +623,29 @@ mod tests {
 
     #[test]
     fn paths_are_normalized() {
-        assert_eq!(absolute(Path::new("a/./b/../c")), Path::new("/a/c"));
-        assert_eq!(absolute(Path::new("/../x")), Path::new("/x"));
+        assert_eq!(resolve_path(Path::new("a/./b/../c")).unwrap(), Path::new("/a/c"));
+        assert_eq!(resolve_path(Path::new("/../x")).unwrap(), Path::new("/x"));
         assert_eq!(canonicalize(".").unwrap(), Path::new("/"));
+    }
+
+    #[test]
+    fn bh4_p0_4_rejects_empty_nul_and_root_removal() {
+        let dir = dir("p0_4_guard");
+        let sentinel = dir.join("sentinel.txt");
+        write(&sentinel, "preserved").unwrap();
+
+        assert_eq!(kind(resolve_path(Path::new(""))), ErrorKind::NotFound);
+        assert_eq!(kind(metadata("")), ErrorKind::NotFound);
+        assert_eq!(kind(remove_dir_all("")), ErrorKind::NotFound);
+        assert_eq!(kind(remove_dir_all("/")), ErrorKind::InvalidInput);
+        assert_eq!(kind(remove_dir_all("/..")), ErrorKind::InvalidInput);
+        assert_eq!(kind(resolve_path(Path::new("a\0b"))), ErrorKind::InvalidInput);
+        assert_eq!(kind(metadata("a\0b")), ErrorKind::InvalidInput);
+        assert_eq!(kind(write("a\0b", "x")), ErrorKind::InvalidInput);
+        assert_eq!(kind(remove_dir_all("a\0b")), ErrorKind::InvalidInput);
+
+        // Sentinel file must still exist intact.
+        assert_eq!(read_to_string(&sentinel).unwrap(), "preserved");
     }
 
     #[test]

@@ -1514,7 +1514,14 @@ fn select_2d_stamp_rect(
     groups: &[DrawGroup],
     spec: &Spectrum2DExportSpec,
     bn: Option<[f64; 4]>,
-) -> (f64, f64, f64, f64) {
+) -> Result<(f64, f64, f64, f64), RenderError> {
+    if let Some(b) = bn
+        && !b.iter().all(|v| v.is_finite())
+    {
+        return Err(RenderError::Svg(format!(
+            "non-finite 2D structure stamp box_norm {b:?}"
+        )));
+    }
     // Locate the 2D plot border `<rect>` inside `nmr2d-axes`.
     let plot_rect = groups
         .iter()
@@ -1532,7 +1539,7 @@ fn select_2d_stamp_rect(
     let y = py + ny.clamp(0.0, 0.78) * ph;
     let w = (nw.clamp(0.15, 0.60) * pw).min(px + pw - x);
     let h = (nh.clamp(0.15, 0.60) * ph).min(py + ph - y);
-    (x, y, w, h)
+    Ok((x, y, w, h))
 }
 
 /// Renders a WYSIWYG 2D NMR contour plate SVG with docked 1D margin projections and an optional
@@ -1545,7 +1552,7 @@ pub fn render_spectrum_2d_plate_svg(
     let groups = build_groups(spec)?;
     let compiled_stamp = match stamp {
         Some(st) => {
-            let rect = select_2d_stamp_rect(&groups, spec, st.box_norm);
+            let rect = select_2d_stamp_rect(&groups, spec, st.box_norm)?;
             crate::spectrum::compile_plate_stamp(st, rect, fonts)?
         }
         None => None,
@@ -1571,7 +1578,7 @@ pub fn render_spectrum_2d_plate_pdf(
     let groups = build_groups(spec)?;
     let compiled_stamp = match stamp {
         Some(st) => {
-            let rect = select_2d_stamp_rect(&groups, spec, st.box_norm);
+            let rect = select_2d_stamp_rect(&groups, spec, st.box_norm)?;
             crate::spectrum::compile_plate_stamp(st, rect, fonts)?
         }
         None => None,
@@ -1695,5 +1702,54 @@ mod tests {
         assert_eq!(labels((0.0, 10.0), 420.0).last().map(String::as_str), Some("10"));
         assert_eq!(labels((-0.5, 0.5), 200.0), ["-0.4", "-0.2", "0.0", "0.2", "0.4"]);
         assert_eq!(labels((7.20, 7.30), 84.0), ["7.20", "7.25", "7.30"]);
+    }
+
+    #[test]
+    fn bh2_p1_4_2d_plate_stamp_rejects_non_finite_box_norm() {
+        let spec = Spectrum2DExportSpec {
+            title: "HSQC".to_owned(),
+            experiment_type: Spectrum2DExperiment::Hsqc,
+            f2_nucleus: "1H".to_owned(),
+            f1_nucleus: "13C".to_owned(),
+            f2_freq_mhz: 500.13,
+            f1_freq_mhz: 125.76,
+            solvent: Some("CDCl3".to_owned()),
+            f2_min_ppm: 0.0,
+            f2_max_ppm: 10.0,
+            f1_min_ppm: 0.0,
+            f1_max_ppm: 150.0,
+            width_pt: 360.0,
+            height_pt: 300.0,
+            positive_color_rgba: 0x1D4E_D8FF,
+            negative_color_rgba: 0xDC26_26FF,
+            levels: Vec::new(),
+            f2_projection: None,
+            f1_projection: None,
+            cross_peaks: Vec::new(),
+        };
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let style = chem_model::load_styles_dir(&root.join("styles"))
+            .expect("load styles")["acs_journal_14_4pt"]
+            .clone();
+        let mut scene = chem_model::SceneGraph::default();
+        scene
+            .atoms
+            .push(chem_model::SceneAtom::new(chem_model::AtomId(1), "C", 0.0, 0.0));
+        let mut fonts = chem_layout::FontRegistry::new();
+        for bad_box in [
+            [f64::NAN, 0.03, 0.3, 0.3],
+            [0.03, f64::INFINITY, 0.3, 0.3],
+        ] {
+            let stamp = crate::spectrum::SpectrumPlateStamp {
+                scene: scene.clone(),
+                style: style.clone(),
+                compound_code: None,
+                box_norm: Some(bad_box),
+                show_cip_labels: false,
+                show_atom_numbers: false,
+            };
+            assert!(render_spectrum_2d_plate_svg(&spec, Some(&stamp), &mut fonts).is_err());
+            assert!(render_spectrum_2d_plate_pdf(&spec, Some(&stamp), &mut fonts).is_err());
+        }
     }
 }

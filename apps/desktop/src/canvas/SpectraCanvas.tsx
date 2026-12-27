@@ -1723,6 +1723,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         ? chroma.traces.filter(
             (t) =>
               t.visible !== false &&
+              Array.isArray(t.rtMin) &&
+              Array.isArray(t.intensities) &&
               t.rtMin.length >= 2 &&
               t.intensities.length >= 2,
           )
@@ -1738,6 +1740,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const racemate =
           isMirror &&
           chroma.racemateTrace &&
+          Array.isArray(chroma.racemateTrace.rtMin) &&
+          Array.isArray(chroma.racemateTrace.intensities) &&
           chroma.racemateTrace.rtMin.length >= 2 &&
           chroma.racemateTrace.intensities.length >= 2
             ? chroma.racemateTrace

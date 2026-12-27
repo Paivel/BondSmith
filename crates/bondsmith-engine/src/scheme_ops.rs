@@ -1181,8 +1181,45 @@ pub fn delete_scheme_objects(g: &mut SceneGraph, r: &Resolved) {
     g.stamps.retain(|s| !r.stamps.contains(&s.id));
 }
 
-/// Drops ring fills / ring-crossing bonds that reference missing atoms or broken ring cycles
-/// (keeps `validate()` green and prevents undeletable ghost fills on open chains).
+/// Rewrites `drop_id` -> `keep_id` across every persisted `SceneGroup` in
+/// `style_overrides.extra["groups"]` (deduplicating atom IDs).
+pub(crate) fn rewrite_group_atom_id(g: &mut SceneGraph, drop_id: AtomId, keep_id: AtomId) {
+    if !g.style_overrides.extra.contains_key(SCENE_GROUPS_EXTRA_KEY) {
+        return;
+    }
+    let mut groups = list_groups(g);
+    if groups.is_empty() {
+        return;
+    }
+    let drop_str = drop_id.to_string();
+    let keep_str = keep_id.to_string();
+    let mut changed = false;
+    for grp in &mut groups {
+        if grp.selection.atom_ids.iter().any(|id| id == &drop_str) {
+            let mut seen = BTreeSet::new();
+            let mut migrated = Vec::with_capacity(grp.selection.atom_ids.len());
+            for id in &grp.selection.atom_ids {
+                let next_id = if id == &drop_str {
+                    keep_str.clone()
+                } else {
+                    id.clone()
+                };
+                if seen.insert(next_id.clone()) {
+                    migrated.push(next_id);
+                }
+            }
+            grp.selection.atom_ids = migrated;
+            changed = true;
+        }
+    }
+    if changed {
+        save_groups(g, &groups);
+    }
+}
+
+/// Drops ring fills, ring-crossing bonds, and persisted `SceneGroup` entries that reference
+/// missing scene objects or broken ring cycles (keeps `validate()` green and prevents ghost fills
+/// or stale group references).
 pub fn prune_scheme_dangling(g: &mut SceneGraph) {
     let ids: BTreeSet<AtomId> = g.atoms.iter().map(|a| a.id).collect();
     let edges: BTreeSet<(AtomId, AtomId)> = g
@@ -1228,6 +1265,32 @@ pub fn prune_scheme_dangling(g: &mut SceneGraph) {
     g.ring_crossing_bonds.retain(|rc| {
         ids.contains(&rc.external_atom) && cycle_intact(&rc.ring_atom_ids)
     });
+
+    if g.style_overrides.extra.contains_key(SCENE_GROUPS_EXTRA_KEY) {
+        let live_atoms: BTreeSet<String> = g.atoms.iter().map(|a| a.id.to_string()).collect();
+        let live_bonds: BTreeSet<String> = g.bonds.iter().map(|b| b.id.to_string()).collect();
+        let live_arrows: BTreeSet<String> = g.arrows.iter().map(|a| a.id.to_string()).collect();
+        let live_texts: BTreeSet<String> = g.text_boxes.iter().map(|t| t.id.to_string()).collect();
+        let live_shapes: BTreeSet<String> = g.shapes.iter().map(|s| s.id.to_string()).collect();
+        let live_stamps: BTreeSet<String> = g.stamps.iter().map(|s| s.id.to_string()).collect();
+
+        let retain_unique = |vec: &mut Vec<String>, live: &BTreeSet<String>| {
+            let mut seen = BTreeSet::new();
+            vec.retain(|id| live.contains(id) && seen.insert(id.clone()));
+        };
+
+        let mut groups = list_groups(g);
+        for grp in &mut groups {
+            retain_unique(&mut grp.selection.atom_ids, &live_atoms);
+            retain_unique(&mut grp.selection.bond_ids, &live_bonds);
+            retain_unique(&mut grp.selection.arrow_ids, &live_arrows);
+            retain_unique(&mut grp.selection.text_ids, &live_texts);
+            retain_unique(&mut grp.selection.shape_ids, &live_shapes);
+            retain_unique(&mut grp.selection.stamp_ids, &live_stamps);
+        }
+        groups.retain(|grp| !grp.selection.is_empty());
+        save_groups(g, &groups);
+    }
 }
 
 // ---------------------------------------------------------------------------

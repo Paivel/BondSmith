@@ -135,7 +135,6 @@ pub fn apply_settings_update(
         Some(m) => Some(bondsmith_ai::validate_model_name(&m).map_err(|e| e.to_string())?),
         None => None,
     };
-    let base_url = text(&req.base_url);
     let update_key = |stored: &mut Option<SecretString>| {
         if let Some(key) = text(&req.api_key) {
             *stored = Some(SecretString::new(key));
@@ -152,23 +151,43 @@ pub fn apply_settings_update(
         ProviderKind::AnthropicApi => {
             update_model(&mut settings.anthropic_model);
             update_key(&mut settings.anthropic_api_key);
-            settings.anthropic_base_url = base_url;
+            if let Some(raw_url) = req.base_url.as_ref() {
+                let trimmed = raw_url.trim();
+                settings.anthropic_base_url =
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
         }
         ProviderKind::OpenAiCompatibleApi => {
             update_model(&mut settings.openai_model);
             update_key(&mut settings.openai_api_key);
-            settings.openai_base_url =
-                base_url.unwrap_or_else(|| AiSettings::default().openai_base_url);
+            if let Some(raw_url) = req.base_url.as_ref() {
+                let trimmed = raw_url.trim();
+                settings.openai_base_url = if trimmed.is_empty() {
+                    AiSettings::default().openai_base_url
+                } else {
+                    trimmed.to_owned()
+                };
+            }
         }
         ProviderKind::GeminiApi => {
             update_model(&mut settings.gemini_model);
             update_key(&mut settings.gemini_api_key);
-            settings.gemini_base_url = base_url;
+            if let Some(raw_url) = req.base_url.as_ref() {
+                let trimmed = raw_url.trim();
+                settings.gemini_base_url =
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
         }
         ProviderKind::OllamaLocal => {
             update_model(&mut settings.ollama_model);
-            settings.ollama_base_url =
-                base_url.unwrap_or_else(|| AiSettings::default().ollama_base_url);
+            if let Some(raw_url) = req.base_url.as_ref() {
+                let trimmed = raw_url.trim();
+                settings.ollama_base_url = if trimmed.is_empty() {
+                    AiSettings::default().ollama_base_url
+                } else {
+                    trimmed.to_owned()
+                };
+            }
         }
         ProviderKind::ClaudeCli | ProviderKind::CodexCli | ProviderKind::GeminiCli => {
             return Err(format!(
@@ -620,8 +639,8 @@ pub async fn ai_chat_stream<R: Runtime>(
                         StreamEvent::ToolStart { name } => {
                             json!({ "request_id": id, "kind": "tool_start", "name": name })
                         }
-                        StreamEvent::ToolFinish { name, summary } => json!({
-                            "request_id": id, "kind": "tool_finish", "name": name, "summary": summary
+                        StreamEvent::ToolFinish { name, summary, ok } => json!({
+                            "request_id": id, "kind": "tool_finish", "name": name, "summary": summary, "ok": ok
                         }),
                         StreamEvent::Error { message } => {
                             json!({ "request_id": id, "kind": "error", "message": message })
@@ -633,6 +652,10 @@ pub async fn ai_chat_stream<R: Runtime>(
                 }
             })
             .map_err(|e| e.to_string())?;
+
+        if cancel.flag.load(Ordering::SeqCst) {
+            return Err(bondsmith_ai::AiError::Cancelled.to_string());
+        }
 
         let (scene_changed, scene_note) =
             commit_scene(&app, &snapshot, response.mutated_scene.as_ref())?;
@@ -746,6 +769,59 @@ mod tests {
         clear.clear_api_key = true;
         apply_settings_update(&mut settings, &clear).unwrap();
         assert!(settings.anthropic_api_key.is_none());
+    }
+
+    #[test]
+    fn base_url_preserved_on_none_and_reset_on_empty_string() {
+        let mut settings = AiSettings {
+            anthropic_base_url: Some("https://proxy.lab.internal/anthropic".to_owned()),
+            gemini_base_url: Some("https://proxy.lab.internal/gemini".to_owned()),
+            openai_base_url: "https://proxy.lab.internal/v1".to_owned(),
+            ollama_base_url: "http://10.0.0.8:11434".to_owned(),
+            ..AiSettings::default()
+        };
+
+        for kind in [
+            ProviderKind::AnthropicApi,
+            ProviderKind::GeminiApi,
+            ProviderKind::OpenAiCompatibleApi,
+            ProviderKind::OllamaLocal,
+        ] {
+            let mut keep = request(kind, None);
+            keep.base_url = None;
+            apply_settings_update(&mut settings, &keep).unwrap();
+        }
+        assert_eq!(
+            settings.anthropic_base_url.as_deref(),
+            Some("https://proxy.lab.internal/anthropic")
+        );
+        assert_eq!(
+            settings.gemini_base_url.as_deref(),
+            Some("https://proxy.lab.internal/gemini")
+        );
+        assert_eq!(settings.openai_base_url, "https://proxy.lab.internal/v1");
+        assert_eq!(settings.ollama_base_url, "http://10.0.0.8:11434");
+
+        for kind in [
+            ProviderKind::AnthropicApi,
+            ProviderKind::GeminiApi,
+            ProviderKind::OpenAiCompatibleApi,
+            ProviderKind::OllamaLocal,
+        ] {
+            let mut reset = request(kind, None);
+            reset.base_url = Some(String::new());
+            apply_settings_update(&mut settings, &reset).unwrap();
+        }
+        assert_eq!(settings.anthropic_base_url, None);
+        assert_eq!(settings.gemini_base_url, None);
+        assert_eq!(
+            settings.openai_base_url,
+            AiSettings::default().openai_base_url
+        );
+        assert_eq!(
+            settings.ollama_base_url,
+            AiSettings::default().ollama_base_url
+        );
     }
 
     /// Saves settings, streams a turn from a local OpenAI-compatible server and checks what

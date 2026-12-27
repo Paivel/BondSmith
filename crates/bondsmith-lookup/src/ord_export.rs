@@ -125,46 +125,155 @@ pub struct OrdDepositBundle {
     pub bundle_sha256: String,
 }
 
-/// Scrubs accidental absolute local filesystem paths, emails (unless opted-in), and raw CAS RNs
-/// from free-text fields before public ORD serialization.
+/// Validates standard DOI syntax (`10.\d{4,9}/\S+` or `https://doi.org/10.\d{4,9}/\S+`).
+fn is_valid_doi(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix("https://doi.org/").unwrap_or(trimmed);
+    let Some(rest) = body.strip_prefix("10.") else {
+        return false;
+    };
+    let Some((registrant, suffix)) = rest.split_once('/') else {
+        return false;
+    };
+    (4..=9).contains(&registrant.len())
+        && registrant.bytes().all(|b| b.is_ascii_digit())
+        && !suffix.is_empty()
+        && !suffix.chars().any(char::is_whitespace)
+}
+
+fn is_path_start_at(bytes: &[u8], i: usize) -> bool {
+    if i > 0 {
+        let prev = bytes[i - 1];
+        let boundary = prev.is_ascii_whitespace()
+            || matches!(
+                prev,
+                b'(' | b'[' | b'{' | b'"' | b'\'' | b';' | b',' | b'=' | b'<'
+            )
+            || (prev == b':' && !(i >= 3 && bytes[i - 3..i] == *b"://"));
+        if !boundary {
+            return false;
+        }
+    }
+
+    let rest = &bytes[i..];
+    const PREFIXES: &[&[u8]] = &[
+        b"file://",
+        b"/users/",
+        b"/home/",
+        b"/gpfs/",
+        b"/scratch/",
+        b"/var/",
+        b"/tmp/",
+        b"/volumes/",
+        b"/mnt/",
+        b"~/",
+    ];
+    for pref in PREFIXES {
+        if rest.len() >= pref.len() && rest[..pref.len()].eq_ignore_ascii_case(pref) {
+            return true;
+        }
+    }
+    // Windows drive letter paths: `C:\...` or `D:/...`
+    rest.len() >= 3
+        && rest[0].is_ascii_alphabetic()
+        && rest[1] == b':'
+        && (rest[2] == b'\\' || rest[2] == b'/')
+}
+
+fn token_contains_cas_rn(stripped: &str) -> bool {
+    if looks_like_cas_rn(stripped) {
+        return true;
+    }
+    // Catch prefixed forms like `CAS:50-78-2`, `CAS#50-78-2`, `cas_rn=50-78-2`, `CAS-50-78-2`
+    let lower = stripped.to_ascii_lowercase();
+    for sep in [':', '=', '#'] {
+        if let Some((_, rhs)) = stripped.rsplit_once(sep) {
+            let cand = rhs.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '!' | '?'
+                )
+            });
+            if looks_like_cas_rn(cand) {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("cas-")
+        && looks_like_cas_rn(rest)
+    {
+        return true;
+    }
+    false
+}
+
+/// Scrubs accidental absolute local filesystem paths (including paths with spaces), emails
+/// (unless opted-in), and raw CAS RNs (including prefixed or punctuated forms) from free-text
+/// fields before public ORD serialization.
 fn scrub_text_field(
     field_name: &str,
     input: &str,
     allow_email: bool,
     redactions: &mut Vec<String>,
 ) -> String {
-    let mut tokens: Vec<String> = Vec::new();
-    for raw_tok in input.split_whitespace() {
-        let stripped = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\''));
-        let lower = stripped.to_ascii_lowercase();
+    // Pass 1: Redact local paths, including paths containing spaces up to newline/semicolon/paren/quote/end
+    // (or the start of a subsequent local path).
+    let bytes = input.as_bytes();
+    let mut after_paths = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_path_start_at(bytes, i) {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if matches!(b, b'\n' | b'\r' | b';' | b'(' | b')' | b'"' | b'\'') {
+                    break;
+                }
+                if j > i + 2 && is_path_start_at(bytes, j) {
+                    break;
+                }
+                j += 1;
+            }
+            // Trim trailing spaces so punctuation/next path stays cleanly separated.
+            let mut end = j;
+            while end > i && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            redactions.push(format!("{field_name}:redacted_local_path"));
+            after_paths.push_str("[REDACTED_PATH]");
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            after_paths.push(ch);
+            i += ch.len_utf8();
+        }
+    }
 
-        let is_local_path = lower.starts_with("/users/")
-            || lower.starts_with("/home/")
-            || lower.starts_with("/gpfs/")
-            || lower.starts_with("/scratch/")
-            || lower.starts_with("/var/")
-            || lower.starts_with("/tmp/")
-            || lower.starts_with("file://")
-            || lower.starts_with("c:\\users\\")
-            || lower.starts_with("c:/users/")
-            || lower.contains("/users/")
-            || lower.contains("/home/")
-            || lower.contains("\\users\\");
+    // Pass 2: Redact unapproved emails and CAS RNs (including prefixed/punctuated tokens).
+    let mut tokens: Vec<String> = Vec::new();
+    for raw_tok in after_paths.split_whitespace() {
+        let stripped = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '!' | '?'
+            )
+        });
+        let email_candidate = stripped
+            .strip_prefix("mailto:")
+            .or_else(|| stripped.strip_prefix("MAILTO:"))
+            .unwrap_or(stripped);
 
         let is_email = !allow_email
-            && stripped.contains('@')
-            && stripped.split('@').count() == 2
-            && stripped
+            && email_candidate.contains('@')
+            && email_candidate.split('@').count() == 2
+            && email_candidate
                 .split('@')
                 .nth(1)
-                .is_some_and(|dom| dom.contains('.') && !dom.starts_with('.'));
+                .is_some_and(|dom| dom.contains('.') && !dom.starts_with('.') && !dom.ends_with('.'));
 
-        let is_cas = looks_like_cas_rn(stripped);
+        let is_cas = token_contains_cas_rn(stripped);
 
-        if is_local_path {
-            redactions.push(format!("{field_name}:redacted_local_path"));
-            tokens.push("[REDACTED_PATH]".to_string());
-        } else if is_email {
+        if is_email {
             redactions.push(format!("{field_name}:redacted_email"));
             tokens.push("[REDACTED_EMAIL]".to_string());
         } else if is_cas {
@@ -227,11 +336,17 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
     }
 
     let mut pii_redactions_applied = Vec::new();
+    let clean_reaction_id = scrub_text_field(
+        "reaction_id",
+        req.reaction_id.trim(),
+        false,
+        &mut pii_redactions_applied,
+    );
     let clean_title = scrub_text_field("title", &req.title, false, &mut pii_redactions_applied);
     let clean_notes = req
         .notes
         .as_deref()
-        .map(|n| scrub_text_field("notes", n, req.allow_depositor_email, &mut pii_redactions_applied));
+        .map(|n| scrub_text_field("notes", n, false, &mut pii_redactions_applied));
 
     let clean_email = match (&req.depositor_email, req.allow_depositor_email) {
         (Some(email), true) if !email.trim().is_empty() => Some(email.trim().to_string()),
@@ -249,7 +364,8 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
         .filter(|s| !s.is_empty())
         .map(|s| scrub_text_field("doi_or_preprint", s, false, &mut pii_redactions_applied));
 
-    let ready_for_public_submission = !req.embargo_until_doi || clean_doi.is_some();
+    let ready_for_public_submission =
+        !req.embargo_until_doi || clean_doi.as_deref().is_some_and(is_valid_doi);
 
     // Build ORD Reaction v0.3 `inputs` and `outcomes`
     let mut inputs_map = serde_json::Map::new();
@@ -265,10 +381,14 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
             &mut pii_redactions_applied,
         );
 
-        let mut identifiers = vec![json!({
-            "type": "SMILES",
-            "value": comp.smiles.trim(),
-        })];
+        let trimmed_smiles = comp.smiles.trim();
+        let mut identifiers = Vec::new();
+        if !trimmed_smiles.is_empty() {
+            identifiers.push(json!({
+                "type": "SMILES",
+                "value": trimmed_smiles,
+            }));
+        }
         if let Some(ref ik) = comp.inchikey {
             identifiers.push(json!({
                 "type": "INCHI_KEY",
@@ -283,7 +403,9 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
         }
 
         if comp.role == OrdComponentRole::Product {
-            product_smiles_list.push(comp.smiles.trim().to_string());
+            if !trimmed_smiles.is_empty() {
+                product_smiles_list.push(trimmed_smiles.to_string());
+            }
             let mut measurements = Vec::new();
             if let Some(y) = req.yield_pct {
                 measurements.push(json!({
@@ -312,8 +434,8 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
                 "measurements": measurements,
             }));
         } else {
-            if comp.role == OrdComponentRole::Reactant {
-                reactant_smiles_list.push(comp.smiles.trim().to_string());
+            if comp.role == OrdComponentRole::Reactant && !trimmed_smiles.is_empty() {
+                reactant_smiles_list.push(trimmed_smiles.to_string());
             }
             let amount = if let Some(mmol) = comp.amount_mmol {
                 json!({ "moles": { "value": mmol, "units": "MILLIMOLE" } })
@@ -373,9 +495,36 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
         );
     }
 
+    let pressure_json = if req.conditions.pressure_atm.is_some()
+        || req
+            .conditions
+            .atmosphere
+            .as_deref()
+            .is_some_and(|a| !a.trim().is_empty())
+    {
+        let mut p_obj = serde_json::Map::new();
+        let atm_type = req
+            .conditions
+            .atmosphere
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("NITROGEN");
+        p_obj.insert("atmosphere".to_string(), json!({ "type": atm_type }));
+        if let Some(atm) = req.conditions.pressure_atm {
+            p_obj.insert(
+                "setpoint".to_string(),
+                json!({ "value": atm, "units": "ATMOSPHERE" }),
+            );
+        }
+        Some(Value::Object(p_obj))
+    } else {
+        None
+    };
+
     let ord_reaction_json = json!({
         "schema_version": "ord-schema-v0.3",
-        "reaction_id": req.reaction_id.trim(),
+        "reaction_id": clean_reaction_id,
         "identifiers": [
             {
                 "type": "REACTION_SMILES",
@@ -392,10 +541,7 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
             "temperature": req.conditions.temperature_c.map(|c| json!({
                 "setpoint": { "value": c, "units": "CELSIUS" }
             })),
-            "pressure": req.conditions.pressure_atm.map(|atm| json!({
-                "atmosphere": { "type": req.conditions.atmosphere.clone().unwrap_or_else(|| "NITROGEN".to_string()) },
-                "setpoint": { "value": atm, "units": "ATMOSPHERE" }
-            })),
+            "pressure": pressure_json,
             "stirring": req.conditions.stirring_rpm.map(|rpm| json!({
                 "rate": { "rpm": rpm }
             })),
@@ -432,7 +578,7 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
 
     let nmredata_manifest_json = json!({
         "manifest_version": "1.0",
-        "reaction_id": req.reaction_id.trim(),
+        "reaction_id": clean_reaction_id,
         "ord_reaction_sha256": ord_json_sha256,
         "license": req.depositor_license.as_spdx(),
         "embargo_until_doi": req.embargo_until_doi,
@@ -457,7 +603,7 @@ pub fn export_verified_ord_deposit(req: &OrdDepositRequest) -> Result<OrdDeposit
 
     Ok(OrdDepositBundle {
         schema_version: "ord-schema-v0.3".to_string(),
-        reaction_id: req.reaction_id.trim().to_string(),
+        reaction_id: clean_reaction_id,
         depositor_license: req.depositor_license,
         embargo_until_doi: req.embargo_until_doi,
         ready_for_public_submission,

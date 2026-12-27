@@ -34,9 +34,10 @@ use bondsmith_engine::v05_dto::{
 };
 #[cfg(not(feature = "viewer-only"))]
 use bondsmith_engine::v05_engine::{
-    HrmsCanvasFallback, StudyExportSnapshot, chem_check_mechanism_step_impl,
-    chem_compile_si_pdf_impl, chem_measure_3d_geometry_impl, chem_render_tlc_svg_impl,
-    ms_extract_eic_impl, ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
+    HrmsCanvasFallback, StudyExportSnapshot, attach_2d_summary_to_engine,
+    attach_mzml_summary_to_engine, chem_check_mechanism_step_impl, chem_compile_si_pdf_impl,
+    chem_measure_3d_geometry_impl, chem_render_tlc_svg_impl, ms_extract_eic_impl,
+    ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
     nmr_compute_qnmr_impl, nmr_export_2d_figure_impl, nmr_fit_pseudo2d_impl,
     nmr_load_2d_spectrum_impl, nmr_pick_2d_peaks_impl, nmr_process_2d_spectrum_impl,
     nmr_render_2d_frame_nmr2_impl,
@@ -198,6 +199,83 @@ pub fn is_valid_inchikey(raw: &str) -> bool {
     bondsmith_engine::is_valid_inchikey(raw)
 }
 
+/// Maximum decoded upload size accepted by `Args::file()` (64 MiB).
+const MAX_UPLOAD_DECODED_BYTES: usize = 64 * 1024 * 1024;
+/// Exact maximum standard-base64 encoded length for `MAX_UPLOAD_DECODED_BYTES`.
+const MAX_UPLOAD_ENCODED_BYTES: usize = MAX_UPLOAD_DECODED_BYTES.div_ceil(3) * 4;
+
+static UPLOAD_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+fn upload_base_dir() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from("/uploads")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir().join(format!("bondsmith-wasm-uploads-{}", std::process::id()))
+    }
+}
+
+#[cfg(not(feature = "viewer-only"))]
+fn active_mzml_slot_path() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from("/tmp/active_mzml.mzML")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir().join(format!("bondsmith-wasm-active-mzml-{}.mzML", std::process::id()))
+    }
+}
+
+fn clear_active_mzml_slot() {
+    #[cfg(not(feature = "viewer-only"))]
+    {
+        let _ = fs::remove_file(active_mzml_slot_path());
+    }
+}
+
+fn clear_wasm_study_session(e: &EngineCore) {
+    e.v05_session().clear_study_session();
+    e.viewport_snapshots().invalidate_bsds();
+    e.viewport_snapshots().clear_nmr1();
+    e.viewport_snapshots().clear_nmr2();
+    e.sync_nmr1_snapshot();
+    clear_active_mzml_slot();
+}
+
+fn sanitize_upload_file_name(raw: &str) -> Result<String, String> {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .ok_or_else(|| "path is empty".to_owned())?;
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || Path::new(trimmed).components().count() != 1
+        || !matches!(
+            Path::new(trimmed).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err("invalid upload file name".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Named arguments of one call.
 struct Args(Map<String, Value>);
 
@@ -228,35 +306,62 @@ impl Args {
             .ok_or_else(|| format!("missing argument `{key}`"))
     }
 
-    /// The file named by `path`, with the contents sent as `bytesBase64` (if any) in place.
+    /// The file named by `path`, with the contents sent as `bytesBase64` (if any) mounted under
+    /// an isolated `/uploads/<counter>/<sanitized_file_name>` directory so uploads can never
+    /// overwrite or delete `/samples/bmrb/*`.
     fn file(&mut self) -> Result<InputFile, String> {
-        let path: String = self.req("path")?;
-        let path = PathBuf::from(path.trim());
+        let raw_path: String = self.req("path")?;
+        let trimmed_path = raw_path.trim();
+        let path = PathBuf::from(trimmed_path);
         if path.file_name().is_none() {
             return Err("path is empty".to_owned());
         }
         let Some(encoded) = self.opt::<String>("bytesBase64")? else {
             return Ok(InputFile {
                 path,
+                display_name: None,
                 mounted: None,
+                mounted_dir: None,
             });
         };
-        let bytes = BASE64
-            .decode(encoded.trim())
-            .map_err(|e| format!("cannot decode `{}`: {e}", path.display()))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let encoded_trimmed = encoded.trim();
+        if encoded_trimmed.len() > MAX_UPLOAD_ENCODED_BYTES {
+            return Err(format!(
+                "uploaded file exceeds 64 MiB limit ({} encoded bytes)",
+                encoded_trimmed.len()
+            ));
         }
-        fs::write(&path, bytes).map_err(|e| e.to_string())?;
-        let mounted = Some(path.clone());
-        Ok(InputFile { path, mounted })
+        let file_name = sanitize_upload_file_name(trimmed_path)?;
+        let bytes = BASE64
+            .decode(encoded_trimmed)
+            .map_err(|e| format!("cannot decode `{file_name}`: {e}"))?;
+        if bytes.len() > MAX_UPLOAD_DECODED_BYTES {
+            return Err(format!(
+                "uploaded file exceeds 64 MiB limit ({} bytes)",
+                bytes.len()
+            ));
+        }
+        let counter = UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let upload_dir = upload_base_dir().join(counter.to_string());
+        fs::create_dir_all(&upload_dir).map_err(|e| e.to_string())?;
+        let mounted_path = upload_dir.join(&file_name);
+        fs::write(&mounted_path, bytes).map_err(|e| e.to_string())?;
+        Ok(InputFile {
+            path: mounted_path.clone(),
+            display_name: Some(file_name),
+            mounted: Some(mounted_path),
+            mounted_dir: Some(upload_dir),
+        })
     }
 }
 
 /// An uploaded file that lives as long as the command that reads it.
 struct InputFile {
     path: PathBuf,
+    #[cfg_attr(feature = "viewer-only", allow(dead_code))]
+    display_name: Option<String>,
     mounted: Option<PathBuf>,
+    mounted_dir: Option<PathBuf>,
 }
 
 impl InputFile {
@@ -269,6 +374,9 @@ impl Drop for InputFile {
     fn drop(&mut self) {
         if let Some(path) = &self.mounted {
             let _ = fs::remove_file(path);
+        }
+        if let Some(dir) = &self.mounted_dir {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }
@@ -634,9 +742,18 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             Ok(Value::Null)
         }
         "study_state" => reply(e.study_state("")),
-        "study_open_path" => reply(payload::open_study(e, args.file()?.path())?),
+        "study_open_path" => {
+            let file = args.file()?;
+            let study = payload::open_study(e, file.path())?;
+            clear_wasm_study_session(e);
+            reply(study)
+        }
         "study_export_bytes" => reply(payload::study_bytes(e)?),
-        "study_open_lab_example" => reply(e.open_lab_example(&args.req::<String>("exampleId")?)?),
+        "study_open_lab_example" => {
+            let res = e.open_lab_example(&args.req::<String>("exampleId")?)?;
+            clear_wasm_study_session(e);
+            reply(res)
+        }
         "study_run_pre_submission_audit" => {
             let req: Option<PreSubmissionAuditRequestDto> = args.opt("req")?;
             reply(run_pre_submission_audit_impl(e, req.as_ref())?)
@@ -730,10 +847,9 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         "nmr_load_2d_spectrum" => {
             let file = args.file()?;
             let v05 = e.v05_session();
-            reply(nmr_load_2d_spectrum_impl(
-                &file.path().to_string_lossy(),
-                &v05,
-            )?)
+            let summary = nmr_load_2d_spectrum_impl(&file.path().to_string_lossy(), &v05)?;
+            attach_2d_summary_to_engine(e, &summary);
+            reply(summary)
         }
         #[cfg(not(feature = "viewer-only"))]
         "nmr_process_2d_spectrum" => {
@@ -787,7 +903,40 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         "ms_load_mzml" => {
             let file = args.file()?;
             let v05 = e.v05_session();
-            reply(ms_load_mzml_impl(&file.path().to_string_lossy(), &v05)?)
+            let summary = if file.mounted.is_some() {
+                let slot = active_mzml_slot_path();
+                if let Some(parent) = slot.parent() {
+                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                }
+                let prev = fs::read(&slot).ok();
+                let bytes = fs::read(file.path()).map_err(|err| err.to_string())?;
+                fs::write(&slot, bytes).map_err(|err| err.to_string())?;
+                match ms_load_mzml_impl(&slot.to_string_lossy(), &v05) {
+                    Ok(mut summary) => {
+                        if let Some(ref name) = file.display_name {
+                            summary.name.clone_from(name);
+                        }
+                        summary
+                    }
+                    Err(err) => {
+                        match prev {
+                            Some(old_bytes) => {
+                                let _ = fs::write(&slot, old_bytes);
+                            }
+                            None => {
+                                let _ = fs::remove_file(&slot);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                let summary = ms_load_mzml_impl(&file.path().to_string_lossy(), &v05)?;
+                clear_active_mzml_slot();
+                summary
+            };
+            attach_mzml_summary_to_engine(e, &summary);
+            reply(summary)
         }
         #[cfg(not(feature = "viewer-only"))]
         "ms_extract_eic" => {
@@ -1222,5 +1371,134 @@ mod tests {
             assert_eq!(pda["saturation_warning"], false);
             assert_eq!(pda["is_homogeneous"], true);
         }
+    }
+
+    #[test]
+    fn bh6_p2_2_upload_size_cap_and_isolated_upload_prefix() {
+        // 1. Oversized base64 payload (> 64 MiB encoded) is rejected before decoding.
+        let oversized = "A".repeat(MAX_UPLOAD_ENCODED_BYTES + 4);
+        let mut args = Args::parse(
+            &json!({
+                "path": "huge.mzML",
+                "bytesBase64": oversized,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = args.file().err().expect("oversized upload must fail");
+        assert!(err.contains("64 MiB"), "unexpected err: {err}");
+
+        // 2. Hostile path targeting `/samples/bmrb/...` mounts under isolated upload dir and never touches target.
+        let mut args = Args::parse(
+            &json!({
+                "path": "/samples/bmrb/bmse000427_1H/acqus",
+                "bytesBase64": BASE64.encode(b"payload"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mounted_path = {
+            let file = args.file().expect("isolated upload mount");
+            assert!(
+                !file.path().starts_with("/samples"),
+                "upload must never mount under /samples: {}",
+                file.path().display()
+            );
+            assert!(
+                file.path().starts_with(upload_base_dir()),
+                "upload must mount under isolated upload base dir: {}",
+                file.path().display()
+            );
+            assert_eq!(
+                file.path().file_name().and_then(|n| n.to_str()),
+                Some("acqus")
+            );
+            assert_eq!(fs::read(file.path()).unwrap(), b"payload");
+            file.path().to_path_buf()
+        };
+        assert!(!mounted_path.exists(), "upload cleaned up on InputFile::drop");
+    }
+
+    #[cfg(not(feature = "viewer-only"))]
+    #[test]
+    fn bh6_p1_3_p1_1_p2_3_wasm_mzml_persists_for_pda_attaches_and_clears_on_study_open() {
+        let mut engine = EngineCore::new();
+        let enc = |vals: &[f64]| {
+            let mut raw = Vec::with_capacity(vals.len() * 8);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            BASE64.encode(&raw)
+        };
+        let wl_b64 = enc(&[220.0, 254.0, 280.0]);
+        let mut specs = String::new();
+        for idx in 0..7usize {
+            let t = 4.0 + idx as f64 * 0.25;
+            let env = (-(t - 4.75).powi(2) / (2.0 * 0.35_f64.powi(2))).exp();
+            let abs_b64 = enc(&[0.3 * env, 0.7 * env, 0.2 * env]);
+            specs.push_str(&format!(
+                r#"<spectrum index="{idx}" id="p={idx}" defaultArrayLength="3">
+                <cvParam accession="MS:1000806"/><scanList count="1"><scan>
+                <cvParam accession="MS:1000016" value="{t}" unitAccession="UO:0000031"/>
+                </scan></scanList><binaryDataArrayList count="2">
+                <binaryDataArray><cvParam accession="MS:1000523"/><cvParam accession="MS:1000576"/><cvParam accession="MS:1000617"/><binary>{wl_b64}</binary></binaryDataArray>
+                <binaryDataArray><cvParam accession="MS:1000523"/><cvParam accession="MS:1000576"/><cvParam accession="MS:1000618"/><binary>{abs_b64}</binary></binaryDataArray>
+                </binaryDataArrayList></spectrum>"#
+            ));
+        }
+        let pda_xml = format!(
+            r#"<mzML><run id="wasm_pda_slot"><spectrumList count="7">{specs}</spectrumList></run></mzML>"#
+        );
+
+        // 1. Load via `ms_load_mzml` with `bytesBase64` -> persists in replaceable slot and attaches to engine.
+        let load_args = json!({
+            "path": "my_run.mzML",
+            "bytesBase64": BASE64.encode(pda_xml.as_bytes()),
+        })
+        .to_string();
+        let loaded: Value = serde_json::from_str(
+            &run_json(&mut engine, "ms_load_mzml", &load_args).expect("ms_load_mzml"),
+        )
+        .unwrap();
+        assert_eq!(loaded["name"], "my_run.mzML");
+        assert!(active_mzml_slot_path().is_file());
+        assert!(
+            engine
+                .list_compound_spectra(None)
+                .unwrap()
+                .iter()
+                .any(|s| s.vendor == "mzml" && s.name == "my_run.mzML"),
+            "ms_load_mzml must attach summary to EngineCore"
+        );
+
+        // 2. Follow-up `ms_analyze_pda_homogeneity` without `mzml_path` / `mzml_bytes_b64` succeeds using active slot!
+        let pda_args = json!({
+            "req": {
+                "start_min": 4.2,
+                "end_min": 5.3,
+                "noise_floor_au": 0.01
+            }
+        })
+        .to_string();
+        let pda: Value = serde_json::from_str(
+            &run_json(&mut engine, "ms_analyze_pda_homogeneity", &pda_args)
+                .expect("follow-up PDA homogeneity from persisted active mzML"),
+        )
+        .unwrap();
+        assert_eq!(pda["is_homogeneous"], true);
+
+        // 3. Opening a new study clears `v05_session` AND removes the persisted active mzML slot.
+        let exported = payload::study_bytes(&mut engine).unwrap();
+        let reopen_args = json!({
+            "path": "reopen.chemz",
+            "bytesBase64": exported.bytes_base64,
+        })
+        .to_string();
+        run_json(&mut engine, "study_open_path", &reopen_args).expect("study_open_path");
+        assert!(engine.v05_session().inner.lock().unwrap().active_mzml.is_none());
+        assert!(
+            !active_mzml_slot_path().exists(),
+            "study reset must clean active mzML slot"
+        );
     }
 }

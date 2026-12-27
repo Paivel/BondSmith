@@ -464,12 +464,13 @@ pub fn compute_stoichiometry(
     let safe_scale = sanitize_non_negative(scale_mmol);
     let safe_isolated = isolated_product_mg.and_then(sanitize_optional_non_negative);
 
-    // Select a single limiting row: explicit `is_limiting` first, else first Reactant, else first row.
+    // Select a single limiting row: explicit `is_limiting` non-Product first, else first Reactant,
+    // else first non-Product row (never a Product).
     let limiting_idx = rows
         .iter()
-        .position(|r| r.is_limiting)
+        .position(|r| r.is_limiting && r.role != StoichRole::Product)
         .or_else(|| rows.iter().position(|r| r.role == StoichRole::Reactant))
-        .or_else(|| (!rows.is_empty()).then_some(0));
+        .or_else(|| rows.iter().position(|r| r.role != StoichRole::Product));
 
     let limiting_id = limiting_idx
         .map(|i| rows[i].component_id.clone())
@@ -2734,4 +2735,62 @@ fn format_delimited(rows: &[StoichRowResult], sep: char, is_csv: bool) -> String
     }
 
     out
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn row(id: &str, role: StoichRole, is_limiting: bool, equiv: f64) -> StoichRowInput {
+        StoichRowInput {
+            component_id: id.to_owned(),
+            name: id.to_owned(),
+            role,
+            formula: "C6H6".to_owned(),
+            mw: 78.11,
+            equivalents: equiv,
+            density_g_ml: None,
+            molarity_m: None,
+            purity_pct: 100.0,
+            is_limiting,
+        }
+    }
+
+    #[test]
+    fn compute_stoichiometry_never_selects_product_as_limiting_reactant() {
+        // Product marked `is_limiting = true` must be ignored in favor of Reactant.
+        let table = compute_stoichiometry(
+            &[
+                row("prod", StoichRole::Product, true, 1.0),
+                row("sm", StoichRole::Reactant, false, 1.0),
+            ],
+            2.0,
+            None,
+        );
+        assert_eq!(table.limiting_id, "sm");
+        assert!(!table.rows[0].is_limiting);
+        assert!(table.rows[1].is_limiting);
+
+        // Product first with Reagent fallback: picks Reagent, never Product.
+        let table_reagent = compute_stoichiometry(
+            &[
+                row("prod", StoichRole::Product, true, 1.0),
+                row("reag", StoichRole::Reagent, false, 1.5),
+            ],
+            2.0,
+            None,
+        );
+        assert_eq!(table_reagent.limiting_id, "reag");
+        assert!(!table_reagent.rows[0].is_limiting);
+        assert!(table_reagent.rows[1].is_limiting);
+
+        // Only Product rows: no limiting reactant selected.
+        let table_only_prod = compute_stoichiometry(
+            &[row("prod", StoichRole::Product, true, 1.0)],
+            2.0,
+            None,
+        );
+        assert!(table_only_prod.limiting_id.is_empty());
+        assert!(!table_only_prod.rows[0].is_limiting);
+    }
 }

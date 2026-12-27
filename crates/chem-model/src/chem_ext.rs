@@ -1315,7 +1315,12 @@ fn alphabetical_suffix(mut index: usize) -> String {
 }
 
 fn substitute_markush_smiles(core: &str, subst_map: &BTreeMap<u16, &str>) -> String {
-    let mut max_ring = find_max_smiles_ring_digit(core);
+    let (mut used_rings, max_ring) = collect_used_smiles_ring_digits(core);
+    let mut next_ring = if max_ring == 0 {
+        1
+    } else {
+        (max_ring % 99) + 1
+    };
     let bytes = core.as_bytes();
     let mut out = String::with_capacity(core.len() + 32);
     let mut i = 0usize;
@@ -1334,7 +1339,7 @@ fn substitute_markush_smiles(core: &str, subst_map: &BTreeMap<u16, &str>) -> Str
                 i = after_placeholder + 1;
                 continue;
             }
-            let normalized = normalize_fragment_smiles(cleaned, &mut max_ring);
+            let normalized = normalize_fragment_smiles(cleaned, &mut used_rings, &mut next_ring);
             out.push('(');
             out.push_str(&normalized);
             out.push(')');
@@ -1348,23 +1353,35 @@ fn substitute_markush_smiles(core: &str, subst_map: &BTreeMap<u16, &str>) -> Str
         {
             let cleaned = strip_leading_attachment_marker(raw_frag);
             let at_end = after_placeholder == bytes.len();
+            let at_start = out.is_empty() || out.ends_with('.');
+            let at_branch_end = at_end || matches!(bytes[after_placeholder], b')' | b'.');
+
             if is_hydrogen_fragment(cleaned)
-                && !out.is_empty()
-                && at_end
+                && !at_start
+                && !out.ends_with('(')
                 && can_elide_hydrogen_branch(&out)
             {
                 i = after_placeholder;
                 continue;
             }
-            let normalized = normalize_fragment_smiles(cleaned, &mut max_ring);
-            let needs_parens = !out.is_empty()
-                && !at_end
-                && !out.ends_with('(')
-                && bytes[after_placeholder] != b')'
-                && normalized.len() > 1
-                && !normalized.starts_with('[');
-            if needs_parens {
+            let normalized = normalize_fragment_smiles(cleaned, &mut used_rings, &mut next_ring);
+            if (at_start || out.ends_with('(')) && !at_branch_end {
+                // Leading placeholder (e.g., `[*:1]c1ccccc1`): keep the attachment atom
+                // (first atom of `normalized`) as the active SMILES head so the following core
+                // atom bonds to it rather than the tail of `normalized`.
+                out.push_str(&format_leading_fragment_smiles(&normalized));
+            } else if !at_start && !at_branch_end && !out.ends_with('(') {
+                // Inline unparenthesized placeholder (e.g., `CC[*:1]C` with `F` or `[N+](=O)[O-]`):
+                // wrap the substituent in parentheses so the following atom remains bonded to the
+                // preceding core atom instead of bonding onto the substituent.
+                let leading_bond = match out.as_bytes().last().copied() {
+                    Some(b'-' | b'=' | b'#' | b'$' | b'/' | b'\\') => out.pop(),
+                    _ => None,
+                };
                 out.push('(');
+                if let Some(bond_ch) = leading_bond {
+                    out.push(bond_ch);
+                }
                 out.push_str(&normalized);
                 out.push(')');
             } else {
@@ -1381,6 +1398,120 @@ fn substitute_markush_smiles(core: &str, subst_map: &BTreeMap<u16, &str>) -> Str
     }
 
     out
+}
+
+/// Rewrites a monovalent substituent SMILES fragment for placement at the start of a core
+/// (e.g. `[*:1]c1ccccc1`), keeping its first (attachment) atom as the active SMILES head so the
+/// immediately following core atom bonds to the attachment atom rather than the fragment's tail.
+///
+/// Examples:
+/// - `OC` -> `O(C)` (so `O(C)c1ccccc1` = anisole, not `OCc1ccccc1` = benzyl alcohol)
+/// - `[N+](=O)[O-]` -> `[N+](=O)([O-])` (nitrobenzene)
+/// - `c2ccccn2` -> `c2(ccccn2)` (2-phenylpyridine)
+/// - `=O` -> `O=`
+/// - `F` -> `F`
+fn format_leading_fragment_smiles(frag: &str) -> String {
+    let bytes = frag.as_bytes();
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    // Handle an explicit leading bond symbol on the fragment (e.g. `*=O` -> `=O` -> `O=`).
+    let (trailing_bond, body) = match bytes[0] {
+        b'-' | b'=' | b'#' | b'$' => (Some(bytes[0] as char), &frag[1..]),
+        b'/' => (Some('\\'), &frag[1..]),
+        b'\\' => (Some('/'), &frag[1..]),
+        _ => (None, frag),
+    };
+    if body.is_empty() {
+        return frag.to_owned();
+    }
+
+    let b = body.as_bytes();
+    let mut p = 0usize;
+
+    // 1. Consume the first atom token (`[...]`, `Cl`, `Br`, or single organic-subset atom).
+    if b[0] == b'[' {
+        let Some(close) = body.find(']') else {
+            return frag.to_owned();
+        };
+        p = close + 1;
+    } else if body.starts_with("Cl") || body.starts_with("Br") {
+        p = 2;
+    } else if let Some(ch) = body.chars().next() {
+        p = ch.len_utf8();
+    }
+
+    // 2. Consume ring-closure tokens attached directly to the first atom (including optional
+    //    bond symbol directly preceding a ring digit).
+    while p < b.len() {
+        if b[p].is_ascii_digit() {
+            p += 1;
+        } else if b[p] == b'%'
+            && p + 2 < b.len()
+            && b[p + 1].is_ascii_digit()
+            && b[p + 2].is_ascii_digit()
+        {
+            p += 3;
+        } else if matches!(b[p], b'-' | b'=' | b'#' | b'$' | b':' | b'/' | b'\\') {
+            if p + 1 < b.len() && b[p + 1].is_ascii_digit() {
+                p += 2;
+            } else if p + 3 < b.len()
+                && b[p + 1] == b'%'
+                && b[p + 2].is_ascii_digit()
+                && b[p + 3].is_ascii_digit()
+            {
+                p += 4;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // 3. Consume any already-parenthesized branches hanging off the first atom.
+    while p < b.len() && b[p] == b'(' {
+        let mut depth = 0usize;
+        let mut in_bracket = false;
+        let mut q = p;
+        while q < b.len() {
+            match b[q] {
+                b'[' => in_bracket = true,
+                b']' => in_bracket = false,
+                b'(' if !in_bracket => depth += 1,
+                b')' if !in_bracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        q += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            q += 1;
+        }
+        if depth != 0 {
+            return frag.to_owned();
+        }
+        p = q;
+    }
+
+    let head = &body[..p];
+    let tail = &body[p..];
+    let mut res = String::with_capacity(frag.len() + 2);
+    res.push_str(head);
+    if !tail.is_empty() && !tail.starts_with('.') {
+        res.push('(');
+        res.push_str(tail);
+        res.push(')');
+    } else {
+        res.push_str(tail);
+    }
+    if let Some(bond_ch) = trailing_bond {
+        res.push(bond_ch);
+    }
+    res
 }
 
 fn parse_rgroup_placeholder(s: &str, start: usize) -> Option<(u16, usize)> {
@@ -1479,15 +1610,20 @@ fn can_elide_hydrogen_branch(prefix: &str) -> bool {
     true
 }
 
-fn normalize_fragment_smiles(frag: &str, max_ring: &mut u32) -> String {
+fn normalize_fragment_smiles(
+    frag: &str,
+    used_rings: &mut [bool; 100],
+    next_ring: &mut u32,
+) -> String {
     if frag.is_empty() || frag == "H" {
         return "[H]".to_owned();
     }
-    remap_smiles_ring_digits(frag, max_ring)
+    remap_smiles_ring_digits(frag, used_rings, next_ring)
 }
 
-fn find_max_smiles_ring_digit(smiles: &str) -> u32 {
+fn collect_used_smiles_ring_digits(smiles: &str) -> ([bool; 100], u32) {
     let bytes = smiles.as_bytes();
+    let mut used = [false; 100];
     let mut max_id = 0u32;
     let mut in_bracket = false;
     let mut i = 0usize;
@@ -1514,11 +1650,13 @@ fn find_max_smiles_ring_digit(smiles: &str) -> u32 {
                 && bytes[i + 2].is_ascii_digit() =>
             {
                 let d = u32::from(bytes[i + 1] - b'0') * 10 + u32::from(bytes[i + 2] - b'0');
+                used[d as usize] = true;
                 max_id = max_id.max(d);
                 i += 3;
             }
             b if !in_bracket && b.is_ascii_digit() => {
                 let d = u32::from(b - b'0');
+                used[d as usize] = true;
                 max_id = max_id.max(d);
                 i += 1;
             }
@@ -1527,10 +1665,34 @@ fn find_max_smiles_ring_digit(smiles: &str) -> u32 {
             }
         }
     }
-    max_id
+    (used, max_id)
 }
 
-fn remap_smiles_ring_digits(frag: &str, max_ring: &mut u32) -> String {
+fn allocate_unused_smiles_ring_digit(used_rings: &mut [bool; 100], next_ring: &mut u32) -> u32 {
+    let start = if (1..=99).contains(next_ring) {
+        *next_ring
+    } else {
+        1
+    };
+    for offset in 0..99u32 {
+        let cand = ((start - 1 + offset) % 99) + 1;
+        if !used_rings[cand as usize] {
+            used_rings[cand as usize] = true;
+            *next_ring = (cand % 99) + 1;
+            return cand;
+        }
+    }
+    // Every digit in 1..=99 appeared earlier; recycle within valid 1..=99 OpenSMILES range
+    // rather than emitting an invalid 3-digit `%100` token.
+    *next_ring = (start % 99) + 1;
+    start
+}
+
+fn remap_smiles_ring_digits(
+    frag: &str,
+    used_rings: &mut [bool; 100],
+    next_ring: &mut u32,
+) -> String {
     let bytes = frag.as_bytes();
     let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
     let mut out = String::with_capacity(frag.len() + 4);
@@ -1558,20 +1720,18 @@ fn remap_smiles_ring_digits(frag: &str, max_ring: &mut u32) -> String {
                 && bytes[i + 2].is_ascii_digit()
             {
                 let orig = u32::from(bytes[i + 1] - b'0') * 10 + u32::from(bytes[i + 2] - b'0');
-                let mapped = *remap.entry(orig).or_insert_with(|| {
-                    *max_ring = max_ring.saturating_add(1);
-                    *max_ring
-                });
+                let mapped = *remap
+                    .entry(orig)
+                    .or_insert_with(|| allocate_unused_smiles_ring_digit(used_rings, next_ring));
                 push_smiles_ring_token(&mut out, mapped);
                 i += 3;
                 continue;
             }
             if b.is_ascii_digit() {
                 let orig = u32::from(b - b'0');
-                let mapped = *remap.entry(orig).or_insert_with(|| {
-                    *max_ring = max_ring.saturating_add(1);
-                    *max_ring
-                });
+                let mapped = *remap
+                    .entry(orig)
+                    .or_insert_with(|| allocate_unused_smiles_ring_digit(used_rings, next_ring));
                 push_smiles_ring_token(&mut out, mapped);
                 i += 1;
                 continue;

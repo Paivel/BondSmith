@@ -14,7 +14,7 @@ use nmr_dsp::{
 use num_complex::Complex64;
 use serde_json::Value;
 
-use crate::{OracleError, SuiteReport};
+use crate::{OracleError, SuiteReport, update_max_err};
 
 fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or_else(|| panic!("expected f64: {v}"))
@@ -116,6 +116,30 @@ fn synthesize_case(case: &Value) -> (Vec<Complex64>, Vec<Complex64>) {
     (clean, noisy)
 }
 
+fn dept_peak_polarity(
+    real: &[f64],
+    offset_ppm: f64,
+    sw_ppm: f64,
+    si: usize,
+    ppm: f64,
+) -> Result<i64, String> {
+    let k_f = ((offset_ppm - ppm) / sw_ppm * si as f64).round();
+    if !k_f.is_finite() || k_f < 0.0 {
+        return Err(format!("DEPT peak index out of bounds ({k_f}) at {ppm} ppm"));
+    }
+    let k = k_f as usize;
+    let Some(&val) = real.get(k) else {
+        return Err(format!(
+            "DEPT peak index {k} out of bounds (len={}) at {ppm} ppm",
+            real.len()
+        ));
+    };
+    if !val.is_finite() || val == 0.0 {
+        return Err(format!("DEPT non-finite/zero sample ({val}) at {ppm} ppm"));
+    }
+    Ok(if val > 0.0 { 1 } else { -1 })
+}
+
 /// Run the full 120-case V6 synthetic 1D NMR oracle suite.
 ///
 /// # Errors
@@ -145,13 +169,13 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
         let cp = &case["reference_checkpoints"];
         let clean_l2 = clean_fid.iter().map(Complex64::norm_sqr).sum::<f64>().sqrt();
         let want_l2 = f(&cp["clean_fid_l2_norm"]);
-        if (clean_l2 - want_l2).abs() / want_l2.max(1.0) >= 1e-11 {
+        if !((clean_l2 - want_l2).abs() / want_l2.max(1.0) < 1e-11) {
             failures.push(format!("{id}: clean FID L2 mismatch"));
         }
         for h in cp["fid_head_checkpoints"].as_array().unwrap() {
             let idx = h["idx"].as_u64().unwrap() as usize;
             let want = Complex64::new(f(&h["re"]), f(&h["im"]));
-            if (clean_fid[idx] - want).norm() > 1e-10 * want_l2.max(1.0) {
+            if !((clean_fid[idx] - want).norm() <= 1e-10 * want_l2.max(1.0)) {
                 failures.push(format!("{id}: fid checkpoint[{idx}] mismatch"));
             }
             assertions += 2;
@@ -187,11 +211,11 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
                 let ap = auto_phase(&spec_c, &cfg);
                 let e0 = angle_diff_deg(ap.params.ph0_deg, f(&gt["expected_ph0_deg"])).abs();
                 let e1 = (ap.params.ph1_deg - f(&gt["expected_ph1_deg"])).abs();
-                max_ph0_err = max_ph0_err.max(e0);
-                max_ph1_err = max_ph1_err.max(e1);
+                update_max_err(&mut max_ph0_err, e0);
+                update_max_err(&mut max_ph1_err, e1);
                 if ap.method != AutoPhaseMethod::HighPassAcme
-                    || e0 >= f(&gt["tol_ph0_deg"])
-                    || e1 >= f(&gt["tol_ph1_deg"])
+                    || !(e0 < f(&gt["tol_ph0_deg"]))
+                    || !(e1 < f(&gt["tol_ph1_deg"]))
                 {
                     failures.push(format!("{id}: phase recovery e0={e0:.3} e1={e1:.3}"));
                 }
@@ -200,7 +224,7 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
             "grpdly_baseopt_trap" => {
                 let dec = analyze_digital_filter_raw(digmod, grpdly, digmod == 0, &noisy_fid);
                 if dec.baseopt_already_shifted != gt["expected_baseopt_already_shifted"].as_bool().unwrap()
-                    || (dec.effective_grpdly - f(&gt["expected_effective_grpdly"])).abs() >= 1e-12
+                    || !((dec.effective_grpdly - f(&gt["expected_effective_grpdly"])).abs() < 1e-12)
                 {
                     failures.push(format!("{id}: baseopt/grpdly guard mismatch"));
                 }
@@ -212,9 +236,11 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
                     let target = f(pk_ppm);
                     let k_est = ((offset_ppm - target) / sw_ppm * si as f64).round() as usize;
                     let lo = k_est.saturating_sub(40);
-                    let hi = (k_est + 40).min(si - 1);
-                    let mx = real[lo..=hi].iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    if mx <= 50.0 {
+                    let hi = (k_est + 40).min(real.len().saturating_sub(1));
+                    let slice = real.get(lo..=hi).unwrap_or(&[]);
+                    let slice_finite = !slice.is_empty() && slice.iter().all(|v| v.is_finite());
+                    let mx = slice.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    if !slice_finite || !(mx > 50.0) {
                         failures.push(format!("{id}: missing positive peak at {target} ppm"));
                     }
                     assertions += 1;
@@ -226,7 +252,7 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
                 let ap = auto_phase(&spec_c, &cfg);
                 let e0 = angle_diff_deg(ap.params.ph0_deg, f(&gt["expected_ph0_deg"])).abs();
                 let e1 = (ap.params.ph1_deg - f(&gt["expected_ph1_deg"])).abs();
-                if e0 >= f(&gt["tol_ph0_deg"]) || e1 >= f(&gt["tol_ph1_deg"]) {
+                if !(e0 < f(&gt["tol_ph0_deg"])) || !(e1 < f(&gt["tol_ph1_deg"])) {
                     failures.push(format!("{id}: hump/presat e0={e0:.3} e1={e1:.3}"));
                 }
                 if gt.get("expected_water_mask_halfwidth_ppm").is_some() && !ap.water_mask_applied {
@@ -248,20 +274,20 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
                 if let Some(sr) = auto_reference_solvent(&real, offset_ppm, sw_hz, sfo1, nuc, solv, Some(temp_k)) {
                     let err = (sr.delta_ppm - f(&gt["expected_delta_shift_ppm"])).abs();
                     if nuc == "1H" {
-                        max_1h_ref_err = max_1h_ref_err.max(err);
+                        update_max_err(&mut max_1h_ref_err, err);
                     } else {
-                        max_13c_ref_err = max_13c_ref_err.max(err);
+                        update_max_err(&mut max_13c_ref_err, err);
                     }
-                    if err >= f(&gt["tol_ppm"]) {
+                    if !(err < f(&gt["tol_ppm"])) {
                         failures.push(format!("{id}: solvent ref err={err:.5} ppm"));
                     }
-                    if solv == "D2O" && (d2o_hod_ppm(temp_k) - f(&gt["expected_ref_ppm"])).abs() >= 1e-5 {
+                    if solv == "D2O" && !((d2o_hod_ppm(temp_k) - f(&gt["expected_ref_ppm"])).abs() < 1e-5) {
                         failures.push(format!("{id}: D2O(T) mismatch"));
                     }
                     if let Some(xi_map) = gt.get("iupac_xi_ratios").and_then(Value::as_object) {
                         for (xnuc, xval) in xi_map {
                             let sf = propagate_iupac_xi_sf(500.0, xnuc).unwrap_or(0.0);
-                            if (sf - 5.0 * f(xval)).abs() >= 1e-9 {
+                            if !((sf - 5.0 * f(xval)).abs() < 1e-9) {
                                 failures.push(format!("{id}: IUPAC Xi mismatch for {xnuc}"));
                             }
                         }
@@ -277,8 +303,8 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
                 let e0 = angle_diff_deg(ap.params.ph0_deg, f(&gt["expected_ph0_deg"])).abs();
                 let e1 = (ap.params.ph1_deg - f(&gt["expected_ph1_deg"])).abs();
                 if ap.method != AutoPhaseMethod::WingSymmetry
-                    || e0 >= f(&gt["tol_ph0_deg"])
-                    || e1 >= f(&gt["tol_ph1_deg"])
+                    || !(e0 < f(&gt["tol_ph0_deg"]))
+                    || !(e1 < f(&gt["tol_ph1_deg"]))
                 {
                     failures.push(format!("{id}: DEPT phase e0={e0:.3} e1={e1:.3}"));
                 }
@@ -286,10 +312,10 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
                 for pk in gt["expected_polarities"].as_array().unwrap() {
                     let ppm = f(&pk["ppm"]);
                     let want = pk["sign"].as_i64().unwrap();
-                    let k = ((offset_ppm - ppm) / sw_ppm * si as f64).round() as usize;
-                    let got = if real[k] > 0.0 { 1 } else { -1 };
-                    if got != want {
-                        failures.push(format!("{id}: DEPT polarity mismatch at {ppm} ppm"));
+                    match dept_peak_polarity(&real, offset_ppm, sw_ppm, si, ppm) {
+                        Ok(got) if got == want => {}
+                        Ok(_) => failures.push(format!("{id}: DEPT polarity mismatch at {ppm} ppm")),
+                        Err(msg) => failures.push(format!("{id}: {msg}")),
                     }
                     assertions += 1;
                 }
@@ -302,7 +328,7 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
                 let sig = haar_mad_sigma(&real);
                 let want_sig = f(&gt["expected_freq_noise_sigma"]);
                 let e0 = angle_diff_deg(ap.params.ph0_deg, f(&case["ph0_deg"])).abs();
-                if sig <= 0.25 * want_sig || sig >= 1.5 * want_sig || e0 >= 12.0 {
+                if !(sig > 0.25 * want_sig) || !(sig < 1.5 * want_sig) || !(e0 < 12.0) {
                     failures.push(format!("{id}: low-SNR sig={sig:.2} vs {want_sig:.2}, e0={e0:.2}"));
                 }
                 assertions += 2;
@@ -345,4 +371,24 @@ pub fn run_v6_synthetic_nmr(oracle_root: &Path) -> Result<SuiteReport, OracleErr
         failures,
         metrics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dept_peak_polarity;
+
+    #[test]
+    fn bh2_p2_1_dept_peak_polarity_lookup_handles_oob_and_nan_without_panicking() {
+        let real = vec![10.0, -5.0, f64::NAN, 0.0];
+        assert_eq!(dept_peak_polarity(&real, 100.0, 100.0, 4, 100.0).unwrap(), 1);
+        assert_eq!(dept_peak_polarity(&real, 100.0, 100.0, 4, 75.0).unwrap(), -1);
+        // Out of bounds (ppm below axis -> k >= real.len())
+        assert!(dept_peak_polarity(&real, 100.0, 100.0, 4, -50.0).is_err());
+        // Negative index (ppm above offset_ppm)
+        assert!(dept_peak_polarity(&real, 100.0, 100.0, 4, 150.0).is_err());
+        // NaN sample
+        assert!(dept_peak_polarity(&real, 100.0, 100.0, 4, 50.0).is_err());
+        // Zero sample
+        assert!(dept_peak_polarity(&real, 100.0, 100.0, 4, 25.0).is_err());
+    }
 }

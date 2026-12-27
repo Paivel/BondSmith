@@ -750,3 +750,140 @@ fn wide_sweep_organometallic_hydride_and_paramagnetic_unclipped() {
     let direct = analyze_wide_sweep_1d(&ppm_axis, &spectrum, sf_mhz, &cfg).expect("direct wide-sweep");
     assert_eq!(direct.peaks.len(), 5);
 }
+
+#[test]
+fn bh3_p0_1_wide_sweep_short_spectrum_no_clamp_panic() {
+    let cfg = WideSweepConfig::default();
+    for n in [4usize, 7, 8, 15, 16, 31, 32] {
+        let ppm_axis = linspace(10.0, 0.0, n);
+        let mut spec = vec![0.0_f64; n];
+        spec[n / 2] = 100.0;
+        let res = analyze_wide_sweep_1d(&ppm_axis, &spec, 500.0, &cfg)
+            .unwrap_or_else(|e| panic!("n={n} failed: {e}"));
+        assert_eq!(res.ppm_bounds_observed, (0.0, 10.0));
+    }
+}
+
+#[test]
+fn bh3_p0_3_pureshift_rejects_invalid_amplitude_clamp() {
+    let chunks = vec![
+        vec![Complex64::new(1.0, 0.0); 8],
+        vec![Complex64::new(1.0, 0.0); 8],
+    ];
+    for clamp in [
+        (2.0, 0.5),
+        (0.0, 2.0),
+        (-1.0, 2.0),
+        (f64::NAN, 2.0),
+        (0.5, f64::NAN),
+        (0.5, f64::INFINITY),
+    ] {
+        let cfg = PureShiftStitchConfig {
+            amplitude_clamp: clamp,
+            ..PureShiftStitchConfig::default()
+        };
+        assert!(
+            matches!(
+                stitch_pureshift_chunks(&chunks, &cfg),
+                Err(nmr_dsp::NmrDspError::InvalidParameter {
+                    param: "amplitude_clamp",
+                    ..
+                })
+            ),
+            "expected InvalidParameter for amplitude_clamp={clamp:?}"
+        );
+    }
+}
+
+#[test]
+fn bh3_p0_5_caps_zero_fill_size_in_wide_sweep_and_pureshift() {
+    let fid = vec![Complex64::new(1.0, 0.0); 16];
+    let ws_cfg = WideSweepConfig::default();
+    for bad_si in [(1usize << 24) + 1, usize::MAX] {
+        assert!(
+            matches!(
+                process_wide_sweep_fid_1d(&fid, 10_000.0, 500.0, 5.0, bad_si, 1.0, &ws_cfg),
+                Err(nmr_dsp::NmrDspError::InvalidParameter {
+                    param: "zero_fill_size",
+                    ..
+                })
+            ),
+            "process_wide_sweep_fid_1d must reject zero_fill_size={bad_si}"
+        );
+    }
+
+    let chunks = vec![
+        vec![Complex64::new(1.0, 0.0); 8],
+        vec![Complex64::new(1.0, 0.0); 8],
+    ];
+    for bad_si in [0usize, (1usize << 24) + 1, usize::MAX] {
+        let ps_cfg = PureShiftStitchConfig {
+            zero_fill_size: Some(bad_si),
+            ..PureShiftStitchConfig::default()
+        };
+        assert!(
+            matches!(
+                stitch_pureshift_chunks(&chunks, &ps_cfg),
+                Err(nmr_dsp::NmrDspError::InvalidParameter {
+                    param: "zero_fill_size",
+                    ..
+                })
+            ),
+            "stitch_pureshift_chunks must reject zero_fill_size={bad_si}"
+        );
+    }
+}
+
+#[test]
+fn bh3_p2_1_vt_eyring_and_axis_reject_non_finite_or_non_positive() {
+    let freq = linspace(1450.0, 1600.0, 32);
+    let spec = bloch_mcconnell_2site_lineshape(&freq, 1500.0, 1550.0, 0.5, 20.0, 2.0, 2.0).unwrap();
+    let traces: Vec<VtSpectrumTrace> = [290.0, 300.0, 310.0]
+        .into_iter()
+        .map(|te_k| VtSpectrumTrace {
+            te_k,
+            freq_hz: freq.clone(),
+            spectrum: spec.clone(),
+            pop_a_override: None,
+        })
+        .collect();
+
+    let bad_cfgs = [
+        VtFitConfig::new(f64::NAN, 1550.0, 0.5, 2.0, 2.0),
+        VtFitConfig::new(1500.0, f64::INFINITY, 0.5, 2.0, 2.0),
+        VtFitConfig::new(1500.0, 1550.0, 0.5, 0.0, 2.0),
+        VtFitConfig::new(1500.0, 1550.0, 0.5, 2.0, -1.0),
+        VtFitConfig::new(1500.0, 1550.0, 0.5, f64::NAN, 2.0),
+        VtFitConfig {
+            reference_temp_k: 0.0,
+            ..VtFitConfig::new(1500.0, 1550.0, 0.5, 2.0, 2.0)
+        },
+        VtFitConfig {
+            reference_temp_k: f64::NAN,
+            ..VtFitConfig::new(1500.0, 1550.0, 0.5, 2.0, 2.0)
+        },
+    ];
+    for cfg in bad_cfgs {
+        assert!(
+            matches!(
+                fit_vt_bloch_mcconnell_eyring(&traces, &cfg),
+                Err(nmr_dsp::NmrDspError::InvalidParameter { .. })
+            ),
+            "expected InvalidParameter for {cfg:?}"
+        );
+    }
+
+    // Non-finite axis / spectrum rejected by validate_axis_and_spectrum.
+    let mut bad_axis = freq.clone();
+    bad_axis[5] = f64::NAN;
+    assert!(matches!(
+        analyze_wide_sweep_1d(&bad_axis, &spec, 500.0, &WideSweepConfig::default()),
+        Err(nmr_dsp::NmrDspError::InvalidParameter { .. })
+    ));
+    let mut bad_spec = spec;
+    bad_spec[5] = f64::INFINITY;
+    assert!(matches!(
+        analyze_wide_sweep_1d(&freq, &bad_spec, 500.0, &WideSweepConfig::default()),
+        Err(nmr_dsp::NmrDspError::InvalidParameter { .. })
+    ));
+}

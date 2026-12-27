@@ -1211,11 +1211,10 @@ fn cli_multi_turn_study_summary_and_mcp_config_raii() {
 
     let script = format!(
         r#"#!/bin/sh
-PROMPT=""
+PROMPT="$(cat)"
 MCP_CFG=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -p) PROMPT="$2"; shift 2 ;;
     --mcp-config) MCP_CFG="$2"; shift 2 ;;
     *) shift ;;
   esac
@@ -3142,13 +3141,17 @@ fn live_model_discovery_and_test_connection_for_apis_ollama_and_clis() {
         assert!(reqs[0].1.contains("x-goog-api-key: gem-models-secret"));
     }
 
-    // 4. Subscription CLI `--version` check
+    // 4. Subscription CLI `--version` + auth status check
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = temp_dir("cli-version");
         let bin = dir.join("mock-claude-ver");
-        fs::write(&bin, "#!/bin/sh\necho 'claude-code 2.1.42'\n").unwrap();
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'\nelse\n  echo 'claude-code 2.1.42'\nfi\n",
+        )
+        .unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let settings = AiSettings {
             active_provider: ProviderKind::ClaudeCli,
@@ -3159,6 +3162,27 @@ fn live_model_discovery_and_test_connection_for_apis_ollama_and_clis() {
         assert!(res.ok, "cli test_connection: {}", res.summary);
         assert_eq!(res.detected_version.as_deref(), Some("claude-code 2.1.42"));
         assert!(!res.models.is_empty());
+
+        // Signed-out CLI must return ok: false from test_connection
+        let bin_signed_out = dir.join("mock-claude-signedout");
+        fs::write(
+            &bin_signed_out,
+            "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  echo '{\"loggedIn\":false,\"authMethod\":\"none\"}'\n  exit 1\nelse\n  echo 'claude-code 2.1.42'\nfi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin_signed_out, fs::Permissions::from_mode(0o755)).unwrap();
+        let settings_out = AiSettings {
+            active_provider: ProviderKind::ClaudeCli,
+            claude_cli_path: Some(bin_signed_out.to_string_lossy().into_owned()),
+            ..AiSettings::default()
+        };
+        let res_out = test_connection(&settings_out);
+        assert!(
+            !res_out.ok,
+            "signed-out CLI must return ok: false from test_connection: {}",
+            res_out.summary
+        );
+        assert!(res_out.summary.contains("not signed in"), "{}", res_out.summary);
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -5035,7 +5059,10 @@ fi
     assert_eq!(resp.rounds, 2);
     assert_eq!(resp.tool_calls_made.len(), 1);
     assert_eq!(resp.tool_calls_made[0].name, "lookup_reagent");
-    assert_eq!(resp.text, "HATU has formula C10H15F6N6OP.");
+    assert_eq!(
+        resp.text,
+        "Checking reagent catalog.\n\nHATU has formula C10H15F6N6OP."
+    );
 
     let calls = fs::read_to_string(&call_log).unwrap();
     let call_lines: Vec<&str> = calls.lines().collect();
@@ -5061,6 +5088,7 @@ fi
         claude_deltas,
         vec![
             "Checking reagent catalog.".to_owned(),
+            "\n\n".to_owned(),
             "HATU has formula C10H15F6N6OP.".to_owned()
         ]
     );
@@ -11335,5 +11363,519 @@ fn v11_vfy_05_r_all_p1_security_and_dos_regressions() {
     }
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn fix3_streaming_multi_round_prose_preservation_and_malformed_tool_json() {
+    use std::sync::atomic::AtomicBool;
+    use bondsmith_ai::{StreamEvent, chat_stream};
+
+    // 1. Anthropic SSE: round-1 prose + truncated tool JSON must NOT coerce to {}
+    //    and must preserve round-1 prose + "\n\n" + round-2 prose.
+    {
+        let sse_r1 = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking reagent now.\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_bad\",\"name\":\"lookup_reagent\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"HATU\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let sse_r2 = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Recovered cleanly.\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let srv = MockRawHttpServer::start(vec![
+            (200, "text/event-stream", sse_r1.to_owned()),
+            (200, "text/event-stream", sse_r2.to_owned()),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::AnthropicApi,
+            anthropic_api_key: Some(SecretString::new("sk-ant-fix3")),
+            anthropic_base_url: Some(srv.base_url.clone()),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let mut events = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "Test".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |ev| events.push(ev),
+        )
+        .expect("anthropic stream malformed json");
+        assert_eq!(resp.rounds, 2);
+        assert_eq!(resp.text, "Checking reagent now.\n\nRecovered cleanly.");
+        assert_eq!(resp.tool_calls_made.len(), 1);
+        assert!(!resp.tool_calls_made[0].ok);
+        assert!(resp.tool_calls_made[0]
+            .summary
+            .contains("invalid or truncated tool arguments JSON"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolFinish { name, ok: false, .. } if name == "lookup_reagent"
+        )));
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Delta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["Checking reagent now.", "\n\n", "Recovered cleanly."]);
+        let reqs = srv.finish();
+        assert!(
+            reqs[1].2.contains("invalid or truncated tool arguments JSON"),
+            "LLM must receive JSON parse error in tool_result: {}",
+            reqs[1].2
+        );
+    }
+
+    // 2. OpenAI SSE: round-1 prose + truncated tool JSON + round-2 prose
+    {
+        let sse_r1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Step 1.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"lookup_reagent\",\"arguments\":\"{\\\"query\\\":\\\"DMAP\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let sse_r2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Step 2.\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let srv = MockRawHttpServer::start(vec![
+            (200, "text/event-stream", sse_r1.to_owned()),
+            (200, "text/event-stream", sse_r2.to_owned()),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OpenAiCompatibleApi,
+            openai_api_key: Some(SecretString::new("sk-oai-fix3")),
+            openai_base_url: srv.base_url.clone(),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let mut events = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "Test".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |ev| events.push(ev),
+        )
+        .expect("openai stream malformed json");
+        assert_eq!(resp.text, "Step 1.\n\nStep 2.");
+        assert_eq!(resp.tool_calls_made.len(), 1);
+        assert!(!resp.tool_calls_made[0].ok);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolFinish { name, ok: false, .. } if name == "lookup_reagent"
+        )));
+        let reqs = srv.finish();
+        assert!(reqs[1].2.contains("invalid or truncated tool arguments JSON"));
+    }
+
+    // 3. Ollama NDJSON: round-1 prose + malformed string tool arguments + round-2 prose
+    {
+        let nd_r1 = concat!(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Checking local.\"},\"done\":false}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"lookup_reagent\",\"arguments\":\"{\\\"query\\\":\"}}]},\"done\":true}\n"
+        );
+        let nd_r2 = "{\"message\":{\"role\":\"assistant\",\"content\":\"Done local.\"},\"done\":true}\n";
+        let srv = MockRawHttpServer::start(vec![
+            (200, "application/x-ndjson", nd_r1.to_owned()),
+            (200, "application/x-ndjson", nd_r2.to_owned()),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OllamaLocal,
+            ollama_base_url: srv.base_url.clone(),
+            ollama_model: "qwen2.5:7b".to_owned(),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let mut events = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "Test".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |ev| events.push(ev),
+        )
+        .expect("ollama stream malformed json");
+        assert_eq!(resp.text, "Checking local.\n\nDone local.");
+        assert_eq!(resp.tool_calls_made.len(), 1);
+        assert!(!resp.tool_calls_made[0].ok);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolFinish { name, ok: false, .. } if name == "lookup_reagent"
+        )));
+        let reqs = srv.finish();
+        assert!(reqs[1].2.contains("invalid or truncated tool arguments JSON"));
+    }
+
+    // 4. Ollama fenced fallback stream: suppresses bondsmith_tool fence AND recovers from tool error!
+    {
+        let err_400 = r#"{"error":"model does not support tools"}"#;
+        let nd_r1 = concat!(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"Trying draw.\\n``\"},\"done\":false}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"`bondsmith_tool\\n{\\\"name\\\":\\\"add_molecule_to_canvas\\\",\\\"args\\\":{\\\"smiles\\\":\\\"\\\"}}\\n```\\n\"},\"done\":true}\n"
+        );
+        let nd_r2 = "{\"message\":{\"role\":\"assistant\",\"content\":\"Fixed with benzene.\\n```bondsmith_tool\\n{\\\"name\\\":\\\"add_molecule_to_canvas\\\",\\\"smiles\\\":\\\"c1ccccc1\\\"}\\n```\"},\"done\":true}\n";
+        let srv = MockRawHttpServer::start(vec![
+            (400, "application/json", err_400.to_owned()),
+            (200, "application/x-ndjson", nd_r1.to_owned()),
+            (200, "application/x-ndjson", nd_r2.to_owned()),
+        ]);
+        let settings = AiSettings {
+            active_provider: ProviderKind::OllamaLocal,
+            ollama_base_url: srv.base_url.clone(),
+            ollama_model: "llama3-no-tools".to_owned(),
+            ..AiSettings::default()
+        };
+        let mut ctx = ToolContext::new();
+        let mut deltas = Vec::new();
+        let resp = chat_stream(
+            &settings,
+            &[ChatMessage { role: ChatRole::User, content: "Draw benzene".into() }],
+            &mut ctx,
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let StreamEvent::Delta { text } = ev {
+                    deltas.push(text);
+                }
+            },
+        )
+        .expect("ollama fenced fallback error recovery");
+        assert_eq!(resp.rounds, 2, "tool error in fenced fallback must trigger recovery round");
+        assert_eq!(resp.tool_calls_made.len(), 2);
+        assert!(!resp.tool_calls_made[0].ok);
+        assert!(resp.tool_calls_made[1].ok);
+        assert!(resp.mutated_scene.is_some());
+        let streamed = deltas.concat();
+        assert!(
+            !streamed.contains("bondsmith_tool") && !streamed.contains("add_molecule_to_canvas"),
+            "fenced tool JSON leaked into Ollama fallback stream: {streamed:?}"
+        );
+        assert!(resp.text.contains("Trying draw."));
+        assert!(resp.text.contains("Fixed with benzene."));
+        let reqs = srv.finish();
+        assert!(reqs[2].2.contains("[Tool Error: add_molecule_to_canvas]"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fix3_cli_stdin_piping_fence_suppression_error_recovery_and_gemini_delta_dedup() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::AtomicBool;
+    use bondsmith_ai::{StreamEvent, chat_stream};
+
+    let dir = temp_dir("fix3-cli");
+
+    // 1. Gemini CLI stream:
+    //    - Receives prompt via stdin (with `-p ""` on argv, prompt NOT in argv)
+    //    - Suppresses ```bondsmith_tool blocks from streamed deltas
+    //    - Tracks `delta: true` chunks and skips trailing non-delta aggregate `message` so
+    //      the reply is not duplicated and the tool executes ONCE (not twice!)
+    let gemini_args = dir.join("gemini-args.txt");
+    let gemini_stdin = dir.join("gemini-stdin.txt");
+    let mock_gemini = dir.join("mock-gemini-delta");
+    fs::write(
+        &mock_gemini,
+        format!(
+            r#"#!/bin/sh
+printf '<%s>\n' "$@" > "{}"
+cat > "{}"
+printf '%s\n' '{{"type":"message","role":"assistant","content":"Drawing ethanol.\n``","delta":true}}'
+printf '%s\n' '{{"type":"message","role":"assistant","content":"`bondsmith_tool\n{{\"name\":\"add_molecule_to_canvas\",\"smiles\":\"CCO\",\"label\":\"EtOH\"}}\n```\nAll set.","delta":true}}'
+printf '%s\n' '{{"type":"message","role":"assistant","content":"Drawing ethanol.\n```bondsmith_tool\n{{\"name\":\"add_molecule_to_canvas\",\"smiles\":\"CCO\",\"label\":\"EtOH\"}}\n```\nAll set."}}'
+"#,
+            gemini_args.display(),
+            gemini_stdin.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_gemini, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings_gem = AiSettings {
+        active_provider: ProviderKind::GeminiCli,
+        gemini_cli_path: Some(mock_gemini.to_string_lossy().into_owned()),
+        ..AiSettings::default()
+    };
+    let mut ctx = ToolContext::new();
+    let mut gem_deltas = Vec::new();
+    let resp_gem = chat_stream(
+        &settings_gem,
+        &[ChatMessage {
+            role: ChatRole::User,
+            content: "SECRET_SMILES_CCO_PAYLOAD".into(),
+        }],
+        &mut ctx,
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let StreamEvent::Delta { text } = ev {
+                gem_deltas.push(text);
+            }
+        },
+    )
+    .expect("gemini stream");
+    let args_text = fs::read_to_string(&gemini_args).unwrap();
+    let stdin_text = fs::read_to_string(&gemini_stdin).unwrap();
+    assert!(
+        !args_text.contains("SECRET_SMILES_CCO_PAYLOAD"),
+        "prompt leaked onto Gemini CLI argv: {args_text}"
+    );
+    assert!(
+        args_text.contains("<-p>\n<>"),
+        "Gemini CLI must pass `-p \"\"`: {args_text}"
+    );
+    assert!(
+        stdin_text.contains("SECRET_SMILES_CCO_PAYLOAD"),
+        "Gemini CLI must receive prompt on stdin"
+    );
+    assert_eq!(
+        resp_gem.tool_calls_made.len(),
+        1,
+        "trailing non-delta aggregate message must NOT cause duplicate tool execution"
+    );
+    assert!(resp_gem.tool_calls_made[0].ok);
+    let gem_streamed = gem_deltas.concat();
+    assert!(
+        !gem_streamed.contains("bondsmith_tool") && !gem_streamed.contains("add_molecule_to_canvas"),
+        "Gemini CLI stream leaked tool fence: {gem_streamed:?}"
+    );
+    assert_eq!(
+        gem_streamed.matches("Drawing ethanol.").count(),
+        1,
+        "Gemini CLI stream duplicated aggregate message: {gem_streamed:?}"
+    );
+    assert!(gem_streamed.contains("All set."));
+
+    // 2. Codex CLI stream: suppresses ```bondsmith_tool blocks from streamed deltas
+    //    AND recovers on round 2 from a malformed JSON block in round 1!
+    let codex_turn = dir.join("codex-turn.txt");
+    let codex_r2_stdin = dir.join("codex-r2-stdin.txt");
+    let mock_codex = dir.join("mock-codex-fence");
+    fs::write(
+        &mock_codex,
+        format!(
+            r#"#!/bin/sh
+if [ ! -f "{turn}" ]; then
+  echo 1 > "{turn}"
+  cat >/dev/null
+  printf '%s\n' '{{"type":"item.updated","item":{{"id":"1","type":"agent_message","text":"Trying tool.\n```bondsmith_tool\n{{\"name\":\"add_molecule_to_canvas\",\"smiles\":\"CCO\"\n```"}}}}'
+  printf '%s\n' '{{"type":"item.completed","item":{{"id":"1","type":"agent_message","text":"Trying tool.\n```bondsmith_tool\n{{\"name\":\"add_molecule_to_canvas\",\"smiles\":\"CCO\"\n```"}}}}'
+else
+  cat > "{r2}"
+  printf '%s\n' '{{"type":"item.completed","item":{{"id":"2","type":"agent_message","text":"Fixed JSON.\n```bondsmith_tool\n{{\"name\":\"add_molecule_to_canvas\",\"smiles\":\"CCO\"}}\n```\nDone!"}}}}'
+fi
+"#,
+            turn = codex_turn.display(),
+            r2 = codex_r2_stdin.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings_codex = AiSettings {
+        active_provider: ProviderKind::CodexCli,
+        codex_cli_path: Some(mock_codex.to_string_lossy().into_owned()),
+        ..AiSettings::default()
+    };
+    let mut codex_ctx = ToolContext::new();
+    let mut codex_deltas = Vec::new();
+    let resp_codex = chat_stream(
+        &settings_codex,
+        &[ChatMessage { role: ChatRole::User, content: "Draw ethanol".into() }],
+        &mut codex_ctx,
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let StreamEvent::Delta { text } = ev {
+                codex_deltas.push(text);
+            }
+        },
+    )
+    .expect("codex stream recovery");
+    assert_eq!(resp_codex.rounds, 2, "JSON parse error must trigger round 2 recovery");
+    assert_eq!(resp_codex.tool_calls_made.len(), 2);
+    assert!(!resp_codex.tool_calls_made[0].ok);
+    assert!(resp_codex.tool_calls_made[1].ok);
+    let r2_stdin = fs::read_to_string(&codex_r2_stdin).unwrap();
+    assert!(r2_stdin.contains("[Tool Error: bondsmith_tool]"));
+    assert!(r2_stdin.contains("invalid bondsmith_tool JSON"));
+    let codex_streamed = codex_deltas.concat();
+    assert!(
+        !codex_streamed.contains("bondsmith_tool") && !codex_streamed.contains("add_molecule_to_canvas"),
+        "Codex CLI stream leaked tool fence: {codex_streamed:?}"
+    );
+    assert!(codex_streamed.contains("Trying tool."));
+    assert!(codex_streamed.contains("Fixed JSON."));
+    assert!(codex_streamed.contains("Done!"));
+
+    // 3. Claude CLI with `mcp_binary_path: Some(...)` STILL writes `{"mcpServers":{}}`
+    //    and pipes prompt on stdin without putting prompt on argv.
+    let claude_cfg_snap = dir.join("claude-cfg.json");
+    let claude_args = dir.join("claude-args.txt");
+    let claude_stdin = dir.join("claude-stdin.txt");
+    let mock_claude = dir.join("mock-claude-empty-mcp");
+    fs::write(
+        &mock_claude,
+        format!(
+            r#"#!/bin/sh
+printf '<%s>\n' "$@" > "{args}"
+cat > "{stdin}"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--mcp-config" ]; then
+    cp "$a" "{cfg}"
+  fi
+  prev="$a"
+done
+printf '%s\n' '{{"result":"ok-claude"}}'
+"#,
+            args = claude_args.display(),
+            stdin = claude_stdin.display(),
+            cfg = claude_cfg_snap.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let settings_claude = AiSettings {
+        active_provider: ProviderKind::ClaudeCli,
+        claude_cli_path: Some(mock_claude.to_string_lossy().into_owned()),
+        mcp_binary_path: Some("/usr/local/bin/bondsmith-mcp".to_owned()),
+        ..AiSettings::default()
+    };
+    let mut claude_ctx = ToolContext::new();
+    let resp_claude = AiClient::new()
+        .chat(
+            &settings_claude,
+            &[ChatMessage { role: ChatRole::User, content: "SECRET_CLAUDE_SMILES".into() }],
+            &mut claude_ctx,
+        )
+        .expect("claude sync stdin + empty mcp");
+    assert_eq!(resp_claude.text, "ok-claude");
+    let cfg_val: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_cfg_snap).unwrap()).unwrap();
+    assert_eq!(
+        cfg_val,
+        json!({ "mcpServers": {} }),
+        "in-app claude_cli must always write empty mcpServers even when mcp_binary_path is set"
+    );
+    assert!(
+        !fs::read_to_string(&claude_args)
+            .unwrap()
+            .contains("SECRET_CLAUDE_SMILES"),
+        "prompt must not appear on Claude CLI argv"
+    );
+    assert!(
+        fs::read_to_string(&claude_stdin)
+            .unwrap()
+            .contains("SECRET_CLAUDE_SMILES"),
+        "prompt must be piped via Claude CLI stdin"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fix3_pure_rust_fallbacks_for_markush_radioisotope_stoich_and_dft_charge() {
+    let engine = ToolEngine::new();
+    let specs = engine.tool_specs();
+    let add_spec = specs
+        .iter()
+        .find(|s| s.name == "add_molecule_to_canvas")
+        .expect("add_molecule_to_canvas spec");
+    assert!(
+        add_spec
+            .description
+            .contains("RDKit CoordGen with automatic pure-Rust fallback"),
+        "unexpected add_molecule_to_canvas description: {}",
+        add_spec.description
+    );
+
+    // 1. Markush `*` atom and radioisotope `[Tc]` must draw cleanly without aborting on mol.properties()
+    let mut ctx = ToolContext::new();
+    let markush_out = engine
+        .execute(
+            "add_molecule_to_canvas",
+            json!({ "smiles": "*c1ccccc1", "label": "Ph-R" }),
+            &mut ctx,
+        )
+        .expect("Markush SMILES must not fail in add_molecule_to_canvas");
+    assert!(markush_out.mutated_scene.is_some());
+    assert!(!markush_out.result["formula"].as_str().unwrap_or("").is_empty());
+
+    let tc_out = engine
+        .execute(
+            "add_molecule_to_canvas",
+            json!({ "smiles": "[Tc](=O)(Cl)Cl", "label": "Tc complex" }),
+            &mut ctx,
+        )
+        .expect("radioisotope Tc SMILES must not fail in add_molecule_to_canvas");
+    assert!(tc_out.mutated_scene.is_some());
+    assert!(tc_out.result["formula"].as_str().unwrap_or("").contains("Tc"));
+
+    // 2. Stoichiometry computes positive MW from SMILES even when RDKit is unavailable
+    let stoich_out = engine
+        .execute(
+            "calculate_stoichiometry",
+            json!({
+                "scale_mmol": 2.0,
+                "rows": [
+                    { "role": "reactant", "name": "Ethanol", "smiles": "CCO", "equivalents": 1.0, "is_limiting": true },
+                    { "role": "product", "name": "Acetic acid", "smiles": "CC(=O)O", "equivalents": 1.0 }
+                ]
+            }),
+            &mut ctx,
+        )
+        .expect("calculate_stoichiometry with smiles-only rows");
+    let rows = stoich_out.result["rows"]
+        .as_array()
+        .expect("stoich rows array");
+    let etoh_mw = rows[0]["mw"].as_f64().unwrap_or(0.0);
+    let acoh_mw = rows[1]["mw"].as_f64().unwrap_or(0.0);
+    assert!(
+        (etoh_mw - 46.068).abs() < 0.2,
+        "expected Ethanol MW ~46.07 from pure-Rust/RDKit fallback, got {etoh_mw}"
+    );
+    assert!(
+        (acoh_mw - 60.052).abs() < 0.2,
+        "expected Acetic acid MW ~60.05 from pure-Rust/RDKit fallback, got {acoh_mw}"
+    );
+
+    // 3. DFT GIAO deck infers ionic net charge via smiles_to_molecule2d (including pure-Rust fallback)
+    let pure_rust_anion = bondsmith_ai::scheme_builder::smiles_to_molecule2d_with_bridge(
+        "CC(=O)[O-]",
+        None,
+    )
+    .expect("pure-Rust SMILES parser must parse acetate anion");
+    assert_eq!(
+        pure_rust_anion.net_charge, -1,
+        "pure-Rust smiles_to_molecule2d must infer net charge -1 on acetate anion"
+    );
+    if let Ok(dft_out) = engine.execute(
+        "generate_dft_giao_deck",
+        json!({
+            "smiles": "CC(=O)[O-]",
+            "engine": "orca",
+            "title": "acetate_anion"
+        }),
+        &mut ctx,
+    ) {
+        let deck = dft_out.result["deck"].as_str().unwrap_or("");
+        assert!(
+            deck.contains("* xyz -1 1"),
+            "acetate anion ORCA deck must contain `* xyz -1 1`: {deck}"
+        );
+    }
 }
 

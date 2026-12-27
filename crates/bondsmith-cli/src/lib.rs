@@ -6,8 +6,10 @@ pub mod macro_recorder;
 pub mod vault;
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chem_layout::FontRegistry;
 use chem_model::si_docx::{
@@ -79,6 +81,129 @@ pub enum CliError {
 // Study Loader (.chem/, .chemz, or canonical Study JSON)
 // =================================================================================================
 
+/// Maximum accepted JSON file size for `load_study` / `audit_path` (64 MiB).
+pub const MAX_STUDY_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Reads a regular file into a UTF-8 `String`, rejecting non-regular files (FIFOs, devices,
+/// sockets, directories) before opening and capping the read at `max_bytes`.
+pub(crate) fn read_regular_file_to_string_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    let pre_meta = fs::metadata(path)?;
+    if !pre_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular file `{}`", path.display()),
+        ));
+    }
+    let file = File::open(path)?;
+    let post_meta = file.metadata()?;
+    if !post_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read non-regular file `{}`", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file `{}` exceeds maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file `{}` is not valid UTF-8: {err}", path.display()),
+        )
+    })
+}
+
+fn reject_leaf_symlink(dest: &Path) -> Result<(), (PathBuf, std::io::Error)> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => Err((
+            dest.to_path_buf(),
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to write through symlink `{}`", dest.display()),
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err((dest.to_path_buf(), err)),
+    }
+}
+
+/// Rejects leaf symlinks at `dest`, ensures missing parent directories exist, and exclusively
+/// creates a unique sibling temporary file using `create_new(true)` (`O_CREAT | O_EXCL` on Unix).
+pub(crate) fn create_unique_atomic_temp(
+    dest: &Path,
+    fallback_stem: &str,
+) -> Result<(PathBuf, File), (PathBuf, std::io::Error)> {
+    reject_leaf_symlink(dest)?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| (parent.to_path_buf(), err))?;
+    }
+    let stem = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_stem);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dest.with_file_name(format!(".{stem}.tmp-{pid}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err((tmp_path, err)),
+        }
+    }
+    Err((
+        dest.to_path_buf(),
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "exhausted unique temporary filename attempts for `{}`",
+                dest.display()
+            ),
+        ),
+    ))
+}
+
+/// Syncs `file` to disk, re-checks `dest` is not a leaf symlink, and atomically renames
+/// `tmp_path` onto `dest`, removing `tmp_path` on any failure.
+pub(crate) fn finalize_atomic_temp(
+    tmp_path: &Path,
+    file: File,
+    dest: &Path,
+) -> Result<(), (PathBuf, std::io::Error)> {
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(tmp_path);
+        return Err((tmp_path.to_path_buf(), err));
+    }
+    drop(file);
+    if let Err(err) = reject_leaf_symlink(dest) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(err);
+    }
+    fs::rename(tmp_path, dest).map_err(|err| {
+        let _ = fs::remove_file(tmp_path);
+        (dest.to_path_buf(), err)
+    })
+}
+
 /// Loads a [`Study`] from a `.chem/` directory, `.chemz` ZIP archive, or JSON file.
 pub fn load_study(path: impl AsRef<Path>) -> Result<Study, CliError> {
     let path = path.as_ref();
@@ -92,10 +217,12 @@ pub fn load_study(path: impl AsRef<Path>) -> Result<Study, CliError> {
     {
         return Ok(load_chemz(path)?);
     }
-    let text = fs::read_to_string(path).map_err(|source| CliError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let text = read_regular_file_to_string_bounded(path, MAX_STUDY_JSON_BYTES).map_err(
+        |source| CliError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+    )?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -427,10 +554,12 @@ pub fn audit_path(path: impl AsRef<Path>) -> Result<(StudyAuditReport, CliAuditR
         let study = load_study(path)?;
         study_to_audit_input(&study)
     } else {
-        let text = fs::read_to_string(path).map_err(|source| CliError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let text = read_regular_file_to_string_bounded(path, MAX_STUDY_JSON_BYTES).map_err(
+            |source| CliError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
         if let Ok(study) = serde_json::from_str::<Study>(&text) {
             study_to_audit_input(&study)
         } else {
@@ -1029,33 +1158,115 @@ fn builtin_acs_style() -> JournalStyle {
     }
 }
 
-fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| CliError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let tmp_name = format!(
-        ".{}.tmp-{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("bondsmith-out"),
-        std::process::id()
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes).map_err(|source| CliError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    fs::rename(&tmp_path, dest).map_err(|source| {
+/// Atomically writes `bytes` to `dest`, rejecting leaf symlinks, creating missing parent
+/// directories, using a unique sibling temporary file created with `create_new(true)`, and
+/// calling `sync_all()` before renaming.
+pub fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let (tmp_path, mut file) = create_unique_atomic_temp(dest, "bondsmith-out")
+        .map_err(|(path, source)| CliError::Io { path, source })?;
+    if let Err(source) = file.write_all(bytes) {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
-        CliError::Io {
-            path: dest.to_path_buf(),
+        return Err(CliError::Io {
+            path: tmp_path,
             source,
+        });
+    }
+    finalize_atomic_temp(&tmp_path, file, dest)
+        .map_err(|(path, source)| CliError::Io { path, source })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bh5_p0_5_atomic_writers_reject_leaf_symlinks_and_create_parent_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "bondsmith-cli-bh5-p0-5-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Missing parent directories are created automatically and no temp files remain.
+        let nested = root.join("deep").join("sub").join("output.json");
+        write_file_atomic(&nested, br#"{"ok":true}"#).expect("atomic write with missing parents");
+        assert_eq!(fs::read(&nested).unwrap(), br#"{"ok":true}"#);
+        let entries: Vec<_> = fs::read_dir(nested.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["output.json".to_owned()]);
+
+        // Macro save and VaultIndex::save_gzip also create missing parents cleanly.
+        let macro_path = root.join("macros").join("sub").join("workup.chem-macro.json");
+        let m = BondSmithMacro::new("bh5_test");
+        m.save(&macro_path).expect("macro save");
+        assert_eq!(BondSmithMacro::load(&macro_path).unwrap(), m);
+
+        let vault_path = root.join("vault").join("sub").join("index.json.gz");
+        let idx = VaultIndex::build(root.join("deep")).expect("build vault index");
+        idx.save_gzip(&vault_path).expect("vault save_gzip");
+        assert_eq!(VaultIndex::load_gzip(&vault_path).unwrap().entries.len(), idx.entries.len());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target = root.join("protected.txt");
+            fs::write(&target, b"do-not-overwrite").unwrap();
+            let live_link = root.join("live-link.json");
+            symlink(&target, &live_link).unwrap();
+            let dangling_link = root.join("dangling-link.json");
+            symlink(root.join("nonexistent-target.txt"), &dangling_link).unwrap();
+
+            assert!(write_file_atomic(&live_link, b"evil").is_err());
+            assert!(write_file_atomic(&dangling_link, b"evil").is_err());
+            assert!(m.save(&live_link).is_err());
+            assert!(m.save(&dangling_link).is_err());
+            assert!(idx.save_gzip(&live_link).is_err());
+            assert!(idx.save_gzip(&dangling_link).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"do-not-overwrite");
         }
-    })?;
-    Ok(())
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bh5_p2_3_bounded_reader_rejects_oversized_and_non_regular_files() {
+        let root = std::env::temp_dir().join(format!(
+            "bondsmith-cli-bh5-p2-3-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Directory is rejected as non-regular file.
+        let dir_err = read_regular_file_to_string_bounded(&root, 1024)
+            .expect_err("directory must be rejected");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Oversized regular file is rejected without reading unbounded bytes.
+        let big = root.join("big.json");
+        fs::write(&big, "x".repeat(256)).unwrap();
+        let size_err = read_regular_file_to_string_bounded(&big, 64)
+            .expect_err("file exceeding max_bytes must fail");
+        assert_eq!(size_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(size_err.to_string().contains("exceeds maximum allowed size"));
+
+        // Regular file within bound succeeds.
+        let ok = read_regular_file_to_string_bounded(&big, 256).expect("file within cap");
+        assert_eq!(ok.len(), 256);
+
+        #[cfg(unix)]
+        {
+            let dev_err = read_regular_file_to_string_bounded(Path::new("/dev/null"), 1024)
+                .expect_err("/dev/null char device must be rejected");
+            assert_eq!(dev_err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

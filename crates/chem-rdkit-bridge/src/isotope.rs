@@ -405,8 +405,10 @@ pub fn simulate_isotope_pattern(
 ) -> IsotopePattern {
     let formula = composition.hill_formula();
     let adduct_label = adduct.label().to_string();
-    let charge = composition.net_charge() + adduct.charge_delta();
-    let z_abs = f64::from(charge.abs().max(1));
+    let charge = composition
+        .net_charge()
+        .saturating_add(adduct.charge_delta());
+    let z_abs = f64::from(charge.unsigned_abs().max(1));
     let eff_resolution = if resolution.is_finite() && resolution > 0.0 {
         resolution
     } else {
@@ -417,7 +419,8 @@ pub fn simulate_isotope_pattern(
     let mut counts: BTreeMap<(u8, u16), u32> = BTreeMap::new();
     for (nuc, count) in composition.iter() {
         if nuc.z > 0 && count > 0 {
-            *counts.entry((nuc.z, nuc.isotope)).or_insert(0) += count;
+            let entry = counts.entry((nuc.z, nuc.isotope)).or_insert(0);
+            *entry = entry.saturating_add(count);
         }
     }
 
@@ -425,19 +428,24 @@ pub fn simulate_isotope_pattern(
     match adduct {
         IsotopeAdduct::Neutral => {}
         IsotopeAdduct::MPlusH => {
-            *counts.entry((1, 0)).or_insert(0) += 1;
+            let entry = counts.entry((1, 0)).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         IsotopeAdduct::MPlusNa => {
-            *counts.entry((11, 0)).or_insert(0) += 1;
+            let entry = counts.entry((11, 0)).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         IsotopeAdduct::MPlusK => {
-            *counts.entry((19, 0)).or_insert(0) += 1;
+            let entry = counts.entry((19, 0)).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         IsotopeAdduct::MPlusCl => {
-            *counts.entry((17, 0)).or_insert(0) += 1;
+            let entry = counts.entry((17, 0)).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         IsotopeAdduct::MPlus2H => {
-            *counts.entry((1, 0)).or_insert(0) += 2;
+            let entry = counts.entry((1, 0)).or_insert(0);
+            *entry = entry.saturating_add(2);
         }
         IsotopeAdduct::MMinusH => {
             if let Some(h_cnt) = counts.get_mut(&(1, 0))
@@ -488,11 +496,21 @@ pub fn simulate_isotope_pattern(
         if count == 0 {
             continue;
         }
-        if let Some((atom_poly, atom_mono)) = single_atom_poly(z, iso) {
-            mono_neutral_mass += atom_mono * f64::from(count);
-            let elem_poly = poly_pow(&atom_poly, count);
-            total_poly = convolve(&total_poly, &elem_poly);
-        }
+        let Some((atom_poly, atom_mono)) = single_atom_poly(z, iso) else {
+            return IsotopePattern {
+                formula,
+                adduct: adduct_label,
+                charge,
+                monoisotopic_mz: 0.0,
+                base_peak_mz: 0.0,
+                peaks: Vec::new(),
+                profile_mz: Vec::new(),
+                profile_intensity: Vec::new(),
+            };
+        };
+        mono_neutral_mass += atom_mono * f64::from(count);
+        let elem_poly = poly_pow(&atom_poly, count);
+        total_poly = convolve(&total_poly, &elem_poly);
     }
 
     // Electron mass adjustment: cation (+z) loses z electrons, anion (-z) gains |z| electrons.
@@ -675,5 +693,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn simulate_isotope_pattern_saturates_extreme_charge_and_counts_without_overflow() {
+        // i32::MIN charge with negative adduct (-1) and u32::MAX H count with +2H adduct
+        // must never panic from arithmetic overflow.
+        let mut comp_min = Composition::new();
+        comp_min.add(6, 0, 1);
+        comp_min.add(1, 0, 4);
+        comp_min.set_net_charge(i32::MIN);
+        let pat_min = simulate_isotope_pattern(&comp_min, IsotopeAdduct::MMinusH, 10_000.0);
+        assert_eq!(pat_min.charge, i32::MIN);
+        assert!(pat_min.monoisotopic_mz.is_finite());
+
+        let mut comp_max = Composition::new();
+        comp_max.add(1, 0, u32::MAX);
+        comp_max.set_net_charge(i32::MAX);
+        let pat_max = simulate_isotope_pattern(&comp_max, IsotopeAdduct::MPlus2H, 10_000.0);
+        assert_eq!(pat_max.charge, i32::MAX);
+        assert!(pat_max.peaks.is_empty());
+    }
+
+    #[test]
+    fn simulate_isotope_pattern_returns_empty_when_nuclide_unsupported() {
+        let mut comp = Composition::new();
+        comp.add(6, 0, 6);
+        // Unsupported/unknown isotope mass number for carbon -> single_atom_poly returns None.
+        comp.add(6, 999, 1);
+        let pat = simulate_isotope_pattern(&comp, IsotopeAdduct::Neutral, 10_000.0);
+        assert!(
+            pat.peaks.is_empty() && pat.monoisotopic_mz == 0.0,
+            "unsupported nuclide must return empty IsotopePattern instead of silently dropping it"
+        );
     }
 }

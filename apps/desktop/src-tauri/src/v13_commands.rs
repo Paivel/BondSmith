@@ -17,40 +17,56 @@ use bondsmith_engine::v13_ops::{
 };
 use tauri::State;
 
-#[tauri::command(async)]
-pub fn lookup_get_status() -> Result<LookupStatusDto, String> {
-    lookup_get_status_impl()
+#[tauri::command]
+pub async fn lookup_get_status() -> Result<LookupStatusDto, String> {
+    tauri::async_runtime::spawn_blocking(lookup_get_status_impl)
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn lookup_blur_reaction_preview(
+pub async fn lookup_blur_reaction_preview(
     req: BlurReactionPreviewRequest,
 ) -> Result<BlurredReactionPreview, String> {
-    lookup_blur_reaction_preview_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || lookup_blur_reaction_preview_impl(&req))
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_reaction_precedents(
+#[tauri::command]
+pub async fn lookup_reaction_precedents(
     req: ReactionLookupRequest,
 ) -> Result<ReactionLookupResponse, String> {
-    lookup_reaction_precedents_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || lookup_reaction_precedents_impl(&req))
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_compound_novelty(
+#[tauri::command]
+pub async fn lookup_compound_novelty(
     req: CompoundLookupRequest,
 ) -> Result<CompoundLookupResponse, String> {
-    lookup_compound_novelty_impl(&req)
+    tauri::async_runtime::spawn_blocking(move || lookup_compound_novelty_impl(&req))
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_reference_nmr(req: NmrRefLookupRequest) -> Result<NmrRefLookupResponse, String> {
-    lookup_reference_nmr_impl(&req)
+#[tauri::command]
+pub async fn lookup_reference_nmr(
+    req: NmrRefLookupRequest,
+) -> Result<NmrRefLookupResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || lookup_reference_nmr_impl(&req))
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
-#[tauri::command(async)]
-pub fn lookup_export_verified_ord(req: OrdDepositRequestDto) -> Result<OrdDepositBundle, String> {
-    lookup_export_verified_ord_impl(&req)
+#[tauri::command]
+pub async fn lookup_export_verified_ord(
+    req: OrdDepositRequestDto,
+) -> Result<OrdDepositBundle, String> {
+    tauri::async_runtime::spawn_blocking(move || lookup_export_verified_ord_impl(&req))
+        .await
+        .map_err(|e| format!("lookup task failed: {e}"))?
 }
 
 #[tauri::command(async)]

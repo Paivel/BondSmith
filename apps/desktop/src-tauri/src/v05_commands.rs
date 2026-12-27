@@ -74,7 +74,7 @@ pub fn nmr_pick_2d_peaks(
     nmr_pick_2d_peaks_impl(&req, &v05)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn nmr_auto_assign_2d(
     state: State<'_, DesktopState>,
     v05: State<'_, V05SessionState>,
@@ -134,7 +134,21 @@ pub fn nmr_detect_impurities(
 }
 
 #[tauri::command]
-pub fn nmr_compute_qnmr(req: QnmrRequestDto) -> Result<QnmrResult, String> {
+pub fn nmr_compute_qnmr(
+    mut req: QnmrRequestDto,
+    state: State<'_, DesktopState>,
+) -> Result<QnmrResult, String> {
+    if (req.d1_s.is_none() || req.aq_s.is_none())
+        && let Ok(engine) = state.engine.lock()
+        && let Some(ref bruker) = engine.bruker
+    {
+        if req.d1_s.is_none() {
+            req.d1_s = bruker.exp.acq_params.d1_s;
+        }
+        if req.aq_s.is_none() {
+            req.aq_s = bruker.exp.acq_params.aq_s;
+        }
+    }
     nmr_compute_qnmr_impl(&req)
 }
 
@@ -174,9 +188,14 @@ pub fn nmr_batch_process_folder(
 #[tauri::command(async)]
 pub fn ms_load_mzml(
     path: String,
+    state: State<'_, DesktopState>,
     v05: State<'_, V05SessionState>,
 ) -> Result<MzmlSummaryDto, String> {
-    ms_load_mzml_impl(&path, &v05)
+    let summary = ms_load_mzml_impl(&path, &v05)?;
+    if let Ok(mut engine) = state.engine.lock() {
+        attach_mzml_summary_to_engine(&mut engine, &summary);
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -318,7 +337,7 @@ pub fn chem_export_chemfig(
     Ok(res)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chem_export_nmredata(
     state: State<'_, DesktopState>,
     v05: State<'_, V05SessionState>,
@@ -331,7 +350,7 @@ pub fn chem_export_nmredata(
     chem_export_nmredata_impl(&engine, &v05, &req)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chem_import_nmredata(
     sdf_text: String,
     state: State<'_, DesktopState>,

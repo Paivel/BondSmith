@@ -34,8 +34,8 @@ use chem_model::{
         Nmr1DSpec, NmrPeakSpec, RfSpec, generate_experimental_docx,
     },
     stoich::{
-        StoichRole, StoichRowInput, compute_stoichiometry, extract_arrow_conditions,
-        extract_reaction_components,
+        StoichRole, StoichRowInput, calculate_scene_formula, compute_stoichiometry,
+        extract_arrow_conditions, extract_reaction_components,
     },
 };
 use chem_rdkit_bridge::{
@@ -369,7 +369,8 @@ impl PrivacyTier {
 }
 
 /// Returns `true` when strict offline mode is active via explicit [`PrivacyTier::StrictOffline`]
-/// or process environment (`OSI_PRIVACY_TIER=strict_offline` or `OSI_STRICT_OFFLINE=1|true|yes`).
+/// or process environment (`OSI_PRIVACY_TIER=strict_offline`, `OSI_STRICT_OFFLINE=1|true|yes|on`,
+/// or `BONDSMITH_ZERO_EGRESS=1|true|yes|on`).
 #[must_use]
 pub fn is_strict_offline(explicit: Option<PrivacyTier>) -> bool {
     if explicit == Some(PrivacyTier::StrictOffline) {
@@ -384,13 +385,61 @@ pub fn is_strict_offline(explicit: Option<PrivacyTier>) -> bool {
     {
         return true;
     }
-    if let Ok(flag) = std::env::var("OSI_STRICT_OFFLINE") {
-        let lower = flag.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
-            return true;
+    for env_key in ["OSI_STRICT_OFFLINE", "BONDSMITH_ZERO_EGRESS"] {
+        if let Ok(flag) = std::env::var(env_key) {
+            let lower = flag.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
         }
     }
     false
+}
+
+/// Redacts raw host filesystem paths in active-study and NMR summary JSON payloads down to
+/// their safe leaf basename when privacy redaction is active.
+pub(crate) fn redact_active_study_host_paths(study: &mut Value) {
+    fn to_basename(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        trimmed
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or("redacted")
+            .to_owned()
+    }
+
+    if let Some(obj) = study.as_object_mut() {
+        if let Some(dp) = obj.get("document_path").and_then(Value::as_str) {
+            let basename = to_basename(dp);
+            obj.insert(
+                "document_path".to_owned(),
+                if basename.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(basename)
+                },
+            );
+        }
+        if let Some(folder) = obj.get("folder").and_then(Value::as_str) {
+            let basename = to_basename(folder);
+            obj.insert("folder".to_owned(), Value::String(basename));
+        }
+        if let Some(nmr) = obj.get_mut("nmr_experiment").and_then(Value::as_object_mut)
+            && let Some(folder) = nmr.get("folder").and_then(Value::as_str)
+        {
+            let basename = to_basename(folder);
+            nmr.insert("folder".to_owned(), Value::String(basename));
+        }
+        if let Some(nmr) = obj.get_mut("live_nmr").and_then(Value::as_object_mut)
+            && let Some(folder) = nmr.get("folder").and_then(Value::as_str)
+        {
+            let basename = to_basename(folder);
+            nmr.insert("folder".to_owned(), Value::String(basename));
+        }
+    }
 }
 
 /// Refuses outbound cloud LLM API or cloud CLI execution whenever [`is_strict_offline`] is active.
@@ -1851,7 +1900,7 @@ impl ToolEngine {
             },
             ToolSpec {
                 name: "add_molecule_to_canvas".to_owned(),
-                description: "Generate a clean CoordGen 2D layout from SMILES and place it into the active BondSmith SceneGraph without overlapping existing molecules.".to_owned(),
+                description: "Generate a clean 2D layout from SMILES (RDKit CoordGen with automatic pure-Rust fallback) and place it into the active BondSmith SceneGraph without overlapping existing molecules.".to_owned(),
                 input_schema: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -4261,21 +4310,36 @@ fn exec_add_molecule(args: Value, ctx: &mut ToolContext) -> Result<ToolExecution
     let (added_ids, center) = add_molecule_to_scene(&mut scene, &mol, pos, label, color, &style)?;
     refresh_context_after_scene_mutation(ctx, &scene);
 
-    let props = mol
-        .properties()
-        .map_err(|e| AiError::Chemistry(e.to_string()))?;
+    let (formula, canonical_smiles, inchikey) = match mol.properties() {
+        Ok(props) => (props.hill_formula, props.canonical_smiles, props.inchikey),
+        Err(_) => {
+            let hill = mol.composition().hill_formula();
+            let fallback_formula = if !hill.is_empty() {
+                hill
+            } else if !mol.rdkit_formula.is_empty() {
+                mol.rdkit_formula.clone()
+            } else {
+                mol.canonical_smiles.clone()
+            };
+            (
+                fallback_formula,
+                mol.canonical_smiles.clone(),
+                mol.inchikey.clone(),
+            )
+        }
+    };
     let result = json!({
         "added_atom_ids": added_ids,
         "placed_center_pt": { "x": center.x, "y": center.y },
-        "formula": props.hill_formula,
-        "canonical_smiles": props.canonical_smiles,
-        "inchikey": props.inchikey,
+        "formula": formula,
+        "canonical_smiles": canonical_smiles,
+        "inchikey": inchikey,
         "total_scene_atoms": scene.atoms.len(),
         "total_scene_bonds": scene.bonds.len(),
     });
     let summary = format!(
         "Added {} ({} atoms) at ({:.1}, {:.1}) pt",
-        props.hill_formula,
+        formula,
         added_ids.len(),
         center.x,
         center.y
@@ -5195,6 +5259,9 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                 );
             }
         }
+        if ctx.privacy_tier.redacts_paths() {
+            redact_active_study_host_paths(&mut enriched);
+        }
         let summary = if effective_warnings.is_empty() {
             "Returned active study summary".to_owned()
         } else {
@@ -5250,6 +5317,12 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
         ctx.active_scene = Some(sc);
     }
 
+    if ctx.privacy_tier.redacts_paths()
+        && let Some(ref mut study_val) = live_study
+    {
+        redact_active_study_host_paths(study_val);
+    }
+
     let scene_summary = ctx.active_scene.as_ref().map(|s| {
         json!({
             "style_id": s.style_id,
@@ -5261,7 +5334,7 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
             "stamps": s.stamps.len(),
         })
     });
-    let nmr_summary = live_study
+    let mut nmr_summary = live_study
         .as_ref()
         .and_then(|v| v.get("nmr_experiment"))
         .filter(|v| !v.is_null())
@@ -5281,6 +5354,11 @@ fn exec_inspect_study(args: Value, ctx: &mut ToolContext) -> Result<ToolExecutio
                 })
             })
         });
+    if ctx.privacy_tier.redacts_paths()
+        && let Some(ref mut nmr_val) = nmr_summary
+    {
+        redact_active_study_host_paths(nmr_val);
+    }
     let warnings_summary = (!ctx.live_warnings.is_empty())
         .then(|| format_structure_warnings_summary(&ctx.live_warnings));
     let base_summary = if live_study.is_some() {
@@ -7703,20 +7781,36 @@ fn parse_flexible_stoich_rows(val: &Value) -> Result<Vec<StoichRowInput>, AiErro
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
 
-        // If `mw` was omitted or zero and a `smiles` is provided on the row, compute exact average MW.
+        // If `mw` was omitted or zero and a `smiles` is provided on the row, compute exact average MW
+        // (using RDKit when available, with automatic pure-Rust fallback).
         if mw <= 0.0
             && let Some(smi) = obj
                 .get("smiles")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            && let Ok(rd) = chem_rdkit_bridge::bridge()
-            && let Ok(mol) = rd.from_smiles(smi)
-            && let Ok(props) = mol.properties()
         {
-            mw = round4(props.average_mw);
-            if formula.is_empty() {
-                formula = props.hill_formula;
+            if let Ok(mol) = smiles_to_molecule2d(smi) {
+                if let Ok(props) = mol.properties() {
+                    if props.average_mw.is_finite() && props.average_mw > 0.0 {
+                        mw = round4(props.average_mw);
+                    }
+                    if formula.is_empty() && !props.hill_formula.is_empty() {
+                        formula = props.hill_formula;
+                    }
+                } else if formula.is_empty() {
+                    let hill = mol.composition().hill_formula();
+                    if !hill.is_empty() {
+                        formula = hill;
+                    }
+                }
+            }
+            if mw <= 0.0
+                && let Ok(fallback_mw) = average_mw_from_smiles(smi)
+                && fallback_mw.is_finite()
+                && fallback_mw > 0.0
+            {
+                mw = round4(fallback_mw);
             }
         }
 
@@ -9386,6 +9480,262 @@ fn scene_and_formula_from_smiles(
     Ok((dep.scene, formula, mh))
 }
 
+struct NormalizedSiCompound {
+    code: String,
+    name: String,
+    smiles: Option<String>,
+    scene: SceneGraph,
+    formula: String,
+    appearance_and_yield: Option<String>,
+    procedure: Option<String>,
+    experimental_paragraph: String,
+    hrms_method: String,
+    hrms_adduct: String,
+    hrms_calcd: Option<f64>,
+    hrms_found: Option<f64>,
+    mp_c: Option<String>,
+    rf: Option<String>,
+    ir_cm1: Option<String>,
+    solvent: String,
+    nmr_1h_mhz: f64,
+    nmr_1h_text: Option<String>,
+    nmr_1h_peaks: Vec<NmrPeakSpec>,
+    nmr_13c_mhz: f64,
+    nmr_13c_text: Option<String>,
+    nmr_13c_peaks: Vec<NmrPeakSpec>,
+    nmr_19f: Option<Nmr1DSpec>,
+    nmr_31p: Option<Nmr1DSpec>,
+    nmr_2d_summary: Option<String>,
+    source_study_compound: Option<Compound>,
+}
+
+fn hydrate_study_for_si(
+    study: Study,
+    explicit_manuscript_title: Option<&str>,
+) -> (Option<String>, Vec<NormalizedSiCompound>) {
+    let fallback_title = if explicit_manuscript_title.is_none()
+        && !study.manifest.title.trim().is_empty()
+    {
+        Some(study.manifest.title.clone())
+    } else {
+        None
+    };
+
+    let mut ordered_ids: Vec<String> = Vec::with_capacity(study.compounds.len());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for cid in &study.manifest.compound_order {
+        if study.compounds.contains_key(cid) && seen.insert(cid.clone()) {
+            ordered_ids.push(cid.clone());
+        }
+    }
+    for cid in study.compounds.keys() {
+        if seen.insert(cid.clone()) {
+            ordered_ids.push(cid.clone());
+        }
+    }
+    let mut compounds_map = study.compounds;
+    let compound_labels = &study.manifest.compound_labels;
+    let mut entries = Vec::with_capacity(ordered_ids.len());
+
+    for cid in ordered_ids {
+        let Some(c) = compounds_map.remove(&cid) else {
+            continue;
+        };
+        let code = compound_labels
+            .get(&c.meta.id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                let trimmed = c.meta.display_label.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .unwrap_or_else(|| c.meta.id.clone());
+        let name = c
+            .meta
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Compound {code}"));
+        let formula = c
+            .meta
+            .formula
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| calculate_scene_formula(&c.structure).formula);
+        let smiles = c.meta.smiles.clone();
+        let scene = c.structure.clone();
+
+        let char_rec = c.meta.characterization.as_ref();
+        let hrms_calcd = char_rec
+            .and_then(|ch| ch.hrms_calcd_mz)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| c.meta.exact_mass.filter(|v| v.is_finite() && *v > 0.0));
+        let hrms_found = char_rec
+            .and_then(|ch| ch.hrms_found_mz)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let mp_c = char_rec
+            .and_then(|ch| ch.mp_c.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let rf = char_rec
+            .and_then(|ch| ch.rf.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let ir_cm1 = char_rec
+            .and_then(|ch| ch.ir_cm1.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let appearance_and_yield = char_rec
+            .and_then(|ch| ch.yield_pct)
+            .filter(|y| y.is_finite())
+            .map(|y| format!("{y:.0}% yield"));
+        let experimental_paragraph = char_rec
+            .and_then(|ch| ch.experimental_paragraph.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                c.meta
+                    .notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        let procedure =
+            (!experimental_paragraph.is_empty()).then(|| experimental_paragraph.clone());
+
+        let mut solvent_1h: Option<String> = None;
+        let mut solvent_any: Option<String> = None;
+        let mut nmr_1h_mhz = 500.0;
+        let mut nmr_1h_peaks = Vec::new();
+        let mut nmr_13c_mhz = 126.0;
+        let mut nmr_13c_peaks = Vec::new();
+        let mut nmr_19f: Option<Nmr1DSpec> = None;
+        let mut nmr_31p: Option<Nmr1DSpec> = None;
+
+        for spec in c.spectra.values() {
+            let spec_solvent = spec
+                .meta
+                .solvent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if solvent_any.is_none() && spec_solvent.is_some() {
+                solvent_any = spec_solvent.clone();
+            }
+            let peaks: Vec<NmrPeakSpec> = spec
+                .multiplets
+                .iter()
+                .take(MAX_SI_PEAKS_PER_SPECTRUM)
+                .map(|m| NmrPeakSpec {
+                    shift_ppm: m.ppm_center,
+                    shift_range_ppm: ((m.ppm_high - m.ppm_low).abs() > 0.02)
+                        .then_some((m.ppm_high, m.ppm_low)),
+                    multiplicity: (!m.multiplicity.trim().is_empty())
+                        .then(|| m.multiplicity.clone()),
+                    j_hz: m.j_hz.clone(),
+                    integral: m.n_h,
+                    assignment: m.label.clone(),
+                })
+                .collect();
+            match spec.meta.nucleus.trim().to_ascii_uppercase().as_str() {
+                "1H" | "H1" => {
+                    if spec.meta.spectrometer_mhz.is_finite() && spec.meta.spectrometer_mhz > 0.0 {
+                        nmr_1h_mhz = spec.meta.spectrometer_mhz;
+                    }
+                    if solvent_1h.is_none() && spec_solvent.is_some() {
+                        solvent_1h = spec_solvent;
+                    }
+                    nmr_1h_peaks = peaks;
+                }
+                "13C" | "C13" => {
+                    if spec.meta.spectrometer_mhz.is_finite() && spec.meta.spectrometer_mhz > 0.0 {
+                        nmr_13c_mhz = spec.meta.spectrometer_mhz;
+                    }
+                    nmr_13c_peaks = peaks;
+                }
+                "19F" | "F19" => {
+                    nmr_19f = Some(Nmr1DSpec {
+                        frequency_mhz: if spec.meta.spectrometer_mhz.is_finite()
+                            && spec.meta.spectrometer_mhz > 0.0
+                        {
+                            spec.meta.spectrometer_mhz
+                        } else {
+                            471.0
+                        },
+                        solvent: spec_solvent.unwrap_or_else(|| "CDCl3".to_owned()),
+                        proton_decoupled: true,
+                        peaks,
+                        raw_text: None,
+                    });
+                }
+                "31P" | "P31" => {
+                    nmr_31p = Some(Nmr1DSpec {
+                        frequency_mhz: if spec.meta.spectrometer_mhz.is_finite()
+                            && spec.meta.spectrometer_mhz > 0.0
+                        {
+                            spec.meta.spectrometer_mhz
+                        } else {
+                            202.0
+                        },
+                        solvent: spec_solvent.unwrap_or_else(|| "CDCl3".to_owned()),
+                        proton_decoupled: true,
+                        peaks,
+                        raw_text: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let solvent = solvent_1h
+            .or(solvent_any)
+            .unwrap_or_else(|| "CDCl3".to_owned());
+
+        entries.push(NormalizedSiCompound {
+            code,
+            name,
+            smiles,
+            scene,
+            formula,
+            appearance_and_yield,
+            procedure,
+            experimental_paragraph,
+            hrms_method: "ESI-TOF".to_owned(),
+            hrms_adduct: "[M + H]+".to_owned(),
+            hrms_calcd,
+            hrms_found,
+            mp_c,
+            rf,
+            ir_cm1,
+            solvent,
+            nmr_1h_mhz,
+            nmr_1h_text: None,
+            nmr_1h_peaks,
+            nmr_13c_mhz,
+            nmr_13c_text: None,
+            nmr_13c_peaks,
+            nmr_19f,
+            nmr_31p,
+            nmr_2d_summary: None,
+            source_study_compound: Some(c),
+        });
+    }
+
+    (fallback_title, entries)
+}
+
 fn exec_compile_supporting_info(
     args: Value,
     ctx: &mut ToolContext,
@@ -9490,13 +9840,15 @@ fn exec_compile_supporting_info(
         }
     };
 
-    let manuscript_title = args
+    let explicit_manuscript_title = args
         .get("manuscript_title")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Supporting Information")
-        .to_owned();
+        .map(ToOwned::to_owned);
+    let mut manuscript_title = explicit_manuscript_title
+        .clone()
+        .unwrap_or_else(|| "Supporting Information".to_owned());
     let subtitle = args
         .get("subtitle")
         .and_then(Value::as_str)
@@ -9536,33 +9888,6 @@ fn exec_compile_supporting_info(
         .unwrap_or(true);
 
     let default_style = ctx.resolve_style(None)?;
-
-    struct NormalizedSiCompound {
-        code: String,
-        name: String,
-        smiles: Option<String>,
-        scene: SceneGraph,
-        formula: String,
-        appearance_and_yield: Option<String>,
-        procedure: Option<String>,
-        experimental_paragraph: String,
-        hrms_method: String,
-        hrms_adduct: String,
-        hrms_calcd: Option<f64>,
-        hrms_found: Option<f64>,
-        mp_c: Option<String>,
-        rf: Option<String>,
-        ir_cm1: Option<String>,
-        solvent: String,
-        nmr_1h_mhz: f64,
-        nmr_1h_text: Option<String>,
-        nmr_1h_peaks: Vec<NmrPeakSpec>,
-        nmr_13c_mhz: f64,
-        nmr_13c_text: Option<String>,
-        nmr_13c_peaks: Vec<NmrPeakSpec>,
-        nmr_2d_summary: Option<String>,
-        source_study_compound: Option<Compound>,
-    }
 
     let mut entries: Vec<NormalizedSiCompound> = Vec::new();
 
@@ -9745,6 +10070,8 @@ fn exec_compile_supporting_info(
                     .unwrap_or(126.0),
                 nmr_13c_text: opt_str("nmr_13c_text"),
                 nmr_13c_peaks,
+                nmr_19f: None,
+                nmr_31p: None,
                 nmr_2d_summary: opt_str("nmr_2d_summary"),
                 source_study_compound: None,
             });
@@ -9770,43 +10097,12 @@ fn exec_compile_supporting_info(
                 ),
             });
         }
-        for c in study.compounds.into_values() {
-            let code = if c.meta.display_label.trim().is_empty() {
-                c.meta.id.clone()
-            } else {
-                c.meta.display_label.clone()
-            };
-            let name = c.meta.name.clone().unwrap_or_else(|| code.clone());
-            let formula = c.meta.formula.clone().unwrap_or_default();
-            let smiles = c.meta.smiles.clone();
-            let scene = c.structure.clone();
-            entries.push(NormalizedSiCompound {
-                code,
-                name,
-                smiles,
-                scene,
-                formula,
-                appearance_and_yield: None,
-                procedure: None,
-                experimental_paragraph: String::new(),
-                hrms_method: "ESI-TOF".to_owned(),
-                hrms_adduct: "[M + H]+".to_owned(),
-                hrms_calcd: None,
-                hrms_found: None,
-                mp_c: None,
-                rf: None,
-                ir_cm1: None,
-                solvent: "CDCl3".to_owned(),
-                nmr_1h_mhz: 500.0,
-                nmr_1h_text: None,
-                nmr_1h_peaks: Vec::new(),
-                nmr_13c_mhz: 126.0,
-                nmr_13c_text: None,
-                nmr_13c_peaks: Vec::new(),
-                nmr_2d_summary: None,
-                source_study_compound: Some(c),
-            });
+        let (fallback_title, hydrated) =
+            hydrate_study_for_si(study, explicit_manuscript_title.as_deref());
+        if let Some(t) = fallback_title {
+            manuscript_title = t;
         }
+        entries.extend(hydrated);
     } else if let Some(active_scene) = resolve_active_or_live_scene(ctx) {
         entries.push(NormalizedSiCompound {
             code: "1".to_owned(),
@@ -9831,6 +10127,8 @@ fn exec_compile_supporting_info(
             nmr_13c_mhz: 126.0,
             nmr_13c_text: None,
             nmr_13c_peaks: Vec::new(),
+            nmr_19f: None,
+            nmr_31p: None,
             nmr_2d_summary: None,
             source_study_compound: None,
         });
@@ -9917,6 +10215,12 @@ fn exec_compile_supporting_info(
                             peaks: c.nmr_13c_peaks.clone(),
                             raw_text: c.nmr_13c_text.clone(),
                         });
+                    }
+                    if let Some(ref f19) = c.nmr_19f {
+                        entry.nmr_19f = Some(f19.clone());
+                    }
+                    if let Some(ref p31) = c.nmr_31p {
+                        entry.nmr_31p = Some(p31.clone());
                     }
                     entry.nmr_2d_summary = c.nmr_2d_summary.clone();
                     if let (Some(calc), Some(found)) = (c.hrms_calcd, c.hrms_found) {
@@ -10720,9 +11024,7 @@ fn exec_generate_dft_giao_deck(
                 .and_then(Value::as_u64)
                 .unwrap_or(42)
                 .min(u64::from(u32::MAX)) as u32;
-            if let Ok(rd) = chem_rdkit_bridge::bridge()
-                && let Ok(mol2d) = rd.from_smiles(smiles)
-            {
+            if let Ok(mol2d) = smiles_to_molecule2d(smiles) {
                 inferred_charge = mol2d.net_charge;
             }
             let ensemble = generate_conformer_ensemble(smiles, max_confs, seed)
@@ -12641,5 +12943,190 @@ mod loop11_schema_tests {
         .expect_err("nullable object anyOf must NOT short-circuit on type:null");
         assert!(err.to_string().contains("UNKNOWN_ARGUMENT"), "{err}");
         assert!(err.to_string().contains("sneaky"), "{err}");
+    }
+
+    #[test]
+    fn bh5_p1_5_compile_supporting_info_hydrates_study_path_metadata_order_labels_and_nmr() {
+        use chem_model::study::CharacterizationRecord;
+        use chem_model::{DspRecipe, MultipletRecord, SceneAtom, SpectrumMeta, SpectrumRecord, save_chemz};
+
+        let mut g1 = SceneGraph::new("acs_journal_14_4pt");
+        g1.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        let mut g2 = SceneGraph::new("acs_journal_14_4pt");
+        g2.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        g2.atoms.push(SceneAtom::new(AtomId(2), "F", 14.4, 0.0));
+
+        let mut c1 = Compound::new("c1", "orig_1", g1);
+        c1.meta.name = Some("Notes Fallback Compound".to_owned());
+        c1.meta.exact_mass = Some(142.0624);
+        c1.meta.notes = Some("Fallback experimental procedure from notes.".to_owned());
+
+        let mut c2 = Compound::new("c2", "orig_2", g2);
+        c2.meta.name = Some("4-Fluorobiphenyl".to_owned());
+        c2.meta.formula = Some("C12H9F".to_owned());
+        c2.meta.characterization = Some(CharacterizationRecord {
+            hrms_calcd_mz: Some(173.0761),
+            hrms_found_mz: Some(173.0763),
+            mp_c: Some("73-74".to_owned()),
+            rf: Some("0.42 (10% EtOAc/hexanes)".to_owned()),
+            ir_cm1: Some("1602, 1485, 1221".to_owned()),
+            yield_pct: Some(91.0),
+            experimental_paragraph: Some("Prepared via Suzuki cross-coupling.".to_owned()),
+            ..Default::default()
+        });
+        c2.spectra.insert(
+            "spec_1h".to_owned(),
+            SpectrumRecord {
+                meta: SpectrumMeta {
+                    id: "spec_1h".to_owned(),
+                    nucleus: "1H".to_owned(),
+                    spectrometer_mhz: 600.13,
+                    solvent: Some("DMSO-d6".to_owned()),
+                    pulse_program: Some("zg30".to_owned()),
+                    vendor: "bruker".to_owned(),
+                    raw_ref: None,
+                    raw_sha256: sha256_hex(b"fid-1h-test"),
+                },
+                recipe: DspRecipe::default(),
+                multiplets: vec![MultipletRecord {
+                    id: uuid::Uuid::new_v4(),
+                    k_start: 10,
+                    k_end: 20,
+                    ppm_center: 7.55,
+                    ppm_high: 7.57,
+                    ppm_low: 7.53,
+                    raw_area: 2.0,
+                    n_h: Some(2.0),
+                    lines_hz: vec![4530.0, 4538.4],
+                    multiplicity: "dd".to_owned(),
+                    j_hz: vec![8.4, 5.4],
+                    label: Some("H2,6".to_owned()),
+                }],
+                raw_files: BTreeMap::new(),
+            },
+        );
+        c2.spectra.insert(
+            "spec_13c".to_owned(),
+            SpectrumRecord {
+                meta: SpectrumMeta {
+                    id: "spec_13c".to_owned(),
+                    nucleus: "13C".to_owned(),
+                    spectrometer_mhz: 150.9,
+                    solvent: Some("DMSO-d6".to_owned()),
+                    pulse_program: Some("zgpg30".to_owned()),
+                    vendor: "bruker".to_owned(),
+                    raw_ref: None,
+                    raw_sha256: sha256_hex(b"fid-13c-test"),
+                },
+                recipe: DspRecipe::default(),
+                multiplets: vec![MultipletRecord {
+                    id: uuid::Uuid::new_v4(),
+                    k_start: 5,
+                    k_end: 8,
+                    ppm_center: 162.4,
+                    ppm_high: 162.41,
+                    ppm_low: 162.39,
+                    raw_area: 1.0,
+                    n_h: None,
+                    lines_hz: vec![24506.0],
+                    multiplicity: "d".to_owned(),
+                    j_hz: vec![245.0],
+                    label: Some("C-F".to_owned()),
+                }],
+                raw_files: BTreeMap::new(),
+            },
+        );
+
+        let mut study = Study::new("Catalytic Cross-Coupling Supporting Information");
+        study.insert_compound(c1);
+        study.insert_compound(c2);
+        study.manifest.compound_order = vec!["c2".to_owned(), "c1".to_owned()];
+        study
+            .manifest
+            .compound_labels
+            .insert("c2".to_owned(), "2b".to_owned());
+        study
+            .manifest
+            .compound_labels
+            .insert("c1".to_owned(), "1a".to_owned());
+
+        // 1. Direct hydration check: order, labels, title fallback, characterization, notes, NMR.
+        let (fallback_title, hydrated) = hydrate_study_for_si(study.clone(), None);
+        assert_eq!(
+            fallback_title.as_deref(),
+            Some("Catalytic Cross-Coupling Supporting Information")
+        );
+        assert_eq!(hydrated.len(), 2);
+        assert_eq!(hydrated[0].code, "2b");
+        assert_eq!(hydrated[0].name, "4-Fluorobiphenyl");
+        assert_eq!(hydrated[0].hrms_calcd, Some(173.0761));
+        assert_eq!(hydrated[0].hrms_found, Some(173.0763));
+        assert_eq!(hydrated[0].mp_c.as_deref(), Some("73-74"));
+        assert_eq!(hydrated[0].rf.as_deref(), Some("0.42 (10% EtOAc/hexanes)"));
+        assert_eq!(hydrated[0].ir_cm1.as_deref(), Some("1602, 1485, 1221"));
+        assert_eq!(hydrated[0].appearance_and_yield.as_deref(), Some("91% yield"));
+        assert_eq!(
+            hydrated[0].experimental_paragraph,
+            "Prepared via Suzuki cross-coupling."
+        );
+        assert_eq!(hydrated[0].solvent, "DMSO-d6");
+        assert!((hydrated[0].nmr_1h_mhz - 600.13).abs() < 1e-6);
+        assert_eq!(hydrated[0].nmr_1h_peaks.len(), 1);
+        assert!((hydrated[0].nmr_1h_peaks[0].shift_ppm - 7.55).abs() < 1e-6);
+        assert!((hydrated[0].nmr_13c_mhz - 150.9).abs() < 1e-6);
+        assert_eq!(hydrated[0].nmr_13c_peaks.len(), 1);
+        assert!((hydrated[0].nmr_13c_peaks[0].shift_ppm - 162.4).abs() < 1e-6);
+
+        assert_eq!(hydrated[1].code, "1a");
+        assert_eq!(hydrated[1].hrms_calcd, Some(142.0624));
+        assert_eq!(
+            hydrated[1].experimental_paragraph,
+            "Fallback experimental procedure from notes."
+        );
+
+        // 2. End-to-end compile_supporting_info execution on .chemz for PDF, DOCX, and NMReData SDF.
+        let dir = std::env::temp_dir().join(format!(
+            "bondsmith-bh5-p1-5-si-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let study_file = dir.join("study.chemz");
+        save_chemz(&study, &study_file).expect("save study.chemz");
+
+        let engine = ToolEngine::new();
+        let mut ctx = ToolContext::new()
+            .with_workspace_root(dir.clone())
+            .with_allowed_export_dir(dir.clone());
+        for (fmt, fname) in [("pdf", "si.pdf"), ("docx", "si.docx"), ("nmredata_sdf", "si.sdf")] {
+            let out_file = dir.join(fname);
+            let res = engine
+                .execute(
+                    "compile_supporting_info",
+                    json!({
+                        "study_path": "study.chemz",
+                        "format": fmt,
+                        "output_path": fname,
+                        "overwrite": true
+                    }),
+                    &mut ctx,
+                )
+                .unwrap_or_else(|e| panic!("compile_supporting_info ({fmt}) failed: {e}"));
+            assert_eq!(res.result["compound_count"].as_u64(), Some(2));
+            let bytes = std::fs::read(&out_file).expect("written SI file");
+            assert!(!bytes.is_empty());
+            if fmt == "nmredata_sdf" {
+                let text = String::from_utf8(bytes).expect("utf8 sdf");
+                assert!(
+                    text.contains("7.55") || (text.contains("7.57") && text.contains("7.53")),
+                    "expected 1H shift/range in NMReData SDF:\n{text}"
+                );
+                assert!(
+                    text.contains("162.4"),
+                    "expected 13C shift in NMReData SDF:\n{text}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -111,6 +111,8 @@ pub struct CompoundLookupResponse {
     pub byoc_hits: Vec<ByocCatalogEntry>,
     pub external_links: Vec<ExternalCompoundLink>,
     pub privacy_mode_used: LookupPrivacyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_privacy_mode: Option<String>,
     #[serde(default)]
     pub federated_compounds: Vec<FederatedCompoundHit>,
     #[serde(default)]
@@ -134,10 +136,18 @@ pub fn lookup_compound_novelty(
     let resolved_ik = if validated_ik.is_some() {
         validated_ik
     } else {
-        resolve_inchikey_from_name_or_smiles(shards, query.name.as_deref(), query.smiles.as_deref())?
+        resolve_inchikey_from_name_or_smiles(
+            shards,
+            query.name.as_deref(),
+            query.smiles.as_deref(),
+            query.include_chembl_share_alike,
+        )?
     };
 
-    let conn_layer = resolved_ik.as_deref().map(|ik| ik[0..14].to_string());
+    let conn_layer = resolved_ik
+        .as_deref()
+        .and_then(|ik| ik.get(0..14))
+        .map(str::to_string);
 
     // 1. SureChEMBL CC BY 4.0 patent novelty lookup
     let mut surechembl_hits = Vec::new();
@@ -155,7 +165,8 @@ pub fn lookup_compound_novelty(
         } else {
             0
         };
-        let rows = stmt.query_map(params![ik, include_conn, &ik[0..14]], |row| {
+        let conn_key = conn_layer.as_deref().unwrap_or("");
+        let rows = stmt.query_map(params![ik, include_conn, conn_key], |row| {
             let hit_ik: String = row.get(1)?;
             let lic_raw: String = row.get(10)?;
             let cid: Option<i64> = row.get(5)?;
@@ -184,13 +195,19 @@ pub fn lookup_compound_novelty(
         }
     }
 
-    // 2. USPTO CC0 reaction occurrences (distinct DOCDB families citing this compound)
+    // 2. USPTO CC0 reaction occurrences (distinct DOCDB families citing this compound).
+    // Use indexed prefix range on `product_inchikey` (`idx_rxn_product_ik`) before scanning `reactant_inchikeys`.
     let uspto_reaction_count = if let Some(ref conn) = conn_layer {
-        let pattern = format!("%{conn}%");
+        let upper_bound = ascii_prefix_upper_bound(conn);
         let cnt: i64 = shards.uspto_cc0.query_row(
-            "SELECT COUNT(DISTINCT docdb_family_id) FROM reactions
-             WHERE product_inchikey LIKE ?1 OR reactant_inchikeys LIKE ?1",
-            params![pattern],
+            "SELECT COUNT(*) FROM (
+                SELECT docdb_family_id FROM reactions
+                WHERE product_inchikey >= ?1 AND product_inchikey < ?2
+                UNION
+                SELECT docdb_family_id FROM reactions
+                WHERE reactant_inchikeys != '' AND INSTR(reactant_inchikeys, ?1) > 0
+            )",
+            params![conn, upper_bound],
             |r| r.get(0),
         )?;
         cnt as usize
@@ -215,7 +232,8 @@ pub fn lookup_compound_novelty(
              ORDER BY (CASE WHEN inchikey = ?1 THEN 0 ELSE 1 END), max_phase DESC, target_count DESC
              LIMIT 1",
         )?;
-        let mut rows = stmt.query_map(params![ik, include_conn, &ik[0..14]], |row| {
+        let conn_key = conn_layer.as_deref().unwrap_or("");
+        let mut rows = stmt.query_map(params![ik, include_conn, conn_key], |row| {
             let cid: Option<i64> = row.get(7)?;
             let lic_raw: String = row.get(8)?;
             Ok(ChemblBioactiveSummary {
@@ -304,6 +322,15 @@ pub fn lookup_compound_novelty(
         }
     }
 
+    let mut seen_urls = BTreeSet::new();
+    let external_links: Vec<ExternalCompoundLink> = link_set
+        .into_iter()
+        .filter(|l| {
+            let norm = l.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            seen_urls.insert(norm)
+        })
+        .collect();
+
     Ok(CompoundLookupResponse {
         query_inchikey: resolved_ik,
         connectivity_layer: conn_layer,
@@ -315,69 +342,133 @@ pub fn lookup_compound_novelty(
         uspto_reaction_count,
         chembl_summary,
         byoc_hits,
-        external_links: link_set.into_iter().collect(),
+        external_links,
         privacy_mode_used: shards.privacy_mode(),
+        effective_privacy_mode: None,
         federated_compounds: Vec::new(),
         federated_literature: Vec::new(),
         federated_audit: None,
     })
 }
 
+fn escape_sql_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Computes the exclusive upper bound for a SQLite binary-collation prefix range (`col >= prefix AND col < upper`).
+fn ascii_prefix_upper_bound(prefix: &str) -> String {
+    let mut bytes = prefix.as_bytes().to_vec();
+    if let Some(last) = bytes.last_mut()
+        && *last < 0x7F
+    {
+        *last += 1;
+        if let Ok(s) = String::from_utf8(bytes) {
+            return s;
+        }
+    }
+    format!("{prefix}\u{10FFFF}")
+}
+
 fn resolve_inchikey_from_name_or_smiles(
     shards: &IsolatedShardManager,
     name: Option<&str>,
     smiles: Option<&str>,
+    include_chembl_share_alike: bool,
 ) -> Result<Option<String>, LookupError> {
-    if let Some(smi) = smiles
-        && !smi.trim().is_empty()
-    {
+    if let Some(smi) = smiles.map(str::trim).filter(|s| !s.is_empty()) {
         let mut stmt = shards
             .surechembl_cc_by_4
-            .prepare("SELECT inchikey FROM patent_compounds WHERE smiles = ?1 LIMIT 1")?;
-        if let Some(ik) = stmt
-            .query_map(params![smi.trim()], |r| r.get::<_, String>(0))?
-            .next()
-            .transpose()?
-        {
-            return Ok(Some(ik));
+            .prepare("SELECT inchikey FROM patent_compounds WHERE smiles = ?1 LIMIT 10")?;
+        for r in stmt.query_map(params![smi], |r| r.get::<_, String>(0))? {
+            if let Ok(norm) = validate_inchikey(&r?) {
+                return Ok(Some(norm));
+            }
+        }
+
+        if include_chembl_share_alike {
+            let mut stmt_chembl = shards
+                .chembl_cc_by_sa_3
+                .prepare("SELECT inchikey FROM chembl_compounds WHERE smiles = ?1 LIMIT 10")?;
+            for r in stmt_chembl.query_map(params![smi], |r| r.get::<_, String>(0))? {
+                if let Ok(norm) = validate_inchikey(&r?) {
+                    return Ok(Some(norm));
+                }
+            }
         }
     }
 
-    if let Some(nm) = name
-        && !nm.trim().is_empty()
-    {
-        let pat = format!("%{}%", nm.trim().to_ascii_lowercase());
-        let mut stmt = shards.surechembl_cc_by_4.prepare(
-            "SELECT inchikey FROM patent_compounds WHERE LOWER(preferred_name) LIKE ?1 LIMIT 1",
+    if let Some(nm) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        let exact = nm.to_ascii_lowercase();
+
+        // 1) Try exact case-insensitive matches before substring LIKE.
+        let mut stmt_exact = shards.surechembl_cc_by_4.prepare(
+            "SELECT inchikey FROM patent_compounds WHERE LOWER(preferred_name) = ?1 LIMIT 10",
         )?;
-        if let Some(ik) = stmt
-            .query_map(params![pat], |r| r.get::<_, String>(0))?
-            .next()
-            .transpose()?
-        {
-            return Ok(Some(ik));
+        for r in stmt_exact.query_map(params![exact], |r| r.get::<_, String>(0))? {
+            if let Ok(norm) = validate_inchikey(&r?) {
+                return Ok(Some(norm));
+            }
         }
 
-        let mut stmt_chembl = shards.chembl_cc_by_sa_3.prepare(
-            "SELECT inchikey FROM chembl_compounds WHERE LOWER(preferred_name) LIKE ?1 LIMIT 1",
+        if include_chembl_share_alike {
+            let mut stmt_chembl_exact = shards.chembl_cc_by_sa_3.prepare(
+                "SELECT inchikey FROM chembl_compounds WHERE LOWER(preferred_name) = ?1 LIMIT 10",
+            )?;
+            for r in stmt_chembl_exact.query_map(params![exact], |r| r.get::<_, String>(0))? {
+                if let Ok(norm) = validate_inchikey(&r?) {
+                    return Ok(Some(norm));
+                }
+            }
+        }
+
+        let mut stmt_nmr_exact = shards.open_nmr_cc0_ccby.prepare(
+            "SELECT inchikey FROM reference_nmr_spectra WHERE LOWER(compound_name) = ?1 LIMIT 10",
         )?;
-        if let Some(ik) = stmt_chembl
-            .query_map(params![pat], |r| r.get::<_, String>(0))?
-            .next()
-            .transpose()?
-        {
-            return Ok(Some(ik));
+        for r in stmt_nmr_exact.query_map(params![exact], |r| r.get::<_, String>(0))? {
+            if let Ok(norm) = validate_inchikey(&r?) {
+                return Ok(Some(norm));
+            }
+        }
+
+        // 2) Escaped substring LIKE fallback (`\`, `%`, `_` escaped).
+        let pat = format!("%{}%", escape_sql_like(&exact));
+        let mut stmt = shards.surechembl_cc_by_4.prepare(
+            "SELECT inchikey FROM patent_compounds WHERE LOWER(preferred_name) LIKE ?1 ESCAPE '\\' LIMIT 10",
+        )?;
+        for r in stmt.query_map(params![pat], |r| r.get::<_, String>(0))? {
+            if let Ok(norm) = validate_inchikey(&r?) {
+                return Ok(Some(norm));
+            }
+        }
+
+        if include_chembl_share_alike {
+            let mut stmt_chembl = shards.chembl_cc_by_sa_3.prepare(
+                "SELECT inchikey FROM chembl_compounds WHERE LOWER(preferred_name) LIKE ?1 ESCAPE '\\' LIMIT 10",
+            )?;
+            for r in stmt_chembl.query_map(params![pat], |r| r.get::<_, String>(0))? {
+                if let Ok(norm) = validate_inchikey(&r?) {
+                    return Ok(Some(norm));
+                }
+            }
         }
 
         let mut stmt_nmr = shards.open_nmr_cc0_ccby.prepare(
-            "SELECT inchikey FROM reference_nmr_spectra WHERE LOWER(compound_name) LIKE ?1 LIMIT 1",
+            "SELECT inchikey FROM reference_nmr_spectra WHERE LOWER(compound_name) LIKE ?1 ESCAPE '\\' LIMIT 10",
         )?;
-        if let Some(ik) = stmt_nmr
-            .query_map(params![pat], |r| r.get::<_, String>(0))?
-            .next()
-            .transpose()?
-        {
-            return Ok(Some(ik));
+        for r in stmt_nmr.query_map(params![pat], |r| r.get::<_, String>(0))? {
+            if let Ok(norm) = validate_inchikey(&r?) {
+                return Ok(Some(norm));
+            }
         }
     }
 

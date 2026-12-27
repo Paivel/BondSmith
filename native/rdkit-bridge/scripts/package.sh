@@ -17,6 +17,14 @@ name="libchem_rdkit-${version}-abi${abi}-${target}"
 mkdir -p "$out"
 dist_abs="$(cd "$dist" && pwd)"
 out_abs="$(cd "$out" && pwd)"
+case "$target" in
+  darwin-*)
+    find "$dist_abs" -type f -name '*.dylib' -exec chmod 0755 {} +
+    ;;
+  linux-*)
+    find "$dist_abs" -type f \( -name '*.so' -o -name '*.so.*' \) -exec chmod 0644 {} +
+    ;;
+esac
 # Run tar from $out_abs with a relative archive filename so GNU tar under MSYS2/Git Bash
 # never misinterprets Windows drive letters (`D:\...`) as remote `host:path` specs.
 (cd "$out_abs" && tar -C "$dist_abs" -czf "$name.tar.gz" .)

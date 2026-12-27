@@ -63,6 +63,8 @@ export interface AssignWorkbenchProps {
   readonly onCopyExperimental: (style: ExperimentalStyle) => void;
   readonly onSwitchToDraw: () => void;
   readonly onSwitchToSpectra: () => void;
+  readonly onPickBrukerFolder?: () => void;
+  readonly onPickBrukerFile?: () => void;
   // v0.4.0 Predicted Shifts + 1-Click Hungarian Auto-Assign (optional, 100% backwards-compatible)
   readonly predictedShifts?: readonly PredictedShiftItem[];
   readonly autoAssignSuggestions?: readonly AutoAssignSuggestion[];
@@ -432,6 +434,8 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
   onCopyExperimental,
   onSwitchToDraw,
   onSwitchToSpectra,
+  onPickBrukerFolder,
+  onPickBrukerFile,
   predictedShifts,
   autoAssignSuggestions,
   showPredictedOverlay,
@@ -1070,8 +1074,8 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
             onAddIntegralRegion={() => undefined}
             onCalibrateIntegral={() => undefined}
             onFullSpectrum={onFullSpectrum}
-            onPickBrukerFolder={() => undefined}
-            onPickBrukerFile={() => undefined}
+            onPickBrukerFolder={onPickBrukerFolder ?? (() => undefined)}
+            onPickBrukerFile={onPickBrukerFile ?? (() => undefined)}
             assignMode
             armedMultipletId={armedMultipletId}
             highlightedMultipletIds={highlightedMultipletIds}

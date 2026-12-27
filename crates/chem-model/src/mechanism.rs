@@ -1693,9 +1693,94 @@ fn search_kekule_matching(
     open.insert(u);
 }
 
+/// True if `id` is a terminal carbon of a cumulated allene (`R1R2C=C=CR3R4`), which may
+/// legitimately carry axial-chirality stereobonds.
+fn is_allene_terminal(
+    id: AtomId,
+    atoms: &BTreeMap<AtomId, &SceneAtom>,
+    incidents: &BTreeMap<AtomId, Vec<(AtomId, BondOrder)>>,
+) -> bool {
+    let Some(atom) = atoms.get(&id) else {
+        return false;
+    };
+    if atom.element.trim() != "C" {
+        return false;
+    }
+    let Some(incs) = incidents.get(&id) else {
+        return false;
+    };
+    let double_neighbors: Vec<AtomId> = incs
+        .iter()
+        .filter(|&&(_, order)| order == BondOrder::Double)
+        .map(|&(other, _)| other)
+        .collect();
+    if double_neighbors.len() != 1
+        || incs.iter().any(|&(_, order)| {
+            matches!(
+                order,
+                BondOrder::Triple | BondOrder::Quadruple | BondOrder::Aromatic
+            )
+        })
+    {
+        return false;
+    }
+    let mid_id = double_neighbors[0];
+    let Some(mid_atom) = atoms.get(&mid_id) else {
+        return false;
+    };
+    if mid_atom.element.trim() != "C" {
+        return false;
+    }
+    let Some(mid_incs) = incidents.get(&mid_id) else {
+        return false;
+    };
+    mid_incs.len() == 2 && mid_incs.iter().all(|&(_, order)| order == BondOrder::Double)
+}
+
+/// True if `id` is a tetrahedral oxo/imino/thioxo heteroatom stereocenter such as a chiral
+/// sulfoxide (`R1-S(=O)-R2`), selenoxide (`R1-Se(=O)-R2`), sulfinamide, phosphine oxide
+/// (`R1R2R3P=O`), phosphinimine (`R1R2R3P=NR`), or sulfoximine (`R1-S(=O)(=NR3)-R2`).
+fn is_tetrahedral_oxo_heteroatom(
+    id: AtomId,
+    atoms: &BTreeMap<AtomId, &SceneAtom>,
+    incidents: &BTreeMap<AtomId, Vec<(AtomId, BondOrder)>>,
+) -> bool {
+    let Some(atom) = atoms.get(&id) else {
+        return false;
+    };
+    let elem = atom.element.trim();
+    if !matches!(elem, "S" | "Se" | "P") {
+        return false;
+    }
+    let Some(incs) = incidents.get(&id) else {
+        return false;
+    };
+    let mut double_oxo = 0usize;
+    let mut single_count = 0usize;
+    for &(other, order) in incs {
+        match order {
+            BondOrder::Single => single_count += 1,
+            BondOrder::Double => {
+                let is_oxo_or_imino = atoms
+                    .get(&other)
+                    .is_some_and(|o| matches!(o.element.trim(), "O" | "S" | "N"));
+                if is_oxo_or_imino {
+                    double_oxo += 1;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    (double_oxo == 1 && (3..=4).contains(&incs.len()))
+        || (matches!(elem, "S" | "Se") && double_oxo == 2 && single_count == 2)
+}
+
 /// Clears stale `SolidWedge` / `HashedWedge` stereobonds and tetrahedral `(R)/(S)` CIP labels on
 /// atoms that have planarized into $sp^2$ or $sp$ centers (alkene/alkyne/imine/carbonyl endpoints,
-/// sextet carbocations, and 3-coordinate carbon radicals).
+/// sextet carbocations, and 3-coordinate carbon radicals), while preserving tetrahedral
+/// oxo/imino heteroatom stereocenters (`S`/`Se`/`P` with `=O`/`=N`/`=S`) and axial allenes.
 fn clear_planarized_wedge_stereo(
     scene: &mut SceneGraph,
     final_bo: &BTreeMap<AtomId, u32>,
@@ -1704,9 +1789,12 @@ fn clear_planarized_wedge_stereo(
 ) {
     let mut has_multiple_bond: BTreeSet<AtomId> = BTreeSet::new();
     let mut heavy_degree: BTreeMap<AtomId, usize> = BTreeMap::new();
+    let mut incidents: BTreeMap<AtomId, Vec<(AtomId, BondOrder)>> = BTreeMap::new();
     for b in &scene.bonds {
         *heavy_degree.entry(b.begin).or_insert(0) += 1;
         *heavy_degree.entry(b.end).or_insert(0) += 1;
+        incidents.entry(b.begin).or_default().push((b.end, b.order));
+        incidents.entry(b.end).or_default().push((b.begin, b.order));
         if matches!(
             b.order,
             BondOrder::Double | BondOrder::Triple | BondOrder::Quadruple | BondOrder::Aromatic
@@ -1716,7 +1804,17 @@ fn clear_planarized_wedge_stereo(
         }
     }
 
-    let mut planar_centers: BTreeSet<AtomId> = has_multiple_bond;
+    let mut planar_centers: BTreeSet<AtomId> = {
+        let atoms_map: BTreeMap<AtomId, &SceneAtom> =
+            scene.atoms.iter().map(|a| (a.id, a)).collect();
+        has_multiple_bond
+            .into_iter()
+            .filter(|&id| {
+                !is_allene_terminal(id, &atoms_map, &incidents)
+                    && !is_tetrahedral_oxo_heteroatom(id, &atoms_map, &incidents)
+            })
+            .collect()
+    };
     for atom in &mut scene.atoms {
         let elem = atom.element.trim();
         let bo = final_bo.get(&atom.id).copied().unwrap_or(0);

@@ -142,6 +142,38 @@ fn main() {
         return;
     }
 
+    // Synchronous headless RDKit native bridge verification flag (used in CI & bundle staging).
+    if std::env::args().any(|a| a == "--verify-rdkit") {
+        match chem_rdkit_bridge::bridge() {
+            Ok(rd) => match rd.from_smiles("C12C3C4C1C5C2C3C45") {
+                Ok(mol) => match mol.inchikey.filter(|k| !k.trim().is_empty()) {
+                    Some(inchikey) => {
+                        println!(
+                            "BONDSMITH_RDKIT_OK version={} inchikey={inchikey}",
+                            rd.rdkit_version()
+                        );
+                        std::process::exit(0);
+                    }
+                    None => {
+                        eprintln!(
+                            "BONDSMITH_RDKIT_ERROR: cubane InChIKey missing (version={})",
+                            rd.rdkit_version()
+                        );
+                        std::process::exit(1);
+                    }
+                },
+                Err(err) => {
+                    eprintln!("BONDSMITH_RDKIT_ERROR: from_smiles(cubane) failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            Err(err) => {
+                eprintln!("BONDSMITH_RDKIT_ERROR: bridge init failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     bondsmith_desktop_lib::run(linux_guard_report, launched_at);
 }
 

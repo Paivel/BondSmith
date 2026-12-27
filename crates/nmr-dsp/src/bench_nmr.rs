@@ -22,6 +22,8 @@ const K_BOLTZMANN_J_K: f64 = 1.380_649e-23;
 const H_PLANCK_J_S: f64 = 6.626_070_15e-34;
 const R_GAS_J_MOL_K: f64 = 8.314_462_618_153_24;
 const KJ_PER_KCAL: f64 = 4.184;
+/// Upper bound on FFT / zero-fill point count for benchtop 1D processing (`2^24` = 16,777,216).
+const MAX_SI_POINTS: usize = 1 << 24;
 
 /// Default probe-temperature uncertainty propagated in VT Eyring analysis (K).
 pub const DEFAULT_PROBE_TEMP_UNCERTAINTY_K: f64 = 1.0;
@@ -486,6 +488,9 @@ pub fn bloch_mcconnell_2site_lineshape(
     if freq_hz.is_empty() {
         return Err(NmrDspError::EmptyInput { what: "freq_hz" });
     }
+    if !nu_a_hz.is_finite() || !nu_b_hz.is_finite() {
+        return Err(inv_param("nu_a_hz / nu_b_hz", "site frequencies must be finite"));
+    }
     if !pop_a.is_finite() || pop_a <= 0.0 || pop_a >= 1.0 {
         return Err(inv_param("pop_a", format!("population p_A must lie strictly in (0, 1), got {pop_a}")));
     }
@@ -638,6 +643,19 @@ pub fn fit_vt_bloch_mcconnell_eyring(
     traces: &[VtSpectrumTrace],
     config: &VtFitConfig,
 ) -> Result<VtEyringResult, NmrDspError> {
+    if !config.nu_a_hz.is_finite() || !config.nu_b_hz.is_finite() {
+        return Err(inv_param("nu_a_hz / nu_b_hz", "site frequencies must be finite"));
+    }
+    if !config.fwhm_a_hz.is_finite()
+        || config.fwhm_a_hz <= 0.0
+        || !config.fwhm_b_hz.is_finite()
+        || config.fwhm_b_hz <= 0.0
+    {
+        return Err(inv_param("fwhm", "intrinsic site linewidths must be finite and positive"));
+    }
+    if !config.reference_temp_k.is_finite() || config.reference_temp_k <= 0.0 {
+        return Err(inv_param("reference_temp_k", "reference_temp_k must be finite and positive"));
+    }
     if config.use_single_point_coalescence {
         let _ = coalescence_rate_approx((config.nu_a_hz - config.nu_b_hz).abs(), config.pop_a, 1.0 - config.pop_a)?;
     }
@@ -873,6 +891,26 @@ pub fn stitch_pureshift_chunks(
     chunks: &[Vec<Complex64>],
     config: &PureShiftStitchConfig,
 ) -> Result<PureShiftStitchResult, NmrDspError> {
+    let (amp_lo, amp_hi) = config.amplitude_clamp;
+    if !amp_lo.is_finite()
+        || !amp_hi.is_finite()
+        || amp_lo <= 0.0
+        || amp_hi <= 0.0
+        || amp_lo > amp_hi
+    {
+        return Err(inv_param(
+            "amplitude_clamp",
+            "amplitude_clamp bounds must be finite, strictly positive, and satisfy lo <= hi",
+        ));
+    }
+    if let Some(si) = config.zero_fill_size
+        && (si == 0 || si > MAX_SI_POINTS)
+    {
+        return Err(inv_param(
+            "zero_fill_size",
+            format!("FFT size must be in 1..={MAX_SI_POINTS} (got {si})"),
+        ));
+    }
     if chunks.is_empty() {
         return Err(NmrDspError::EmptyInput { what: "chunks" });
     }
@@ -889,7 +927,6 @@ pub fn stitch_pureshift_chunks(
     let mut stitched = chunks[0].clone();
     let (mut phase_corrs, mut amp_scales) = (vec![0.0], vec![1.0]);
     let (mut max_jump_before, mut max_jump_after) = (0.0_f64, 0.0_f64);
-    let (amp_lo, amp_hi) = config.amplitude_clamp;
 
     for chunk in &chunks[1..] {
         let prev_len = stitched.len();
@@ -937,8 +974,11 @@ pub fn stitch_pureshift_chunks(
     }
 
     let spectrum_real = if let Some(si) = config.zero_fill_size {
-        if si == 0 {
-            return Err(inv_param("zero_fill_size", "FFT size must be positive"));
+        if si == 0 || si > MAX_SI_POINTS {
+            return Err(inv_param(
+                "zero_fill_size",
+                format!("FFT size must be in 1..={MAX_SI_POINTS} (got {si})"),
+            ));
         }
         let mut fid_proc = stitched.clone();
         if config.apply_first_point_half {
@@ -1040,7 +1080,8 @@ pub fn analyze_wide_sweep_1d(
     let max_val = spectrum.iter().copied().fold(0.0_f64, f64::max);
     let eff_sigma = sigma.max(max_val * 1e-6).max(1e-18);
     let height_cut = (config.snr_threshold * eff_sigma).max(config.min_rel_height * max_val);
-    let prom_rad = ((2.0 / dppm).ceil() as usize).clamp(4, n / 8);
+    let max_rad = (n / 8).max(1);
+    let prom_rad = ((2.0 / dppm).ceil() as usize).clamp(4.min(max_rad), max_rad);
 
     let mut raw_peaks: Vec<(usize, f64)> = (1..(n - 1))
         .filter_map(|i| {
@@ -1110,7 +1151,17 @@ pub fn process_wide_sweep_fid_1d(
     if !sw_hz.is_finite() || sw_hz <= 0.0 || !sf_mhz.is_finite() || sf_mhz <= 0.0 {
         return Err(inv_param("sw_hz / sf_mhz", "sweep width and spectrometer frequency must be positive"));
     }
-    let si = zero_fill_size.max(fid.len()).next_power_of_two();
+    if !carrier_ppm.is_finite() {
+        return Err(inv_param("carrier_ppm", "carrier_ppm must be finite"));
+    }
+    let requested_si = zero_fill_size.max(fid.len());
+    if requested_si > MAX_SI_POINTS {
+        return Err(inv_param(
+            "zero_fill_size",
+            format!("FFT size must be <= {MAX_SI_POINTS} (got {requested_si})"),
+        ));
+    }
+    let si = requested_si.next_power_of_two();
     let mut proc_fid = fid.to_vec();
     apply_first_point_scale(&mut proc_fid, 0.5);
     if lb_hz > 0.0 {
@@ -1145,6 +1196,12 @@ fn validate_axis_and_spectrum(axis: &[f64], spectrum: &[f64], stage: &'static st
     }
     if axis.len() < 4 {
         return Err(inv_param(stage, "at least 4 spectral points are required"));
+    }
+    if !axis.iter().all(|v| v.is_finite()) {
+        return Err(inv_param(stage, "axis contains non-finite values"));
+    }
+    if !spectrum.iter().all(|v| v.is_finite()) {
+        return Err(inv_param(stage, "spectrum contains non-finite values"));
     }
     Ok(())
 }

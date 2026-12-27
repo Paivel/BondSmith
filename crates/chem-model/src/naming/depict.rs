@@ -368,6 +368,7 @@ fn place_rings(mol: &Mol, atoms: &[usize], mut rings: Vec<Vec<usize>>) -> BTreeM
             .find(|&i| known[i] && !known[(i + 1) % n])
             .unwrap_or(0);
         let mut k = 0;
+        let mut gap_idx = 0usize;
         while k < n {
             let from = (start + k) % n;
             let gap = (1..n)
@@ -382,12 +383,16 @@ fn place_rings(mol: &Mol, atoms: &[usize], mut rings: Vec<Vec<usize>>) -> BTreeM
                 if cross(chord, sub(middle, a)) > 0.0 {
                     normal = scale(normal, -1.0);
                 }
-                let height = 0.45 * (gap as f64 + 1.0);
+                if gap_idx % 2 == 1 {
+                    normal = scale(normal, -1.0);
+                }
+                let height = (0.45 + 0.15 * (gap_idx as f64)) * (gap as f64 + 1.0);
                 for g in 1..=gap {
                     let t = g as f64 / (gap as f64 + 1.0);
                     let bulge = scale(normal, height * (PI * t).sin());
                     pos.insert(ring[(from + g) % n], add(add(a, scale(chord, t)), bulge));
                 }
+                gap_idx += 1;
             }
             k += gap + 1;
         }
@@ -464,8 +469,13 @@ fn relax(
                 let want = target(hops[i][j]);
                 let w = 1.0 / (want * want);
                 let gap = sub(old[i], old[j]);
-                let d = gap.0.hypot(gap.1).max(1e-6);
-                sum = add(sum, scale(add(old[j], scale(gap, want / d)), w));
+                let raw_d = gap.0.hypot(gap.1);
+                let dir = if raw_d < 1e-6 {
+                    polar((i as f64 * 1.618 + j as f64) * 2.39996)
+                } else {
+                    scale(gap, 1.0 / raw_d)
+                };
+                sum = add(sum, scale(add(old[j], scale(dir, want)), w));
                 weight += w;
             }
             if weight > 0.0 {
@@ -479,14 +489,19 @@ fn relax(
         for i in 0..n {
             for j in i + 1..n {
                 let gap = sub(p[j], p[i]);
-                let d = gap.0.hypot(gap.1).max(1e-6);
+                let raw_d = gap.0.hypot(gap.1);
+                let (dir, d) = if raw_d < 1e-6 {
+                    (polar((i as f64 * 1.618 + j as f64) * 2.39996), 1e-6)
+                } else {
+                    (scale(gap, 1.0 / raw_d), raw_d)
+                };
                 let pull = match hops[i][j] {
                     1 => d - 1.0,
                     2 => 0.15 * (d - 1.6),
                     _ if d < 1.2 => 0.3 * (d - 1.2),
                     _ => continue,
                 };
-                let f = scale(gap, pull / d);
+                let f = scale(dir, pull);
                 push[i] = add(push[i], f);
                 push[j] = sub(push[j], f);
             }
@@ -1073,6 +1088,56 @@ mod tests {
         assert!((p[1].0 - p[0].0).abs() > L);
         for bad in ["", "C(", "c1cccc1", "C1CC", "X"] {
             assert!(scene_from_smiles(bad, "s", L).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn explicit_aromatic_uppercase_benzene_and_invalid_arom_rejected() {
+        let d = depict("C1:C:C:C:C:C1");
+        assert_eq!(d.scene.atoms.len(), 6);
+        assert!(d.scene.atoms.iter().all(|a| a.implicit_h == 1));
+        assert_eq!(
+            d.scene
+                .bonds
+                .iter()
+                .filter(|b| b.order == BondOrder::Double)
+                .count(),
+            3
+        );
+
+        assert!(parse_smiles("C:C").is_none());
+        assert!(scene_from_smiles("C:C", "s", L).is_none());
+        assert!(parse_smiles("C=1CCCCC-1").is_none());
+        assert!(parse_smiles("C/1=C/CCCC/1").is_none());
+        assert!(parse_smiles("C/1=C/CCCC\\1").is_some());
+    }
+
+    #[test]
+    fn high_degree_bracketed_nitrogen_does_not_overflow_valence() {
+        // Construct a synthetic high-degree bracketed [N] with 130 double bonds (order sum > 255)
+        // and verify normalization uses saturating addition without panicking.
+        let mut smi = String::from("[N]");
+        for _ in 0..130 {
+            smi.push_str("(=O)");
+        }
+        let mol = parse_smiles(&smi).expect("bracketed high-degree [N] parses");
+        let _norm = normalized(mol);
+    }
+
+    #[test]
+    fn relax_repels_coincident_vertices_cleanly() {
+        let mol = parse_smiles("C1CCCCC1").unwrap();
+        let atoms: Vec<usize> = (0..mol.atoms.len()).collect();
+        let mut start = BTreeMap::new();
+        for &a in &atoms {
+            start.insert(a, (0.0, 0.0));
+        }
+        let relaxed = relax(&mol, &atoms, &start, 10);
+        for i in 0..atoms.len() {
+            for j in i + 1..atoms.len() {
+                let d = dist(relaxed[&atoms[i]], relaxed[&atoms[j]]);
+                assert!(d.is_finite() && d > 0.1, "atoms {i} and {j} stayed coincident (d={d})");
+            }
         }
     }
 }

@@ -447,6 +447,80 @@ fn markush_rgroup_enumeration_remaps_rings_and_enforces_hard_cap() {
     );
 }
 
+#[test]
+fn markush_leading_and_inline_unparenthesized_placeholders_preserve_connectivity() {
+    // Leading placeholder `[*:1]c1ccccc1`: core must attach to the substituent's attachment
+    // (first) atom rather than its tail (e.g. `O(C)c1ccccc1` for anisole, not `OCc1ccccc1`).
+    let leading_table = RGroupTable::new(
+        "L",
+        vec![RGroupDef::new(
+            1,
+            vec![
+                RGroupMember::new("OMe", "*OC"),
+                RGroupMember::new("NO2", "*[N+](=O)[O-]"),
+                RGroupMember::new("F", "*F"),
+                RGroupMember::new("CO2Me", "*C(=O)OC"),
+                RGroupMember::new("2-Py", "*c1ccccn1"),
+            ],
+        )],
+    );
+    let leading = enumerate_markush_combinations("[*:1]c1ccccc1", &leading_table, 16)
+        .expect("leading placeholder enumeration");
+    let leading_smiles: Vec<&str> = leading.products.iter().map(|p| p.smiles.as_str()).collect();
+    assert_eq!(
+        leading_smiles,
+        vec![
+            "O(C)c1ccccc1",
+            "[N+](=O)([O-])c1ccccc1",
+            "Fc1ccccc1",
+            "C(=O)(OC)c1ccccc1",
+            "c2(ccccn2)c1ccccc1",
+        ]
+    );
+
+    // Inline unparenthesized placeholder `CC[*:1]C`: must parenthesize even single-char (`F`)
+    // and bracketed (`[N+](=O)[O-]`) substituents so the trailing `C` bonds to the core carbon.
+    let inline_table = RGroupTable::new(
+        "I",
+        vec![RGroupDef::new(
+            1,
+            vec![
+                RGroupMember::new("NO2", "*[N+](=O)[O-]"),
+                RGroupMember::new("F", "*F"),
+                RGroupMember::new("OMe", "*OC"),
+            ],
+        )],
+    );
+    let inline = enumerate_markush_combinations("CC[*:1]C", &inline_table, 16)
+        .expect("inline unparenthesized enumeration");
+    let inline_smiles: Vec<&str> = inline.products.iter().map(|p| p.smiles.as_str()).collect();
+    assert_eq!(
+        inline_smiles,
+        vec!["CC([N+](=O)[O-])C", "CC(F)C", "CC(OC)C"]
+    );
+}
+
+#[test]
+fn markush_ring_digit_remapping_stays_within_valid_1_to_99_range() {
+    let table = RGroupTable::new(
+        "R",
+        vec![RGroupDef::new(
+            1,
+            vec![RGroupMember::new("Ph", "c1ccccc1")],
+        )],
+    );
+    // Core uses `%99`; remapping must pick an unused digit in `1..=99` (e.g. `1`),
+    // never invalid 3-digit `%100`.
+    let res = enumerate_markush_combinations("c%99ccccc%99[*:1]", &table, 8)
+        .expect("high ring digit enumeration");
+    let smi = &res.products[0].smiles;
+    assert!(
+        !smi.contains("%100"),
+        "remapped SMILES must never contain invalid %100: {smi}"
+    );
+    assert_eq!(smi, "c%99ccccc%99c1ccccc1");
+}
+
 // ============================================================================
 // 2. Organometallic Hapticity, Sandwich Centroids, Dative / Wavy / Undercut Bonds
 // ============================================================================

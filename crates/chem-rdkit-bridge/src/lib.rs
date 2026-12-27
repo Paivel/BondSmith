@@ -38,10 +38,16 @@ pub use types::{
 
 static BRIDGE: OnceLock<RdkitBridge> = OnceLock::new();
 static INIT_LOCK: Mutex<()> = Mutex::new(());
+static LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn last_error_slot() -> &'static Mutex<Option<String>> {
+    LAST_ERROR.get_or_init(|| Mutex::new(None))
+}
 
 fn get_or_try_init_bridge<'a, T, F>(
     slot: &'a OnceLock<T>,
     init_lock: &Mutex<()>,
+    last_err: &Mutex<Option<String>>,
     discover: F,
 ) -> Result<&'a T, BridgeError>
 where
@@ -58,10 +64,19 @@ where
     }
     match discover() {
         Ok(b) => {
+            *last_err
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             let _ = slot.set(b);
             Ok(slot.get().expect("OnceLock just initialized"))
         }
-        Err(e) => Err(BridgeError::Unavailable(e.to_string())),
+        Err(e) => {
+            let msg = e.to_string();
+            *last_err
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg.clone());
+            Err(BridgeError::Unavailable(msg))
+        }
     }
 }
 
@@ -71,7 +86,17 @@ where
 /// (e.g. `BONDSMITH_RDKIT_LIB` is not set yet or the library has not been installed yet),
 /// the error is returned without caching the failure so subsequent calls can retry cleanly.
 pub fn bridge() -> Result<&'static RdkitBridge, BridgeError> {
-    get_or_try_init_bridge(&BRIDGE, &INIT_LOCK, RdkitBridge::discover)
+    get_or_try_init_bridge(&BRIDGE, &INIT_LOCK, last_error_slot(), RdkitBridge::discover)
+}
+
+/// Returns the most recent discovery or load error recorded by [`bridge`], if any.
+///
+/// Cleared automatically once `libchem_rdkit` loads successfully.
+pub fn last_error() -> Option<String> {
+    last_error_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// True once the bridge has been loaded successfully (never blocks).
@@ -101,28 +126,38 @@ mod tests {
     fn failed_discovery_does_not_poison_subsequent_attempts() {
         let slot: OnceLock<u32> = OnceLock::new();
         let lock = Mutex::new(());
+        let last_err: Mutex<Option<String>> = Mutex::new(None);
         let attempts = AtomicUsize::new(0);
 
-        let first = get_or_try_init_bridge(&slot, &lock, || {
+        let first = get_or_try_init_bridge(&slot, &lock, &last_err, || {
             attempts.fetch_add(1, Ordering::SeqCst);
             Err(BridgeError::LibraryNotFound { searched: Vec::new() })
         });
         assert!(matches!(first, Err(BridgeError::Unavailable(_))));
         assert!(slot.get().is_none());
+        assert!(
+            last_err
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|m| m.contains("libchem_rdkit not found"))
+        );
 
-        let second = get_or_try_init_bridge(&slot, &lock, || {
+        let second = get_or_try_init_bridge(&slot, &lock, &last_err, || {
             attempts.fetch_add(1, Ordering::SeqCst);
             Ok(42u32)
         });
         assert_eq!(second.expect("retry must succeed"), &42);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(last_err.lock().unwrap().is_none());
 
         // Subsequent calls hit the fast lock-free OnceLock path without re-running discovery.
-        let third = get_or_try_init_bridge(&slot, &lock, || {
+        let third = get_or_try_init_bridge(&slot, &lock, &last_err, || {
             attempts.fetch_add(1, Ordering::SeqCst);
             Ok(99u32)
         });
         assert_eq!(third.expect("cached value"), &42);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(last_err.lock().unwrap().is_none());
     }
 }

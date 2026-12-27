@@ -212,15 +212,25 @@
   padding: 6px 18px 0;
 }
 
-.ai-drawer.is-embedded .ai-chat-scroll,
-.ai-drawer.is-embedded .ai-pane-scroll {
-  padding-left: 20px;
-  padding-right: 20px;
+.ai-drawer.is-embedded .ai-pane {
+  padding: 12px 20px;
 }
 
 .ai-drawer.is-embedded .ai-composer {
   padding-left: 20px;
   padding-right: 20px;
+}
+
+.ai-scene-note {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-elevated));
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .ai-scene-actions {
@@ -2390,6 +2400,7 @@ select {
   flex-direction: column;
   align-items: flex-start;
   gap: 3px;
+  max-width: 100%;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   border-radius: 8px;
@@ -2399,6 +2410,8 @@ select {
   color: var(--ink-secondary);
   cursor: pointer;
   text-align: left;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ai-tool-pill.is-ok {
@@ -2410,9 +2423,12 @@ select {
 }
 
 .ai-tool-summary {
+  max-width: 100%;
   font-family: var(--font-ui);
   color: var(--ink-secondary);
   white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ai-undo-btn {

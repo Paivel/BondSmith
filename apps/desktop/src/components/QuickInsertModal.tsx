@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 
 export type QuickInsertTab = "search" | "templates";
 
@@ -1029,8 +1030,10 @@ export const QuickInsertModal: React.FC<QuickInsertModalProps> = ({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const templateInputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const onSearchRef = useRef(onSearch);
   onSearchRef.current = onSearch;
+  useModalFocusTrap(open, dialogRef);
 
   const listboxId = useId();
   const searchTabId = useId();
@@ -1231,6 +1234,7 @@ export const QuickInsertModal: React.FC<QuickInsertModalProps> = ({
     <div className="bs-qi-backdrop" onClick={onClose}>
       <style>{SCOPED_STYLES}</style>
       <div
+        ref={dialogRef}
         className="bs-qi-dialog"
         role="dialog"
         aria-modal="true"

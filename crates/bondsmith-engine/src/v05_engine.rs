@@ -24,7 +24,8 @@ use chem_model::naming::scene_from_smiles;
 use chem_model::nmredata::{
     NmreDataAssignment, NmreDataCorrelation2D, NmreDataCoupling, NmreDataExperiment2D,
     NmreDataNucleus, NmreDataPeak1D, NmreDataRecord, NmreDataSpectrum1D, NmreDataSpectrum2D,
-    export_nmredata_sdf, import_nmredata_sdf, verify_nmredata_provenance,
+    export_nmredata_sdf, export_nmredata_sdf_multi, import_nmredata_sdf,
+    verify_nmredata_provenance,
 };
 use chem_model::si_docx::{CompoundExperimentalEntry, generate_experimental_docx};
 use chem_model::tlc::render_tlc_svg;
@@ -42,9 +43,10 @@ use chem_rdkit_bridge::isotope::simulate_isotope_pattern;
 use chem_rdkit_bridge::mass::{Composition, element_symbol};
 use chem_render::chemfig::{ChemfigOptions, export_chemfig, export_tikz_standalone};
 use chem_render::si_pdf::{
-    SiCompoundEntry, SiJournalPreset, SupportingInfoDocument, compile_supporting_info_pdf,
+    SiCompoundEntry, SiJournalPreset, SiPdfOptions, SupportingInfoDocument,
+    compile_supporting_info_pdf_with_options,
 };
-use chem_render::spectrum::SpectrumExportSpec;
+use chem_render::spectrum::{SpectrumExportSpec, SpectrumInsetSpec};
 use chem_render::spectrum2d::{
     ContourLevelPlot, CrossPeakLabel, Spectrum2DExportSpec, render_spectrum_2d_pdf,
     render_spectrum_2d_svg,
@@ -63,7 +65,8 @@ use nmr_dsp::deconv::{
 use nmr_dsp::digital_filter::analyze_digital_filter;
 use nmr_dsp::heteronuclei::normalize_nucleus;
 use nmr_dsp::impurities::{
-    detect_trace_impurities, impurity_exclusion_windows, impurity_exclusion_windows_with_options,
+    DEFAULT_EXCLUSION_MIN_CONFIDENCE, detect_trace_impurities, impurity_exclusion_windows,
+    impurity_exclusion_windows_with_options,
 };
 use nmr_dsp::multiplet::{MultipletConfig, Peak1D, pick_peaks_1d};
 use nmr_dsp::pipeline2d::{
@@ -73,9 +76,9 @@ use nmr_dsp::predict::{PredictBondOrder, PredictMolecule};
 use nmr_dsp::pseudo2d::{
     fit_dosy_stejskal_tanner, fit_reaction_kinetics, fit_t1_inversion_recovery, fit_t2_cpmg,
 };
-use nmr_dsp::qnmr::{QnmrResult, compute_qnmr_purity};
+use nmr_dsp::qnmr::{QnmrInput, QnmrResult, compute_qnmr_purity_with_input};
 use nmr_dsp::{
-    Apodization, AutoPhaseConfig, BaselineMethod, DspRecipe1D, FftCache, Pipeline1D,
+    Apodization, AutoPhaseConfig, BaselineMethod, DspRecipe1D, FftCache, PhaseParams, Pipeline1D,
     apply_apodization, apply_first_point_scale, apply_post_fft_group_delay_phase, auto_phase,
     phase_real, remove_dc_offset, subtract_baseline_in_place,
 };
@@ -174,6 +177,11 @@ pub struct Loaded2DSession {
     pub warnings: Vec<String>,
 }
 
+/// Maximum `.mzML` file size (64 MiB) whose raw bytes are retained in memory on
+/// [`LoadedMzmlSession`] so downstream PDA homogeneity analysis works even if the temporary
+/// input file is cleaned up (e.g. WASM `InputFile::drop`).
+const MAX_CACHED_MZML_RAW_BYTES: usize = 64 * 1024 * 1024;
+
 /// Loaded `.mzML` LC-MS / HRMS run cached inside [`V05SessionState`].
 #[derive(Debug, Clone)]
 pub struct LoadedMzmlSession {
@@ -182,6 +190,8 @@ pub struct LoadedMzmlSession {
     pub streaming_indexed: bool,
     pub total_spectrum_count: usize,
     pub pda_available: bool,
+    pub pda_matrix: Option<Arc<spectra_io::pda::PdaMatrix>>,
+    pub raw_mzml_bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// Cached 3D conformer ensemble together with its verified conformer heavy-atom index ->
@@ -362,7 +372,10 @@ fn spectrum_record_metadata_only(
     }
 }
 
-fn spectrum_export_spec_from_bruker(b: &LoadedBrukerSession) -> SpectrumExportSpec {
+fn spectrum_export_spec_from_bruker(
+    b: &LoadedBrukerSession,
+    persisted_view: Option<&chem_model::study::SpectrumViewState>,
+) -> SpectrumExportSpec {
     let n = b.processed.real.len();
     let ppm_axis: Vec<f64> = (0..n)
         .map(|k| b.processed.offset_ppm - (k as f64 / n.max(1) as f64) * b.processed.sw_ppm)
@@ -371,6 +384,25 @@ fn spectrum_export_spec_from_bruker(b: &LoadedBrukerSession) -> SpectrumExportSp
     let ppm_min = b.processed.offset_ppm - b.processed.sw_ppm;
     let solvent = b.exp.acqus.solvent.trim().trim_matches(['<', '>']);
     let nuc = normalize_nucleus(&b.exp.acqus.nuc1);
+    let mut all_insets: Vec<SpectrumInsetSpec> = Vec::new();
+    if let Some(view) = persisted_view {
+        for w in &view.inset_windows {
+            if w.ppm_high.is_finite()
+                && w.ppm_low.is_finite()
+                && (w.ppm_high - w.ppm_low).abs() > 1e-4
+            {
+                let hi = w.ppm_high.max(w.ppm_low);
+                let lo = w.ppm_high.min(w.ppm_low);
+                all_insets.push(SpectrumInsetSpec {
+                    ppm_min: lo,
+                    ppm_max: hi,
+                    title: Some(format!("{hi:.2}\u{2013}{lo:.2} ppm")),
+                    box_norm: None,
+                });
+            }
+        }
+    }
+    let zoom_inset = (!all_insets.is_empty()).then(|| all_insets.remove(0));
     SpectrumExportSpec {
         title: b.name.clone(),
         nucleus: if nuc.is_empty() { "1H".to_owned() } else { nuc },
@@ -380,6 +412,8 @@ fn spectrum_export_spec_from_bruker(b: &LoadedBrukerSession) -> SpectrumExportSp
         intensity: b.processed.real.to_vec(),
         ppm_min,
         ppm_max,
+        zoom_inset,
+        extra_insets: all_insets,
         ..SpectrumExportSpec::default()
     }
 }
@@ -491,9 +525,15 @@ impl StudyExportSnapshot {
                 compound.meta.exact_mass.map(|m| m + 1.007_276_466_621)
             };
             let active_1d = if is_active {
-                engine.bruker.as_ref().map(spectrum_export_spec_from_bruker)
+                engine.bruker.as_ref().map(|b| {
+                    let view = slot.spectrum_views.get(&b.spectrum_id);
+                    spectrum_export_spec_from_bruker(b, view)
+                })
             } else {
-                slot.bruker.as_ref().map(spectrum_export_spec_from_bruker)
+                slot.bruker.as_ref().map(|b| {
+                    let view = slot.spectrum_views.get(&b.spectrum_id);
+                    spectrum_export_spec_from_bruker(b, view)
+                })
             };
             slots.push(SlotExportSnapshot {
                 id: slot.id.clone(),
@@ -696,8 +736,18 @@ fn bruker_fn_mode_to_quad(mode: FnMode2D) -> QuadMode2D {
     }
 }
 
+#[inline]
+fn path_is_dir(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+#[inline]
+fn path_is_file(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file())
+}
+
 fn find_bruker_2d_dir(path: &Path) -> Option<PathBuf> {
-    let start = if path.is_dir() {
+    let start = if path_is_dir(path) {
         Some(path)
     } else {
         path.parent()
@@ -705,7 +755,7 @@ fn find_bruker_2d_dir(path: &Path) -> Option<PathBuf> {
     let mut cur = start;
     for _ in 0..=3 {
         let p = cur?;
-        if p.is_dir() && is_2d_experiment_dir(p) {
+        if path_is_dir(p) && is_2d_experiment_dir(p) {
             return Some(p.to_path_buf());
         }
         cur = p.parent();
@@ -714,12 +764,12 @@ fn find_bruker_2d_dir(path: &Path) -> Option<PathBuf> {
 }
 
 fn find_varian_dir_for_2d(path: &Path) -> Option<PathBuf> {
-    let dir = if path.is_dir() {
+    let dir = if path_is_dir(path) {
         path
     } else {
         path.parent()?
     };
-    if dir.is_dir()
+    if path_is_dir(dir)
         && find_file_case_insensitive(dir, "procpar").is_some()
         && find_file_case_insensitive(dir, "fid").is_some()
     {
@@ -953,59 +1003,64 @@ pub fn nmr_load_2d_spectrum_impl(
             (!s.is_empty()).then(|| s.to_owned())
         };
         let pulprog = b2d.acqus.pulprog.trim().trim_matches(['<', '>']).to_owned();
-        let quad = bruker_fn_mode_to_quad(b2d.fn_mode);
-        let effective_grpdly = b2d
-            .ser
-            .as_ref()
-            .and_then(|ser| ser.row(0))
-            .map(|row0| analyze_digital_filter(&b2d.acqus, row0).effective_grpdly)
-            .unwrap_or_else(|| resolve_group_delay(&b2d.acqus).0);
-        let f2_ph0_deg = if effective_grpdly.is_finite() && effective_grpdly > 0.0 {
-            wrap_deg_half_open(-180.0 * effective_grpdly)
-        } else {
-            0.0
-        };
-        let mut recipe = DspRecipe2D {
-            magnitude_mode: matches!(quad, QuadMode2D::MagnitudeQF),
-            group_delay_f2: effective_grpdly,
-            f2_ph0_deg,
-            ..DspRecipe2D::default()
-        };
-        if b2d.experiment_type == Experiment2DType::HMBC {
-            recipe.magnitude_mode = true;
-        }
-        let f2_carrier_ppm = {
-            let c = b2d.acqus.carrier_ppm();
-            if c.is_finite() { c } else { b2d.acqus.o1p }
-        };
-        let f1_carrier_ppm = if b2d.acqu2s.sfo1.is_finite()
-            && b2d.acqu2s.sfo1 > 0.0
-            && b2d.acqu2s.bf1.is_finite()
-            && b2d.acqu2s.bf1 > 0.0
-            && f1_sf.is_finite()
-            && f1_sf > 0.0
-        {
-            ((b2d.acqu2s.sfo1 - b2d.acqu2s.bf1) * 1e6) / f1_sf
-        } else {
-            b2d.acqu2s.o1 / f1_sf
-        };
-        let scale = b2d.ser_scale();
-        let raw = b2d.ser.as_ref().map(|ser| {
-            let data = if (scale - 1.0).abs() > 1e-12 {
-                ser.data.iter().map(|z| z * scale).collect()
-            } else {
-                ser.data.clone()
+        let (raw, recipe) = if b2d.ser.is_some() {
+            let (mut raw_mat, mut rec) = RawMatrix2D::from_bruker2d(&b2d)
+                .map_err(|e| format!("Bruker 2D raw matrix build failed: {e}"))?;
+            let f2_carrier_ppm = {
+                let c = b2d.acqus.carrier_ppm();
+                if c.is_finite() { c } else { b2d.acqus.o1p }
             };
-            RawMatrix2D {
-                rows: ser.rows_f1,
-                cols: ser.cols_f2,
-                data,
-                quad_f1: quad,
-                f2: AxisParams2D::new(b2d.acqus.sw_hz, f2_sf, f2_carrier_ppm),
-                f1: AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm),
-                pulprog: b2d.acqus.pulprog.clone(),
+            let f1_carrier_ppm = if b2d.acqu2s.sfo1.is_finite()
+                && b2d.acqu2s.sfo1 > 0.0
+                && b2d.acqu2s.bf1.is_finite()
+                && b2d.acqu2s.bf1 > 0.0
+                && f1_sf.is_finite()
+                && f1_sf > 0.0
+            {
+                ((b2d.acqu2s.sfo1 - b2d.acqu2s.bf1) * 1e6) / f1_sf
+            } else {
+                b2d.acqu2s.o1 / f1_sf
+            };
+            raw_mat.f2 = AxisParams2D::new(b2d.acqus.sw_hz, f2_sf, f2_carrier_ppm);
+            raw_mat.f1 = AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm);
+            if let Some(row0) = b2d.ser.as_ref().and_then(|ser| ser.row(0)) {
+                let effective_grpdly = analyze_digital_filter(&b2d.acqus, row0).effective_grpdly;
+                if effective_grpdly.is_finite() {
+                    rec.group_delay_f2 = effective_grpdly;
+                    if b2d.procs.is_none() {
+                        rec.f2_ph0_deg = if effective_grpdly > 0.0 {
+                            wrap_deg_half_open(-180.0 * effective_grpdly)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
             }
-        });
+            if b2d.experiment_type == Experiment2DType::HMBC {
+                rec.magnitude_mode = true;
+            }
+            (Some(raw_mat), rec)
+        } else {
+            let quad = bruker_fn_mode_to_quad(b2d.fn_mode);
+            let effective_grpdly = resolve_group_delay(&b2d.acqus).0;
+            let f2_ph0_deg = if effective_grpdly.is_finite() && effective_grpdly > 0.0 {
+                wrap_deg_half_open(-180.0 * effective_grpdly)
+            } else {
+                0.0
+            };
+            let rec = DspRecipe2D {
+                magnitude_mode: matches!(quad, QuadMode2D::MagnitudeQF)
+                    || b2d.experiment_type == Experiment2DType::HMBC,
+                group_delay_f2: effective_grpdly,
+                f2_ph0_deg,
+                fn_type: b2d.fn_type,
+                nus_schedule: b2d.nus_schedule.clone(),
+                in0_s: b2d.in0_s,
+                initial_delay_half_dwell: b2d.initial_delay_half_dwell,
+                ..DspRecipe2D::default()
+            };
+            (None, rec)
+        };
 
         let mut guard = v05
             .inner
@@ -1162,7 +1217,7 @@ pub fn nmr_load_2d_spectrum_impl(
     }
 
     // 3. Auto-detect NMRPipe 2D file (`.ft2`, `.ft1`, `.fid`, etc.).
-    if path.is_file() {
+    if path_is_file(&path) {
         let pipe = NmrPipe2D::read(&path)
             .map_err(|e| format!("NMRPipe 2D read failed ({}): {e}", path.display()))?;
         let f2_nuc = {
@@ -2091,7 +2146,15 @@ pub fn nmr_compute_qnmr_impl(req: &QnmrRequestDto) -> Result<QnmrResult, String>
     if req.analyte.signals.len() > 256 {
         return Err("qNMR signal count exceeds safety limit of 256".to_owned());
     }
-    compute_qnmr_purity(&req.mode, &req.analyte).map_err(|e| format!("qNMR failed: {e}"))
+    let input = QnmrInput {
+        mode: req.mode.clone(),
+        analyte: req.analyte.clone(),
+        d1_s: req.d1_s,
+        aq_s: req.aq_s,
+        estimated_t1_s: req.estimated_t1_s,
+        flip_angle_deg: req.flip_angle_deg,
+    };
+    compute_qnmr_purity_with_input(&input).map_err(|e| format!("qNMR failed: {e}"))
 }
 
 pub fn nmr_fit_pseudo2d_impl(req: &Pseudo2DRequestDto) -> Result<Pseudo2DResultDto, String> {
@@ -2163,13 +2226,14 @@ enum BatchTarget {
     Bruker1D(PathBuf),
     Bruker2D(PathBuf),
     Varian1D(PathBuf),
+    Varian2D(PathBuf),
     JeolJdf(PathBuf),
     Magritek1D(PathBuf),
     JcampDx(PathBuf),
 }
 
 fn is_bruker_1d_dir(dir: &Path) -> bool {
-    if !dir.is_dir() || is_2d_experiment_dir(dir) {
+    if !path_is_dir(dir) || is_2d_experiment_dir(dir) {
         return false;
     }
     if find_file_case_insensitive(dir, "acqus").is_none() {
@@ -2182,7 +2246,7 @@ fn is_bruker_1d_dir(dir: &Path) -> bool {
     if let Ok(rd) = fs::read_dir(pdata) {
         for entry in rd.filter_map(Result::ok) {
             let p = entry.path();
-            if p.is_dir()
+            if path_is_dir(&p)
                 && find_file_case_insensitive(&p, "1r").is_some()
                 && find_file_case_insensitive(&p, "procs").is_some()
             {
@@ -2194,13 +2258,40 @@ fn is_bruker_1d_dir(dir: &Path) -> bool {
 }
 
 fn is_varian_dir(dir: &Path) -> bool {
-    dir.is_dir()
+    path_is_dir(dir)
         && find_file_case_insensitive(dir, "procpar").is_some()
         && find_file_case_insensitive(dir, "fid").is_some()
 }
 
+fn is_varian_2d_dir(dir: &Path) -> bool {
+    if !is_varian_dir(dir) {
+        return false;
+    }
+    let Some(procpar_path) = find_file_case_insensitive(dir, "procpar") else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&procpar_path) else {
+        return false;
+    };
+    if meta.len() > spectra_io::varian::MAX_PROCPAR_BYTES as u64 {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(&procpar_path) else {
+        return false;
+    };
+    let Ok(params) = spectra_io::varian::parse_procpar(&text) else {
+        return false;
+    };
+    params
+        .raw
+        .get("ni")
+        .and_then(|vals| vals.first())
+        .and_then(|s| s.parse::<f64>().ok())
+        .is_some_and(|ni| ni.is_finite() && ni >= 2.0)
+}
+
 fn is_magritek_dir(dir: &Path) -> bool {
-    dir.is_dir() && find_file_case_insensitive(dir, "acqu.par").is_some()
+    path_is_dir(dir) && find_file_case_insensitive(dir, "acqu.par").is_some()
 }
 
 fn scan_batch_targets(
@@ -2231,6 +2322,10 @@ fn scan_batch_targets(
         out.push(BatchTarget::Bruker1D(dir.to_path_buf()));
         return;
     }
+    if is_varian_2d_dir(dir) {
+        out.push(BatchTarget::Varian2D(dir.to_path_buf()));
+        return;
+    }
     if is_varian_dir(dir) {
         out.push(BatchTarget::Varian1D(dir.to_path_buf()));
         return;
@@ -2259,9 +2354,10 @@ fn scan_batch_targets(
         if fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_symlink()) {
             continue;
         }
-        if entry.is_dir() {
+        let entry_meta = fs::metadata(&entry).ok();
+        if entry_meta.as_ref().is_some_and(|m| m.is_dir()) {
             subdirs.push(entry);
-        } else if entry.is_file() {
+        } else if entry_meta.as_ref().is_some_and(|m| m.is_file()) {
             let ext = entry
                 .extension()
                 .and_then(|e| e.to_str())
@@ -2302,6 +2398,7 @@ fn process_raw_fid_in_memory(
     offset_ppm: f64,
     solvent: &str,
     digital_filter_pts: Option<f64>,
+    auto_phase_and_baseline: bool,
 ) -> Result<Vec<f64>, String> {
     if fid.len() < 8 {
         return Err("FID has fewer than 8 complex points".to_owned());
@@ -2332,28 +2429,32 @@ fn process_raw_fid_in_memory(
     {
         apply_post_fft_group_delay_phase(&mut spec, gd);
     }
-    let ap_cfg = AutoPhaseConfig {
-        pulprog: String::new(),
-        solvent: solvent.to_owned(),
-        temp_k: Some(298.15),
-        offset_ppm,
-        sw_hz,
-        sf_mhz: eff_sf,
-        pivot_frac: 0.0,
-        force_method: None,
-        water_mask_ppm: None,
-    };
-    let ap = auto_phase(&spec, &ap_cfg);
-    let mut real = phase_real(&spec, ap.params);
-    subtract_baseline_in_place(
-        &mut real,
-        BaselineMethod::ArPls {
-            lambda: None,
-            ratio: 1e-3,
-            max_iter: 20,
-        },
-    );
-    Ok(real)
+    if auto_phase_and_baseline {
+        let ap_cfg = AutoPhaseConfig {
+            pulprog: String::new(),
+            solvent: solvent.to_owned(),
+            temp_k: Some(298.15),
+            offset_ppm,
+            sw_hz,
+            sf_mhz: eff_sf,
+            pivot_frac: 0.0,
+            force_method: None,
+            water_mask_ppm: None,
+        };
+        let ap = auto_phase(&spec, &ap_cfg);
+        let mut real = phase_real(&spec, ap.params);
+        subtract_baseline_in_place(
+            &mut real,
+            BaselineMethod::ArPls {
+                lambda: None,
+                ratio: 1e-3,
+                max_iter: 20,
+            },
+        );
+        Ok(real)
+    } else {
+        Ok(spec.iter().map(|z| z.re).collect())
+    }
 }
 
 fn pick_peaks_from_nonuniform_or_uniform(
@@ -2431,6 +2532,7 @@ struct BatchProcessed1D {
     spectrometer_mhz: f64,
     solvent: Option<String>,
     pulse_program: Option<String>,
+    experiment_2d_type: Option<Experiment2DType>,
     ppm_axis: Vec<f64>,
     real: Vec<f64>,
     live_session: Option<LoadedBrukerSession>,
@@ -2513,12 +2615,21 @@ fn build_batch_live_session_from_arrays(
 fn process_batch_target(
     target: &BatchTarget,
     spectrum_id: &str,
+    auto_phase_and_baseline: bool,
+    auto_reference_solvent: bool,
     pipeline: &mut Pipeline1D,
 ) -> Result<BatchProcessed1D, String> {
     match target {
         BatchTarget::Bruker1D(dir) => {
             let exp = Bruker1D::read_fast(dir).map_err(|e| format!("Bruker 1D read: {e}"))?;
-            let recipe = DspRecipe1D::for_experiment(&exp);
+            let mut recipe = DspRecipe1D::for_experiment(&exp);
+            if !auto_phase_and_baseline {
+                recipe.manual_phase = Some(PhaseParams::default());
+                recipe.baseline = BaselineMethod::None;
+            }
+            if !auto_reference_solvent {
+                recipe.auto_reference = false;
+            }
             let proc1d = pipeline
                 .process_bruker(&exp, &recipe)
                 .map_err(|e| format!("Bruker 1D DSP: {e}"))?;
@@ -2562,6 +2673,7 @@ fn process_batch_target(
                 spectrometer_mhz: sf_mhz,
                 solvent: (!solv.is_empty()).then_some(solv),
                 pulse_program: (!pulprog.is_empty()).then_some(pulprog),
+                experiment_2d_type: None,
                 ppm_axis,
                 real,
                 live_session,
@@ -2613,6 +2725,43 @@ fn process_batch_target(
                 spectrometer_mhz: sf_mhz,
                 solvent: (!solv.is_empty()).then_some(solv),
                 pulse_program: (!pulprog.is_empty()).then_some(pulprog),
+                experiment_2d_type: Some(exp_type),
+                ppm_axis: vec![ppm_hi, ppm_lo],
+                real: vec![total_pts as f64, 0.0],
+                live_session: None,
+            })
+        }
+        BatchTarget::Varian2D(dir) => {
+            let v2d = Varian2D::read(dir).map_err(|e| format!("Varian 2D read: {e}"))?;
+            let f2_nuc = {
+                let n = normalize_nucleus(&v2d.f2.nucleus);
+                if n.is_empty() { "1H".to_owned() } else { n }
+            };
+            let f1_nuc = {
+                let n = normalize_nucleus(&v2d.f1.nucleus);
+                if n.is_empty() { "13C".to_owned() } else { n }
+            };
+            let pulprog = v2d.params.seqfil.trim().to_owned();
+            let exp_type = classify_experiment_2d(&pulprog, &f2_nuc, &f1_nuc);
+            let nuc = format!("{f2_nuc}-{f1_nuc} ({exp_type:?})");
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Varian 2D")
+                .to_owned();
+            let sf_mhz = v2d.f2.ref_mhz;
+            let sw_ppm = v2d.f2.sw_ppm();
+            let ppm_hi = v2d.f2.left_ppm;
+            let ppm_lo = v2d.f2.left_ppm - sw_ppm;
+            let total_pts = v2d.rows_f1.saturating_mul(v2d.cols_f2.max(1));
+            Ok(BatchProcessed1D {
+                vendor: "varian_2d",
+                name,
+                nucleus: nuc,
+                spectrometer_mhz: sf_mhz,
+                solvent: v2d.params.solvent.clone(),
+                pulse_program: (!pulprog.is_empty()).then_some(pulprog),
+                experiment_2d_type: Some(exp_type),
                 ppm_axis: vec![ppm_hi, ppm_lo],
                 real: vec![total_pts as f64, 0.0],
                 live_session: None,
@@ -2623,7 +2772,14 @@ fn process_batch_target(
             let compat = v1d
                 .to_bruker_compat()
                 .map_err(|e| format!("Varian 1D compat: {e}"))?;
-            let recipe = DspRecipe1D::for_experiment(&compat);
+            let mut recipe = DspRecipe1D::for_experiment(&compat);
+            if !auto_phase_and_baseline {
+                recipe.manual_phase = Some(PhaseParams::default());
+                recipe.baseline = BaselineMethod::None;
+            }
+            if !auto_reference_solvent {
+                recipe.auto_reference = false;
+            }
             let proc1d = pipeline
                 .process_bruker(&compat, &recipe)
                 .map_err(|e| format!("Varian 1D DSP: {e}"))?;
@@ -2666,6 +2822,7 @@ fn process_batch_target(
                 spectrometer_mhz: sf_mhz,
                 solvent: v1d.solvent,
                 pulse_program: (!pulprog.is_empty()).then_some(pulprog),
+                experiment_2d_type: None,
                 ppm_axis,
                 real,
                 live_session,
@@ -2688,6 +2845,7 @@ fn process_batch_target(
                     offset_ppm,
                     jdf.solvent.as_deref().unwrap_or(""),
                     jdf.digital_filter_points,
+                    auto_phase_and_baseline,
                 )?;
                 let n = real.len();
                 let ppm_axis: Vec<f64> = (0..n)
@@ -2727,6 +2885,7 @@ fn process_batch_target(
                 spectrometer_mhz: jdf.sfo1_mhz,
                 solvent: jdf.solvent,
                 pulse_program: None,
+                experiment_2d_type: None,
                 ppm_axis,
                 real,
                 live_session,
@@ -2752,6 +2911,7 @@ fn process_batch_target(
                     left_ppm,
                     mag.solvent.as_deref().unwrap_or(""),
                     None,
+                    auto_phase_and_baseline,
                 )?;
                 let n = real.len();
                 let ppm_axis: Vec<f64> = (0..n)
@@ -2788,6 +2948,7 @@ fn process_batch_target(
                 spectrometer_mhz: mag.sfo1_mhz,
                 solvent: mag.solvent,
                 pulse_program: None,
+                experiment_2d_type: None,
                 ppm_axis,
                 real,
                 live_session,
@@ -2827,6 +2988,7 @@ fn process_batch_target(
                     offset_ppm,
                     jcamp.solvent.as_deref().unwrap_or(""),
                     None,
+                    auto_phase_and_baseline,
                 )?;
                 let n = real.len();
                 let ppm_axis: Vec<f64> = (0..n)
@@ -2870,6 +3032,7 @@ fn process_batch_target(
                 spectrometer_mhz: sf_mhz,
                 solvent: jcamp.solvent,
                 pulse_program: None,
+                experiment_2d_type: None,
                 ppm_axis,
                 real,
                 live_session,
@@ -2878,7 +3041,24 @@ fn process_batch_target(
     }
 }
 
-fn infer_batch_experiment_kind(nucleus: &str, pulprog: Option<&str>) -> &'static str {
+fn infer_batch_experiment_kind(
+    nucleus: &str,
+    pulprog: Option<&str>,
+    exp_2d_type: Option<Experiment2DType>,
+) -> &'static str {
+    if let Some(et) = exp_2d_type {
+        match et {
+            Experiment2DType::COSY => return "COSY",
+            Experiment2DType::TOCSY => return "TOCSY",
+            Experiment2DType::HSQC | Experiment2DType::MultiplicityEditedHSQC => return "HSQC",
+            Experiment2DType::HMBC => return "HMBC",
+            Experiment2DType::NOESY => return "NOESY",
+            Experiment2DType::ROESY => return "ROESY",
+            Experiment2DType::DOSY => return "DOSY",
+            Experiment2DType::Pseudo2D => return "Pseudo2D",
+            Experiment2DType::Unknown2D => {}
+        }
+    }
     if let Some(pp) = pulprog {
         let low = pp.to_ascii_lowercase();
         if low.contains("dept") {
@@ -2893,7 +3073,13 @@ fn infer_batch_experiment_kind(nucleus: &str, pulprog: Option<&str>) -> &'static
         if low.contains("cosy") {
             return "COSY";
         }
-        if low.contains("noesy") || low.contains("roesy") {
+        if low.contains("tocsy") {
+            return "TOCSY";
+        }
+        if low.contains("roesy") {
+            return "ROESY";
+        }
+        if low.contains("noesy") {
             return "NOESY";
         }
     }
@@ -2903,6 +3089,30 @@ fn infer_batch_experiment_kind(nucleus: &str, pulprog: Option<&str>) -> &'static
         "31P" => "31P",
         _ => "1H",
     }
+}
+
+fn is_lock_solvent_residual(solvent: &str, short_name: &str) -> bool {
+    let sn = short_name.trim().to_ascii_lowercase();
+    if let Some(solv) = nmr_dsp::parse_solvent(solvent) {
+        return match solv {
+            nmr_dsp::Solvent::CdCl3 => sn == "chcl3" || sn == "chloroform",
+            nmr_dsp::Solvent::DmsoD6 => sn == "dmso" || sn == "dimethyl sulfoxide",
+            nmr_dsp::Solvent::D2O => sn == "h2o" || sn == "hdo" || sn == "water",
+            nmr_dsp::Solvent::Cd3Od => sn == "meoh" || sn == "methanol",
+            nmr_dsp::Solvent::Cd3Cn => sn == "mecn" || sn == "acetonitrile",
+            nmr_dsp::Solvent::C6D6 => sn == "benzene",
+            nmr_dsp::Solvent::AcetoneD6 => sn == "acetone",
+            nmr_dsp::Solvent::ThfD8 => sn == "thf",
+            nmr_dsp::Solvent::DmfD7 => sn == "dmf",
+            nmr_dsp::Solvent::TolueneD8 => sn == "toluene",
+            nmr_dsp::Solvent::PyridineD5 => sn == "pyridine",
+            nmr_dsp::Solvent::Cd2Cl2 => sn == "dcm" || sn == "ch2cl2" || sn == "dichloromethane",
+        };
+    }
+    let s = solvent.trim().to_ascii_lowercase();
+    (s.contains("cdcl3") && (sn == "chcl3" || sn == "chloroform"))
+        || (s.contains("dmso") && sn == "dmso")
+        || ((s == "d2o" || s.contains("d2o")) && (sn == "h2o" || sn == "hdo" || sn == "water"))
 }
 
 fn match_sample_to_compound(
@@ -2930,6 +3140,7 @@ fn match_sample_to_compound(
 
 #[derive(Debug)]
 pub struct BatchAttachment {
+    group_id: String,
     matched_compound_id: Option<String>,
     record: CompoundSpectrumRecord,
 }
@@ -2957,10 +3168,11 @@ pub fn attach_batch_records_to_engine(
 ) {
     let root_path = Path::new(root_folder);
     let mut pruned_any = false;
-    // When an explicit `sample_ids` selection is supplied (e.g., modal Import after Scan),
-    // prune prior batch-attached spectra from the same root folder so deselected samples do not
-    // linger in `extra_spectra`, and clear any dangling `active_extra_spectrum_id`.
-    if req.sample_ids.is_some() {
+    // When an explicit `sample_ids` or `experiment_ids` selection is supplied (e.g., modal Import
+    // after Scan), prune prior batch-attached spectra from the same root folder so deselected
+    // samples/experiments do not linger in `extra_spectra`, and clear any dangling
+    // `active_extra_spectrum_id`.
+    if req.sample_ids.is_some() || req.experiment_ids.is_some() {
         let is_from_root = |r: &CompoundSpectrumRecord| {
             r.id.starts_with("batch_")
                 && r.source_path
@@ -3087,8 +3299,40 @@ pub fn nmr_batch_process_folder_into_engine_impl(
         .iter()
         .map(|s| (s.id.clone(), s.label.clone()))
         .collect();
-    let (summary, attachments) = nmr_batch_process_folder_with_records(req, &study_compounds)?;
+    let (mut summary, mut attachments) =
+        nmr_batch_process_folder_with_records(req, &study_compounds)?;
+    if req.dry_run {
+        return Ok(summary);
+    }
+
+    let mut created_for_group: BTreeMap<String, String> = BTreeMap::new();
+    for sample in &mut summary.samples {
+        if sample.matched_compound_id.as_deref() == Some("__create_new__") {
+            let created_state = engine.new_compound();
+            let new_cid = created_state.active_id.clone();
+            let desired_label = sample.sample_code.trim();
+            if !desired_label.is_empty() {
+                let _ = engine.rename_compound(&new_cid, desired_label);
+            }
+            created_for_group.insert(sample.id.clone(), new_cid.clone());
+            sample.matched_compound_id = Some(new_cid);
+            sample.match_source = "manual".to_owned();
+        }
+    }
+    for att in &mut attachments {
+        if att.matched_compound_id.as_deref() == Some("__create_new__")
+            && let Some(new_cid) = created_for_group.get(&att.group_id)
+        {
+            att.matched_compound_id = Some(new_cid.clone());
+        }
+    }
+
     attach_batch_records_to_engine(engine, req, &summary.root_folder, attachments);
+    summary.matched_compounds = summary
+        .samples
+        .iter()
+        .filter(|s| s.matched_compound_id.is_some())
+        .count();
     Ok(summary)
 }
 
@@ -3098,7 +3342,7 @@ pub fn nmr_batch_process_folder_with_records(
 ) -> Result<(BatchNmrSummaryDto, Vec<BatchAttachment>), String> {
     let started = Instant::now();
     let root = validate_existing_input_path(&req.root_folder)?;
-    if !root.is_dir() {
+    if !path_is_dir(&root) {
         return Err(format!(
             "batch root path is not a directory: `{}`",
             root.display()
@@ -3109,6 +3353,8 @@ pub fn nmr_batch_process_folder_with_records(
         .max_folders
         .unwrap_or(MAX_BATCH_NMR_FOLDERS)
         .clamp(1, MAX_BATCH_NMR_FOLDERS);
+    let auto_phase_and_baseline = req.auto_phase_and_baseline.unwrap_or(true);
+    let auto_reference_solvent = req.auto_reference_solvent.unwrap_or(true);
     let detect_impurities = req.screen_fulmer_impurities.unwrap_or(true);
     let max_peaks = req.max_peaks_per_spectrum.unwrap_or(20).clamp(1, 100);
     let default_solvent = req
@@ -3150,6 +3396,7 @@ pub fn nmr_batch_process_folder_with_records(
             BatchTarget::Bruker1D(p)
             | BatchTarget::Bruker2D(p)
             | BatchTarget::Varian1D(p)
+            | BatchTarget::Varian2D(p)
             | BatchTarget::JeolJdf(p)
             | BatchTarget::Magritek1D(p)
             | BatchTarget::JcampDx(p) => p,
@@ -3170,9 +3417,16 @@ pub fn nmr_batch_process_folder_with_records(
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}", (idx + 1) * 10));
 
-        match process_batch_target(target, &id, &mut pipeline) {
+        match process_batch_target(
+            target,
+            &id,
+            auto_phase_and_baseline,
+            auto_reference_solvent,
+            &mut pipeline,
+        ) {
             Ok(spec) => {
-                let is_2d_target = matches!(target, BatchTarget::Bruker2D(_));
+                let is_2d_target =
+                    matches!(target, BatchTarget::Bruker2D(_) | BatchTarget::Varian2D(_));
                 let (ppm_min, ppm_max) = axis_bounds(&spec.ppm_axis);
                 let eff_solvent = spec.solvent.as_deref().unwrap_or(default_solvent);
                 let mut picked = if is_2d_target {
@@ -3186,21 +3440,22 @@ pub fn nmr_batch_process_folder_with_records(
                         &spec.nucleus,
                     )
                 };
-                let impurities = if !is_2d_target && detect_impurities && !picked.is_empty() {
-                    let tol = req.impurity_tolerance_ppm.unwrap_or_else(|| {
-                        if spec.nucleus.eq_ignore_ascii_case("13C") {
-                            0.50
-                        } else {
-                            0.05
-                        }
-                    });
-                    detect_trace_impurities(&picked, eff_solvent, &spec.nucleus, tol)
-                        .iter()
-                        .map(adapt_impurity_match)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let impurities: Vec<crate::v05_dto::ImpurityMatchDto> =
+                    if !is_2d_target && detect_impurities && !picked.is_empty() {
+                        let tol = req.impurity_tolerance_ppm.unwrap_or_else(|| {
+                            if spec.nucleus.eq_ignore_ascii_case("13C") {
+                                0.50
+                            } else {
+                                0.05
+                            }
+                        });
+                        detect_trace_impurities(&picked, eff_solvent, &spec.nucleus, tol)
+                            .iter()
+                            .map(adapt_impurity_match)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 picked.sort_by(|a, b| b.intensity.abs().total_cmp(&a.intensity.abs()));
                 let top_peaks: Vec<BatchPeakDto> = picked
                     .into_iter()
@@ -3212,8 +3467,11 @@ pub fn nmr_batch_process_folder_with_records(
                     })
                     .collect();
 
-                let exp_kind =
-                    infer_batch_experiment_kind(&spec.nucleus, spec.pulse_program.as_deref());
+                let exp_kind = infer_batch_experiment_kind(
+                    &spec.nucleus,
+                    spec.pulse_program.as_deref(),
+                    spec.experiment_2d_type,
+                );
                 let acc = grouped.entry(sample_code.clone()).or_insert_with(|| SampleAcc {
                     folder_path: target_path
                         .parent()
@@ -3236,6 +3494,14 @@ pub fn nmr_batch_process_folder_with_records(
                     enabled: true,
                 });
                 for imp in &impurities {
+                    if !imp.confidence.is_finite()
+                        || imp.confidence < DEFAULT_EXCLUSION_MIN_CONFIDENCE
+                    {
+                        continue;
+                    }
+                    if is_lock_solvent_residual(eff_solvent, &imp.short_name) {
+                        continue;
+                    }
                     if !acc.impurities.iter().any(|h| h.name == imp.short_name) {
                         acc.impurities.push(FulmerImpurityHitDto {
                             name: imp.short_name.clone(),
@@ -3300,6 +3566,7 @@ pub fn nmr_batch_process_folder_with_records(
                     BatchTarget::Bruker1D(_) => "bruker",
                     BatchTarget::Bruker2D(_) => "bruker_2d",
                     BatchTarget::Varian1D(_) => "varian",
+                    BatchTarget::Varian2D(_) => "varian_2d",
                     BatchTarget::JeolJdf(_) => "jeol",
                     BatchTarget::Magritek1D(_) => "magritek",
                     BatchTarget::JcampDx(_) => "jcamp_dx",
@@ -3345,20 +3612,41 @@ pub fn nmr_batch_process_folder_with_records(
         }
     }
 
-    // Honor optional `req.sample_ids` filter against both generated group IDs (`grp-1-...`)
-    // and sample codes (case-insensitive) while preserving deterministic group numbering.
+    // Honor optional `req.sample_ids` and `req.experiment_ids` filters and explicit
+    // `req.compound_assignments` while preserving deterministic group numbering.
     let sample_filter: Option<std::collections::BTreeSet<String>> = req.sample_ids.as_ref().map(|ids| {
         ids.iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect()
     });
+    let experiment_filter: Option<std::collections::BTreeSet<String>> =
+        req.experiment_ids.as_ref().map(|ids| {
+            ids.iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+    let lookup_assignment = |group_id: &str, sample_code: &str| -> Option<String> {
+        let map = req.compound_assignments.as_ref()?;
+        if let Some(v) = map.get(group_id).or_else(|| map.get(sample_code)) {
+            return Some(v.trim().to_owned());
+        }
+        let gid_lc = group_id.to_ascii_lowercase();
+        let sc_lc = sample_code.to_ascii_lowercase();
+        map.iter()
+            .find(|(k, _)| {
+                let kl = k.trim().to_ascii_lowercase();
+                kl == gid_lc || kl == sc_lc
+            })
+            .map(|(_, v)| v.trim().to_owned())
+    };
 
     let mut samples = Vec::with_capacity(grouped.len());
     let mut retained_sample_codes: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut attachments: Vec<BatchAttachment> = Vec::new();
-    for (idx, (sample_code, acc)) in grouped.into_iter().enumerate() {
+    for (idx, (sample_code, mut acc)) in grouped.into_iter().enumerate() {
         let group_id = format!("grp-{}-{}", idx + 1, sample_code);
         if let Some(ref filter) = sample_filter {
             let matches_id = filter.contains(&group_id.to_ascii_lowercase());
@@ -3367,12 +3655,33 @@ pub fn nmr_batch_process_folder_with_records(
                 continue;
             }
         }
+        if let Some(ref ef) = experiment_filter {
+            acc.experiments
+                .retain(|e| ef.contains(&e.id.to_ascii_lowercase()));
+            if acc.experiments.is_empty() && !acc.has_error {
+                continue;
+            }
+        }
         retained_sample_codes.insert(sample_code.clone());
         let (matched_compound_id, match_confidence, match_source) =
-            match_sample_to_compound(&sample_code, study_compounds);
+            if let Some(assigned) = lookup_assignment(&group_id, &sample_code) {
+                if assigned.is_empty() {
+                    (None, None, "unmatched")
+                } else {
+                    (Some(assigned), Some(1.0), "manual")
+                }
+            } else {
+                match_sample_to_compound(&sample_code, study_compounds)
+            };
         if let Some(recs) = records_by_sample.remove(&sample_code) {
             for record in recs {
+                if let Some(ref ef) = experiment_filter
+                    && !ef.contains(&record.id.to_ascii_lowercase())
+                {
+                    continue;
+                }
                 attachments.push(BatchAttachment {
+                    group_id: group_id.clone(),
                     matched_compound_id: matched_compound_id.clone(),
                     record,
                 });
@@ -3391,6 +3700,8 @@ pub fn nmr_batch_process_folder_with_records(
             impurities: acc.impurities,
             status: if acc.has_error {
                 "warning".to_owned()
+            } else if req.dry_run {
+                "ready".to_owned()
             } else {
                 "imported".to_owned()
             },
@@ -3400,12 +3711,17 @@ pub fn nmr_batch_process_folder_with_records(
 
     let items: Vec<BatchNmrItemDto> = items_with_sample
         .into_iter()
-        .filter(|(code, _)| retained_sample_codes.contains(code))
+        .filter(|(code, item)| {
+            retained_sample_codes.contains(code)
+                && experiment_filter
+                    .as_ref()
+                    .is_none_or(|ef| ef.contains(&item.id.to_ascii_lowercase()))
+        })
         .map(|(_, item)| item)
         .collect();
     let processed_count = items.iter().filter(|i| i.status == "ok").count();
     let failed_count = items.iter().filter(|i| i.status != "ok").count();
-    let scanned_count = if sample_filter.is_some() {
+    let scanned_count = if sample_filter.is_some() || experiment_filter.is_some() {
         items.len()
     } else {
         targets.len()
@@ -3509,35 +3825,10 @@ fn build_uv_and_chiral_from_chromatograms(
         })
         .collect();
 
-    // Compute chiral %ee summary automatically when a UV-DAD trace contains two resolved peaks.
-    let chiral_ee = chromatograms
-        .iter()
-        .find(|c| {
-            (c.kind == spectra_io::mzml::ChromatogramKind::UvAbsorbance
-                || c.wavelength_nm.is_some())
-                && c.integrate_peaks(&peak_cfg).len() >= 2
-        })
-        .and_then(|uv| {
-            let trace = spectra_io::mzml::ChiralTrace::from_chromatogram(uv.id.clone(), uv.clone());
-            let cfg = spectra_io::mzml::ChiralAnalysisConfig::default();
-            spectra_io::mzml::analyze_chiral_ee(&trace, &trace, &cfg).ok().map(|res| {
-                let (major, minor) = if res.major_enantiomer == 1 {
-                    (&res.enantiomer_1, &res.enantiomer_2)
-                } else {
-                    (&res.enantiomer_2, &res.enantiomer_1)
-                };
-                crate::v05_dto::ChiralEeSummaryDto {
-                    major_rt_min: major.sample_rt_min.unwrap_or(major.racemate_rt_min),
-                    minor_rt_min: minor.sample_rt_min.unwrap_or(minor.racemate_rt_min),
-                    major_area_pct: res.er_major_pct,
-                    minor_area_pct: res.er_minor_pct,
-                    ee_pct: res.ee_pct,
-                    er_label: res.er_formatted,
-                }
-            })
-        });
-
-    (uv_dad_traces, chiral_ee)
+    // Do NOT auto-run chiral %ee on arbitrary non-chiral UV-DAD traces (comparing a trace
+    // against itself produces meaningless pseudo-racemate metrics). Leave `chiral_ee: None`
+    // until the user explicitly triggers certified chiral analysis.
+    (uv_dad_traces, None)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3549,10 +3840,12 @@ fn ms_load_mzml_streaming_large(
     let mut reader = spectra_io::indexed_mzml::IndexedMzmlReader::open(path)
         .map_err(|e| format!("streaming indexed mzML open failed ({}): {e}", path.display()))?;
     let sha256 = sha256_file_streaming(path)?;
-    let pda_available = reader
+    let pda_matrix = reader
         .extract_pda_matrix()
-        .map(|m| !m.is_empty())
-        .unwrap_or(false);
+        .ok()
+        .filter(|m| !m.is_empty())
+        .map(Arc::new);
+    let pda_available = pda_matrix.is_some();
 
     let chrom_ids: Vec<String> = reader
         .list_chromatogram_ids()
@@ -3728,6 +4021,8 @@ fn ms_load_mzml_streaming_large(
         streaming_indexed: true,
         total_spectrum_count: total_ms_spectra,
         pda_available,
+        pda_matrix,
+        raw_mzml_bytes: None,
     });
     Ok(summary)
 }
@@ -3738,7 +4033,7 @@ pub fn ms_load_mzml_impl(
 ) -> Result<MzmlSummaryDto, String> {
     let started = Instant::now();
     let path = validate_existing_input_path(raw_path)?;
-    if !path.is_file() {
+    if !path_is_file(&path) {
         return Err(format!("mzML path is not a file: `{}`", path.display()));
     }
     let meta = fs::metadata(&path)
@@ -3756,31 +4051,59 @@ pub fn ms_load_mzml_impl(
         ));
     }
 
-    let run = Arc::new(
+    let raw_mzml_bytes = if meta.len() <= MAX_CACHED_MZML_RAW_BYTES as u64 {
+        fs::read(&path)
+            .ok()
+            .filter(|b| b.len() <= MAX_CACHED_MZML_RAW_BYTES)
+            .map(Arc::new)
+    } else {
+        None
+    };
+
+    let run = Arc::new(if let Some(ref bytes) = raw_mzml_bytes {
+        MzmlRun::parse_bytes(bytes)
+            .map_err(|e| format!("mzML parse failed ({}): {e}", path.display()))?
+    } else {
         MzmlRun::read(&path)
-            .map_err(|e| format!("mzML parse failed ({}): {e}", path.display()))?,
-    );
+            .map_err(|e| format!("mzML parse failed ({}): {e}", path.display()))?
+    });
 
     #[cfg(not(target_arch = "wasm32"))]
-    let (streaming_indexed, pda_available) = match spectra_io::indexed_mzml::IndexedMzmlReader::open(&path) {
-        Ok(mut reader) => {
-            let is_idx = reader.is_indexed();
-            let has_pda = reader
-                .extract_pda_matrix()
-                .map(|m| !m.is_empty())
-                .unwrap_or(false);
-            (is_idx, has_pda)
-        }
-        Err(_) => (false, false),
-    };
+    let (streaming_indexed, pda_matrix) =
+        match spectra_io::indexed_mzml::IndexedMzmlReader::open(&path) {
+            Ok(mut reader) => {
+                let is_idx = reader.is_indexed();
+                let pda = reader
+                    .extract_pda_matrix()
+                    .ok()
+                    .filter(|m| !m.is_empty())
+                    .map(Arc::new);
+                (is_idx, pda)
+            }
+            Err(_) => {
+                let pda = raw_mzml_bytes
+                    .as_deref()
+                    .and_then(|bytes| spectra_io::pda::PdaMatrix::parse_mzml_bytes(bytes).ok())
+                    .filter(|m| !m.is_empty())
+                    .map(Arc::new);
+                (false, pda)
+            }
+        };
     #[cfg(target_arch = "wasm32")]
-    let (streaming_indexed, pda_available) = {
-        let has_pda = fs::read(&path)
-            .ok()
-            .and_then(|bytes| spectra_io::pda::PdaMatrix::parse_mzml_bytes(&bytes).ok())
-            .is_some_and(|m| !m.is_empty());
-        (false, has_pda)
+    let (streaming_indexed, pda_matrix) = {
+        let pda = raw_mzml_bytes
+            .as_deref()
+            .and_then(|bytes| spectra_io::pda::PdaMatrix::parse_mzml_bytes(bytes).ok())
+            .or_else(|| {
+                fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| spectra_io::pda::PdaMatrix::parse_mzml_bytes(&bytes).ok())
+            })
+            .filter(|m| !m.is_empty())
+            .map(Arc::new);
+        (false, pda)
     };
+    let pda_available = pda_matrix.is_some();
 
     let ms1_count = run.ms1_spectra().count();
     let ms2_count = run.ms2_spectra().count();
@@ -3880,6 +4203,8 @@ pub fn ms_load_mzml_impl(
         streaming_indexed,
         total_spectrum_count: spectrum_count,
         pda_available,
+        pda_matrix,
+        raw_mzml_bytes,
     });
     Ok(summary)
 }
@@ -4109,6 +4434,147 @@ pub fn ms_match_hrms_envelope_impl(
         .active_mzml
         .as_ref()
         .ok_or_else(|| "no .mzML LC-MS run loaded".to_owned())?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if loaded.streaming_indexed && loaded.run.spectra.len() < loaded.total_spectrum_count {
+        let source_path = loaded.source_path.clone();
+        let cached_apex = loaded.run.spectra.first().cloned();
+        drop(guard);
+
+        let mut reader = spectra_io::indexed_mzml::IndexedMzmlReader::open(&source_path)
+            .map_err(|e| format!("streaming indexed mzML open failed: {e}"))?;
+
+        if let Some([rt_a, rt_b]) = req.rt_window {
+            if !rt_a.is_finite() || !rt_b.is_finite() {
+                return Err("rt_window bounds must be finite".to_owned());
+            }
+            let lo = rt_a.min(rt_b);
+            let hi = rt_a.max(rt_b);
+            let bin_da = 0.002_f64;
+            let mut bins: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+            let mut scan_count = 0usize;
+            for item in reader.stream_spectra_in_rt_range(lo * 60.0, hi * 60.0) {
+                let spec = item.map_err(|e| format!("streaming HRMS window decode failed: {e}"))?;
+                if spec.ms_level != 1
+                    || !spec.retention_time_min.is_finite()
+                    || spec.retention_time_min < lo
+                    || spec.retention_time_min > hi
+                {
+                    continue;
+                }
+                scan_count += 1;
+                for (&mz, &inten) in spec.mz.iter().zip(&spec.intensities) {
+                    if !mz.is_finite() || !inten.is_finite() || inten <= 0.0 {
+                        continue;
+                    }
+                    let scaled = (mz / bin_da).round();
+                    if !scaled.is_finite() || scaled.abs() > 1e15 {
+                        continue;
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    let bin_idx = scaled as i64;
+                    let entry = bins.entry(bin_idx).or_insert((0.0, 0.0));
+                    entry.0 += mz * inten;
+                    entry.1 += inten;
+                }
+            }
+            if scan_count == 0 || bins.is_empty() {
+                return Err(format!(
+                    "no MS1 peaks found in retention-time window [{rt_a:.3}, {rt_b:.3}] min"
+                ));
+            }
+            let denom = scan_count as f64;
+            let mut mz = Vec::with_capacity(bins.len());
+            let mut intensities = Vec::with_capacity(bins.len());
+            for (weighted_mz, inten_sum) in bins.into_values() {
+                if inten_sum > 0.0 {
+                    mz.push(weighted_mz / inten_sum);
+                    intensities.push(inten_sum / denom);
+                }
+            }
+            let synthetic = MsSpectrum {
+                id: format!("avg_ms1_{lo:.3}_{hi:.3}min"),
+                index: 0,
+                ms_level: 1,
+                retention_time_min: 0.5 * (lo + hi),
+                polarity: Polarity::Unknown,
+                representation: SpectrumRepresentation::Centroid,
+                tic: intensities.iter().sum(),
+                base_peak_mz: None,
+                base_peak_intensity: None,
+                precursor_mz: None,
+                mz,
+                intensities,
+            };
+            let report = match_hrms_isotope_envelope(&synthetic, &theo_pairs, tol_ppm);
+            return Ok(adapt_hrms_match_report(
+                synthetic.id,
+                synthetic.retention_time_min,
+                resolved_formula,
+                resolved_adduct,
+                report,
+                started.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
+
+        let streamed_spec: MsSpectrum = if let Some(idx) = req.scan_index {
+            reader
+                .read_spectrum_by_index(idx)
+                .map_err(|e| format!("streaming spectrum index {idx} read failed: {e}"))?
+        } else if let Some(rt) = req.rt_min {
+            if !rt.is_finite() {
+                return Err("rt_min must be finite".to_owned());
+            }
+            let mut best: Option<(f64, MsSpectrum)> = None;
+            for item in reader.stream_spectra_in_rt_range((rt - 1.0) * 60.0, (rt + 1.0) * 60.0) {
+                let spec = item.map_err(|e| format!("streaming HRMS scan decode failed: {e}"))?;
+                if spec.ms_level != 1 || !spec.retention_time_min.is_finite() {
+                    continue;
+                }
+                let dist = (spec.retention_time_min - rt).abs();
+                if best.as_ref().is_none_or(|(d, _)| dist < *d) {
+                    best = Some((dist, spec));
+                }
+            }
+            if best.is_none() {
+                for item in reader.stream_spectra_in_rt_range(-1.0e9, 1.0e9) {
+                    let spec =
+                        item.map_err(|e| format!("streaming HRMS scan decode failed: {e}"))?;
+                    if spec.ms_level != 1 || !spec.retention_time_min.is_finite() {
+                        continue;
+                    }
+                    let dist = (spec.retention_time_min - rt).abs();
+                    if best.as_ref().is_none_or(|(d, _)| dist < *d) {
+                        best = Some((dist, spec));
+                    }
+                }
+            }
+            best.map(|(_, s)| s)
+                .ok_or_else(|| format!("no MS1 spectrum near retention time {rt} min"))?
+        } else if let Some(apex) = cached_apex.filter(|s| !s.mz.is_empty()) {
+            apex
+        } else {
+            let mut first_ms1 = None;
+            for item in reader.stream_spectra_in_rt_range(-1.0e9, 1.0e9) {
+                let spec = item.map_err(|e| format!("streaming HRMS scan decode failed: {e}"))?;
+                if spec.ms_level == 1 {
+                    first_ms1 = Some(spec);
+                    break;
+                }
+            }
+            first_ms1.ok_or_else(|| "loaded .mzML run contains no MS1 spectra".to_owned())?
+        };
+
+        let report = match_hrms_isotope_envelope(&streamed_spec, &theo_pairs, tol_ppm);
+        return Ok(adapt_hrms_match_report(
+            streamed_spec.id,
+            streamed_spec.retention_time_min,
+            resolved_formula,
+            resolved_adduct,
+            report,
+            started.elapsed().as_secs_f64() * 1000.0,
+        ));
+    }
 
     if let Some([rt_a, rt_b]) = req.rt_window {
         if !rt_a.is_finite() || !rt_b.is_finite() {
@@ -5384,14 +5850,75 @@ pub fn chem_export_nmredata_impl(
         record.spectra_2d.clear();
     }
 
-    // Export ALL non-empty study compounds into a multi-record NMReData `.sdf` when exporting a
+    // Export multi-compound NMReData SDF when `req.compound_ids` is supplied OR when exporting a
     // multi-compound study without a single-compound filter (`compound_id` / `record_override`).
+    let requested_ids: Option<Vec<usize>> = if req.record_override.is_none()
+        && let Some(ref ids) = req.compound_ids
+        && !ids.is_empty()
+    {
+        let mut out = Vec::with_capacity(ids.len());
+        for raw_id in ids {
+            let wanted = raw_id.trim();
+            if wanted.is_empty() {
+                continue;
+            }
+            let pos = engine
+                .slots
+                .iter()
+                .position(|s| s.id == wanted)
+                .ok_or_else(|| format!("compound `{wanted}` not found in active study"))?;
+            if !out.contains(&pos) {
+                out.push(pos);
+            }
+        }
+        if out.is_empty() {
+            return Err("none of the requested compound_ids exist in active study".to_owned());
+        }
+        Some(out)
+    } else {
+        None
+    };
+
     let single_target = req.record_override.is_some()
-        || req
-            .compound_id
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-    let (sdf_text, assignment_count) = if !single_target && engine.slots.len() > 1 {
+        || (requested_ids.is_none()
+            && req
+                .compound_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()));
+    let (sdf_text, assignment_count) = if let Some(slot_indices) = requested_ids {
+        let mut selected_records: Vec<NmreDataRecord> = Vec::with_capacity(slot_indices.len());
+        let mut total_assignments = 0usize;
+        for slot_idx in slot_indices {
+            if slot_idx == engine.active_slot && req.compound_id.is_none() {
+                total_assignments += record.assignments.len();
+                selected_records.push(record.clone());
+            } else {
+                let cmpd = compound_from_slot(engine, slot_idx)?;
+                let mut rec_i = NmreDataRecord::from_compound(&cmpd)
+                    .map_err(|e| format!("NMReData build failed for `{}`: {e}", cmpd.meta.id))?;
+                rec_i.ctfile_version = ctfile_ver;
+                rec_i.level = nmredata_level;
+                if let Some(t) = validated_temp {
+                    rec_i.temperature_k = Some(t);
+                }
+                if let Some(ref s) = req.solvent
+                    && !s.trim().is_empty()
+                {
+                    rec_i.solvent = Some(s.trim().to_owned());
+                }
+                total_assignments += rec_i.assignments.len();
+                selected_records.push(rec_i);
+            }
+        }
+        let text = if selected_records.len() > 1 {
+            export_nmredata_sdf_multi(&selected_records)
+                .map_err(|e| format!("multi-record NMReData export failed: {e}"))?
+        } else {
+            export_nmredata_sdf(&selected_records[0])
+                .map_err(|e| format!("NMReData export failed: {e}"))?
+        };
+        (text, total_assignments)
+    } else if !single_target && engine.slots.len() > 1 {
         let mut all_records: Vec<NmreDataRecord> = Vec::with_capacity(engine.slots.len());
         let mut total_assignments = 0usize;
         for slot_idx in 0..engine.slots.len() {
@@ -5417,7 +5944,7 @@ pub fn chem_export_nmredata_impl(
             }
         }
         let text = if all_records.len() > 1 {
-            chem_model::nmredata::export_nmredata_sdf_multi(&all_records)
+            export_nmredata_sdf_multi(&all_records)
                 .map_err(|e| format!("multi-record NMReData export failed: {e}"))?
         } else {
             export_nmredata_sdf(&record).map_err(|e| format!("NMReData export failed: {e}"))?
@@ -5567,6 +6094,54 @@ fn resolve_non_clobbering_companion_path(
     ))
 }
 
+fn apply_si_zoom_inset_option(spec: &mut SpectrumExportSpec, include_zoom_insets: Option<bool>) {
+    match include_zoom_insets {
+        Some(false) => {
+            spec.zoom_inset = None;
+            spec.extra_insets.clear();
+        }
+        Some(true)
+            if spec.zoom_inset.is_none()
+                && spec.extra_insets.is_empty()
+                && spec.ppm_axis.len() >= 4
+                && spec.ppm_axis.len() == spec.intensity.len() =>
+        {
+            let full_lo = spec.ppm_min.min(spec.ppm_max);
+            let full_hi = spec.ppm_min.max(spec.ppm_max);
+            let full_span = (full_hi - full_lo).abs();
+            if full_span.is_finite() && full_span > 0.2 {
+                let best_center = spec
+                    .ppm_axis
+                    .iter()
+                    .zip(&spec.intensity)
+                    .filter(|&(p, y)| {
+                        p.is_finite() && y.is_finite() && *p >= full_lo && *p <= full_hi
+                    })
+                    .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .map(|(&p, _)| p);
+                if let Some(center) = best_center {
+                    let half_w = if spec.nucleus.eq_ignore_ascii_case("13C") {
+                        10.0_f64.min(full_span * 0.18)
+                    } else {
+                        0.75_f64.min(full_span * 0.18)
+                    };
+                    let lo = (center - half_w).max(full_lo);
+                    let hi = (center + half_w).min(full_hi);
+                    if (hi - lo) > 0.05 && (hi - lo) < full_span * 0.9 {
+                        spec.zoom_inset = Some(SpectrumInsetSpec {
+                            ppm_min: lo,
+                            ppm_max: hi,
+                            title: Some(format!("{hi:.2}\u{2013}{lo:.2} ppm")),
+                            box_norm: None,
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn chem_compile_si_pdf_impl(
     req: &CompileSiPdfRequestDto,
     study_snapshot: Option<&StudyExportSnapshot>,
@@ -5678,7 +6253,9 @@ pub fn chem_compile_si_pdf_impl(
                 && let Some(canvas) = active_canvas
                 && let Some(ref s1d) = canvas.active_1d
             {
-                spectra_1d.push(s1d.clone());
+                let mut spec = s1d.clone();
+                apply_si_zoom_inset_option(&mut spec, req.include_zoom_insets);
+                spectra_1d.push(spec);
             }
             let mut spectra_2d = Vec::new();
             if entry.include_active_2d_spectrum == Some(true)
@@ -5736,7 +6313,9 @@ pub fn chem_compile_si_pdf_impl(
             selected_study_compounds.push(slot);
             let mut spectra_1d = Vec::new();
             if let Some(ref s1d) = slot.active_1d {
-                spectra_1d.push(s1d.clone());
+                let mut spec = s1d.clone();
+                apply_si_zoom_inset_option(&mut spec, req.include_zoom_insets);
+                spectra_1d.push(spec);
             }
             let mut spectra_2d = Vec::new();
             if slot_idx == snap.active_slot
@@ -5813,7 +6392,16 @@ pub fn chem_compile_si_pdf_impl(
     };
 
     let mut fonts = FontRegistry::new();
-    let pdf_bytes = compile_supporting_info_pdf(&doc, &mut fonts)
+    let pdf_options = SiPdfOptions {
+        doi_url: req
+            .doi_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        ..SiPdfOptions::default()
+    };
+    let pdf_bytes = compile_supporting_info_pdf_with_options(&doc, &mut fonts, &pdf_options)
         .map_err(|e| format!("SI PDF compilation failed: {e}"))?;
     let page_count = count_pdf_pages(&pdf_bytes);
 
@@ -5873,29 +6461,43 @@ pub fn chem_compile_si_pdf_impl(
                 Err(warn) => warnings.push(warn),
             }
         }
-        if req.include_nmredata_sdf == Some(true)
-            && let Some(first_slot) = selected_study_compounds.first()
-            && let Ok(rec) = NmreDataRecord::from_compound(&first_slot.compound)
-            && let Ok(sdf) = export_nmredata_sdf(&rec)
-        {
-            match resolve_non_clobbering_companion_path(p, ".nmredata.sdf") {
-                Ok((sdf_path, collision_warn)) => {
-                    match symlink_safe_atomic_write(&sdf_path, sdf.as_bytes()) {
-                        Ok(()) => {
-                            if let Some(w) = collision_warn {
-                                warnings.push(w);
-                            }
-                            bundled_artifacts.push(sdf_path.to_string_lossy().into_owned());
-                        }
-                        Err(err) => {
-                            warnings.push(format!(
-                                "Companion NMReData SDF write failed ({}): {err}",
-                                sdf_path.display()
-                            ));
-                        }
-                    }
+        if req.include_nmredata_sdf == Some(true) && !selected_study_compounds.is_empty() {
+            let mut nmredata_records = Vec::with_capacity(selected_study_compounds.len());
+            for slot in &selected_study_compounds {
+                match NmreDataRecord::from_compound(&slot.compound) {
+                    Ok(rec) => nmredata_records.push(rec),
+                    Err(err) => warnings.push(format!(
+                        "Companion NMReData skipped for `{}`: {err}",
+                        slot.label
+                    )),
                 }
-                Err(warn) => warnings.push(warn),
+            }
+            if !nmredata_records.is_empty() {
+                match export_nmredata_sdf_multi(&nmredata_records) {
+                    Ok(sdf) => match resolve_non_clobbering_companion_path(p, ".nmredata.sdf") {
+                        Ok((sdf_path, collision_warn)) => {
+                            match symlink_safe_atomic_write(&sdf_path, sdf.as_bytes()) {
+                                Ok(()) => {
+                                    if let Some(w) = collision_warn {
+                                        warnings.push(w);
+                                    }
+                                    bundled_artifacts
+                                        .push(sdf_path.to_string_lossy().into_owned());
+                                }
+                                Err(err) => {
+                                    warnings.push(format!(
+                                        "Companion NMReData SDF write failed ({}): {err}",
+                                        sdf_path.display()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(warn) => warnings.push(warn),
+                    },
+                    Err(err) => warnings.push(format!(
+                        "Companion multi-compound NMReData SDF build failed: {err}"
+                    )),
+                }
             }
         }
         p.to_string_lossy().into_owned()
@@ -6494,6 +7096,10 @@ mod tests {
                     },
                 ],
             },
+            d1_s: None,
+            aq_s: None,
+            estimated_t1_s: None,
+            flip_angle_deg: None,
         })
         .expect("compute qNMR");
         assert!((qres.mean_purity_pct - 98.5).abs() < 1.0);
@@ -6555,6 +7161,7 @@ mod tests {
                 impurity_tolerance_ppm: Some(0.05),
                 max_peaks_per_spectrum: Some(10),
                 default_solvent: Some("CDCl3".to_owned()),
+                ..BatchNmrRequestDto::default()
             },
             &[("cmpd_001".to_owned(), "sample_1a".to_owned())],
         )
@@ -6836,6 +7443,7 @@ mod tests {
                 include_zoom_insets: Some(false),
                 include_experimental_docx: Some(false),
                 include_nmredata_sdf: Some(false),
+                doi_url: None,
                 compounds: Some(vec![SiPdfCompoundInputDto {
                     code: "1a".to_owned(),
                     name: "Aspirin".to_owned(),
@@ -7215,15 +7823,7 @@ mod tests {
             nmr_batch_process_folder_impl(
                 &BatchNmrRequestDto {
                     root_folder: "/tmp/../etc".to_owned(),
-                    auto_phase_and_baseline: None,
-                    auto_reference_solvent: None,
-                    screen_fulmer_impurities: None,
-                    auto_link_2d_correlations: None,
-                    sample_ids: None,
-                    max_folders: None,
-                    impurity_tolerance_ppm: None,
-                    max_peaks_per_spectrum: None,
-                    default_solvent: None,
+                    ..BatchNmrRequestDto::default()
                 },
                 &[],
             )
@@ -7936,6 +8536,7 @@ mod tests {
                 impurity_tolerance_ppm: None,
                 max_peaks_per_spectrum: Some(5),
                 default_solvent: Some("CDCl3".to_owned()),
+                ..BatchNmrRequestDto::default()
             },
             &mut engine,
         )
@@ -7962,6 +8563,7 @@ mod tests {
                 impurity_tolerance_ppm: None,
                 max_peaks_per_spectrum: Some(5),
                 default_solvent: Some("CDCl3".to_owned()),
+                ..BatchNmrRequestDto::default()
             },
             &mut engine,
         )
@@ -8167,6 +8769,7 @@ mod tests {
             impurity_tolerance_ppm: None,
             max_peaks_per_spectrum: Some(5),
             default_solvent: Some("CDCl3".to_owned()),
+            ..BatchNmrRequestDto::default()
         };
 
         nmr_batch_process_folder_into_engine_impl(&req_for(&dir_a, None), &mut engine)
@@ -8711,6 +9314,294 @@ mod tests {
             archive_rec.meta.raw_ref.is_none(),
             "archive session metadata record must have raw_ref: None, got {:?}",
             archive_rec.meta.raw_ref
+        );
+    }
+
+    #[test]
+    fn fix4_spectra_batch_qnmr_pda_chiral_si_pdf_and_multi_nmredata() {
+        // 1. qNMR relaxation delay audit via `compute_qnmr_purity_with_input`
+        let qres = nmr_compute_qnmr_impl(&QnmrRequestDto {
+            mode: nmr_dsp::qnmr::QnmrMode::InternalStandard {
+                std_name: "1,3,5-Trimethoxybenzene".to_owned(),
+                std_mass_mg: 10.0,
+                std_mw: 168.192,
+                std_purity_pct: 99.5,
+                std_protons: 3.0,
+                std_integral: 3.0,
+            },
+            analyte: nmr_dsp::qnmr::QnmrAnalyteInput {
+                analyte_name: "Test".to_owned(),
+                analyte_mass_mg: 10.708,
+                analyte_mw: 180.159,
+                signals: vec![nmr_dsp::qnmr::QnmrSignal {
+                    label: "CH3".to_owned(),
+                    ppm: 2.35,
+                    num_protons: 3.0,
+                    integral: 2.97,
+                }],
+            },
+            d1_s: Some(1.0),
+            aq_s: Some(2.0),
+            estimated_t1_s: Some(5.0),
+            flip_angle_deg: Some(90.0),
+        })
+        .expect("qNMR with short D1");
+        assert!(
+            qres.warnings.iter().any(|w| matches!(
+                w,
+                nmr_dsp::qnmr::QnmrWarning::InsufficientRelaxationDelay { .. }
+            )),
+            "short D1+AQ (3s < 5*5s) must trigger relaxation saturation audit: {:?}",
+            qres.warnings
+        );
+
+        // 2. Non-chiral UV-DAD trace with 2 peaks must NOT auto-run chiral %ee.
+        let mut rt = Vec::new();
+        let mut y = Vec::new();
+        for i in 0..=200 {
+            let t = i as f64 * 0.05;
+            let v = 100.0 * (-((t - 3.0) / 0.15).powi(2)).exp()
+                + 80.0 * (-((t - 6.0) / 0.15).powi(2)).exp();
+            rt.push(t);
+            y.push(v);
+        }
+        let uv_trace = spectra_io::mzml::ChromatogramTrace::from_points(
+            "UV254".to_owned(),
+            spectra_io::mzml::ChromatogramKind::UvAbsorbance,
+            rt,
+            y,
+            None,
+        )
+        .with_wavelength_nm(Some(254.0));
+        let (uv_traces, chiral_ee) = build_uv_and_chiral_from_chromatograms(&[uv_trace]);
+        assert_eq!(uv_traces.len(), 1);
+        assert!(
+            chiral_ee.is_none(),
+            "build_uv_and_chiral_from_chromatograms must leave chiral_ee None on non-chiral UV-DAD"
+        );
+
+        // 3. Cached PDA matrix survives file removal (WASM `InputFile::drop` scenario).
+        let tmp_pda = TempDir::new("fix4_pda_cache");
+        let pda_mzml_path = tmp_pda.path().join("ephemeral_pda.mzML");
+        let wavelengths = [220.0_f64, 240.0, 254.0, 270.0, 290.0];
+        let shape = [0.40_f64, 0.80, 1.00, 0.70, 0.25];
+        let enc_f64 = |vals: &[f64]| -> String {
+            let mut raw = Vec::with_capacity(vals.len() * 8);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            encode_base64(&raw)
+        };
+        let wl_b64 = enc_f64(&wavelengths);
+        let mut pda_specs = String::new();
+        for idx in 0..9usize {
+            let rt_v = 4.0 + idx as f64 * 0.25;
+            let env = (-(rt_v - 5.0).powi(2) / (2.0 * 0.45_f64.powi(2))).exp();
+            let abs: Vec<f64> = shape.iter().map(|&s| s * 0.65 * env).collect();
+            let abs_b64 = enc_f64(&abs);
+            pda_specs.push_str(&format!(
+                r#"<spectrum index="{idx}" id="pda={idx}" defaultArrayLength="5">
+                  <cvParam accession="MS:1000806" name="absorption spectrum"/>
+                  <scanList count="1"><scan>
+                    <cvParam accession="MS:1000016" name="scan start time" value="{rt_v}" unitAccession="UO:0000031" unitName="minute"/>
+                  </scan></scanList>
+                  <binaryDataArrayList count="2">
+                    <binaryDataArray>
+                      <cvParam accession="MS:1000523" name="64-bit float"/>
+                      <cvParam accession="MS:1000576" name="no compression"/>
+                      <cvParam accession="MS:1000617" name="wavelength array"/>
+                      <binary>{wl_b64}</binary>
+                    </binaryDataArray>
+                    <binaryDataArray>
+                      <cvParam accession="MS:1000523" name="64-bit float"/>
+                      <cvParam accession="MS:1000576" name="no compression"/>
+                      <cvParam accession="MS:1000618" name="highest observed wavelength"/>
+                      <binary>{abs_b64}</binary>
+                    </binaryDataArray>
+                  </binaryDataArrayList>
+                </spectrum>"#
+            ));
+        }
+        fs::write(
+            &pda_mzml_path,
+            format!(r#"<mzML><run id="pda_ephemeral"><spectrumList count="9">{pda_specs}</spectrumList></run></mzML>"#),
+        )
+        .unwrap();
+        let v05 = V05SessionState::new();
+        let pda_summary =
+            ms_load_mzml_impl(&pda_mzml_path.to_string_lossy(), &v05).expect("load pda mzML");
+        assert!(pda_summary.pda_available);
+        // Simulate WASM `InputFile::drop` removing the temp file before PDA homogeneity analysis!
+        fs::remove_file(&pda_mzml_path).unwrap();
+        let pda_report = crate::v13_ops::ms_analyze_pda_homogeneity_impl(
+            &crate::v13_ops::PdaHomogeneityRequest {
+                mzml_path: None,
+                mzml_bytes_b64: None,
+                start_min: 4.2,
+                end_min: 5.8,
+                noise_floor_au: Some(0.01),
+            },
+            Some(&v05),
+        )
+        .expect("PDA homogeneity must use cached pda_matrix after temp file drop");
+        assert!(pda_report.is_homogeneous);
+
+        // 4. Batch NMR: dry_run does NOT mutate engine, experiment_ids & compound_assignments
+        //    (`__create_new__`), lock solvent exclusion, Bruker2D experiment_type, Varian 2D.
+        assert!(is_lock_solvent_residual("CDCl3", "CHCl3"));
+        assert!(is_lock_solvent_residual("DMSO-d6", "DMSO"));
+        assert!(is_lock_solvent_residual("D2O", "H2O"));
+        assert!(!is_lock_solvent_residual("CDCl3", "EtOAc"));
+        assert_eq!(
+            infer_batch_experiment_kind("1H-13C", Some("generic_seq"), Some(Experiment2DType::HSQC)),
+            "HSQC"
+        );
+        assert_eq!(
+            infer_batch_experiment_kind("1H-13C", Some("generic_seq"), Some(Experiment2DType::HMBC)),
+            "HMBC"
+        );
+
+        let tmp_var = TempDir::new("fix4_varian_2d");
+        fs::write(tmp_var.path().join("fid"), b"dummy").unwrap();
+        fs::write(
+            tmp_var.path().join("procpar"),
+            "sfrq 1 1 1e+09 0 0 2 1 10 1 64\n1 500.0\n0\n\
+             sw 1 1 1e+09 0 0 2 1 10 1 64\n1 5000.0\n0\n\
+             ni 1 1 1e+09 0 0 2 1 10 1 64\n1 64\n0\n",
+        )
+        .unwrap();
+        assert!(is_varian_2d_dir(tmp_var.path()));
+
+        let tmp_batch = TempDir::new("fix4_batch_opts");
+        let make_jdx = |title: &str, peak_ppm: f64| {
+            format!(
+                "##TITLE= {title}\n\
+                 ##JCAMP-DX= 5.00\n\
+                 ##DATA TYPE= NMR SPECTRUM\n\
+                 ##.OBSERVE NUCLEUS= ^1H\n\
+                 ##.OBSERVE FREQUENCY= 500.0\n\
+                 ##.SOLVENT NAME= CDCl3\n\
+                 ##XUNITS= PPM\n\
+                 ##YUNITS= ARBITRARY UNITS\n\
+                 ##FIRSTX= 10.0\n\
+                 ##LASTX= 0.0\n\
+                 ##NPOINTS= 5\n\
+                 ##XYPOINTS= (XY..XY)\n\
+                 10.0, 1.0\n\
+                 7.26, 80.0\n\
+                 {peak_ppm:.2}, 60.0\n\
+                 2.00, 10.0\n\
+                 0.0, 1.0\n\
+                 ##END=\n"
+            )
+        };
+        let s1 = tmp_batch.path().join("SampleX");
+        fs::create_dir_all(&s1).unwrap();
+        fs::write(s1.join("exp1.jdx"), make_jdx("Exp1", 4.12)).unwrap();
+        fs::write(s1.join("exp2.jdx"), make_jdx("Exp2", 3.45)).unwrap();
+
+        let mut eng = EngineCore::new();
+        let initial_slots = eng.slots.len();
+        let dry = nmr_batch_process_folder_into_engine_impl(
+            &BatchNmrRequestDto {
+                root_folder: tmp_batch.path().to_string_lossy().into_owned(),
+                dry_run: true,
+                screen_fulmer_impurities: Some(true),
+                default_solvent: Some("CDCl3".to_owned()),
+                ..BatchNmrRequestDto::default()
+            },
+            &mut eng,
+        )
+        .expect("dry_run scan");
+        assert_eq!(dry.samples.len(), 1);
+        assert_eq!(dry.samples[0].status, "ready");
+        assert!(
+            !dry.samples[0].impurities.iter().any(|h| h.name == "CHCl3"),
+            "lock solvent CHCl3 must be excluded from CDCl3 batch Fulmer pills"
+        );
+        assert_eq!(eng.slots.len(), initial_slots);
+        assert!(eng.list_compound_spectra(None).unwrap().is_empty());
+
+        // Live import selecting ONLY the first experiment and assigning `"__create_new__"`!
+        let only_exp_id = dry.samples[0].experiments[0].id.clone();
+        let mut assignments = BTreeMap::new();
+        assignments.insert(dry.samples[0].id.clone(), "__create_new__".to_owned());
+        let imported = nmr_batch_process_folder_into_engine_impl(
+            &BatchNmrRequestDto {
+                root_folder: tmp_batch.path().to_string_lossy().into_owned(),
+                dry_run: false,
+                experiment_ids: Some(vec![only_exp_id.clone()]),
+                compound_assignments: Some(assignments),
+                ..BatchNmrRequestDto::default()
+            },
+            &mut eng,
+        )
+        .expect("live import with __create_new__ + experiment_ids");
+        assert_eq!(eng.slots.len(), initial_slots + 1);
+        assert_eq!(imported.samples[0].experiments.len(), 1);
+        assert_eq!(imported.samples[0].experiments[0].id, only_exp_id);
+        let new_cid = imported.samples[0]
+            .matched_compound_id
+            .as_deref()
+            .expect("newly created compound id");
+        assert_ne!(new_cid, "__create_new__");
+        assert_eq!(eng.list_compound_spectra(Some(new_cid)).unwrap().len(), 1);
+
+        // 5. Multi-compound NMReData `compound_ids` + SI PDF `doi_url` + multi-compound companion SDF.
+        let mut multi_eng = EngineCore::new();
+        let id1 = multi_eng.active_compound_id().to_owned();
+        multi_eng.load_smiles("c1ccccc1").unwrap();
+        multi_eng.new_compound();
+        let id2 = multi_eng.active_compound_id().to_owned();
+        multi_eng.load_smiles("CCO").unwrap();
+        let nmre_two = chem_export_nmredata_impl(
+            &multi_eng,
+            &v05,
+            &NmreDataExportRequestDto {
+                compound_ids: Some(vec![id1.clone(), id2.clone()]),
+                ..NmreDataExportRequestDto::default()
+            },
+        )
+        .expect("multi-compound NMReData via compound_ids");
+        assert_eq!(nmre_two.sdf_text.matches("$$$$").count(), 2);
+
+        let snap = StudyExportSnapshot::capture(&multi_eng);
+        let tmp_si = TempDir::new("fix4_si_doi");
+        let pdf_out = tmp_si.path().join("si_doi.pdf");
+        let bad_doi = chem_compile_si_pdf_impl(
+            &CompileSiPdfRequestDto {
+                manuscript_title: "DOI Validation".to_owned(),
+                doi_url: Some("https://evil.example.com/exfil?q=1".to_owned()),
+                ..CompileSiPdfRequestDto::default()
+            },
+            Some(&snap),
+            None,
+        );
+        assert!(bad_doi.is_err(), "non-DOI URL must be rejected");
+        let good_si = chem_compile_si_pdf_impl(
+            &CompileSiPdfRequestDto {
+                manuscript_title: "DOI & Multi-NMReData SI".to_owned(),
+                doi_url: Some("https://doi.org/10.1021/jacs.5b00001".to_owned()),
+                include_nmredata_sdf: Some(true),
+                include_zoom_insets: Some(true),
+                output_path: Some(pdf_out.to_string_lossy().into_owned()),
+                ..CompileSiPdfRequestDto::default()
+            },
+            Some(&snap),
+            None,
+        )
+        .expect("SI PDF with valid DOI and multi-compound NMReData");
+        assert!(good_si.ok);
+        let sdf_artifact = good_si
+            .bundled_artifacts
+            .iter()
+            .find(|p| p.ends_with(".nmredata.sdf"))
+            .expect("companion .nmredata.sdf must be written");
+        let sdf_contents = fs::read_to_string(sdf_artifact).unwrap();
+        assert_eq!(
+            sdf_contents.matches("$$$$").count(),
+            2,
+            "companion NMReData SDF must export ALL selected study compounds"
         );
     }
 }

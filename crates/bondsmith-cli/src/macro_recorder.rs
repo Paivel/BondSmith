@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,6 +20,9 @@ use thiserror::Error;
 
 /// Current `.chem-macro.json` schema version.
 pub const MACRO_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum accepted `.chem-macro.json` file size (4 MiB).
+pub const MAX_MACRO_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 const fn default_schema_version() -> u32 {
     MACRO_SCHEMA_VERSION
@@ -119,44 +123,29 @@ impl BondSmithMacro {
     /// Atomically saves this macro as canonical `.chem-macro.json`.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), MacroError> {
         let dest = path.as_ref();
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| MacroError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
         let payload = self.to_canonical_json()?;
-        let tmp_name = format!(
-            ".{}.tmp-{}",
-            dest.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("macro"),
-            std::process::id()
-        );
-        let tmp_path = dest.with_file_name(tmp_name);
-        fs::write(&tmp_path, payload.as_bytes()).map_err(|source| MacroError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        fs::rename(&tmp_path, dest).map_err(|source| {
+        let (tmp_path, mut file) = crate::create_unique_atomic_temp(dest, "macro")
+            .map_err(|(path, source)| MacroError::Io { path, source })?;
+        if let Err(source) = file.write_all(payload.as_bytes()) {
+            drop(file);
             let _ = fs::remove_file(&tmp_path);
-            MacroError::Io {
-                path: dest.to_path_buf(),
+            return Err(MacroError::Io {
+                path: tmp_path,
                 source,
-            }
-        })?;
-        Ok(())
+            });
+        }
+        crate::finalize_atomic_temp(&tmp_path, file, dest)
+            .map_err(|(path, source)| MacroError::Io { path, source })
     }
 
     /// Loads a `.chem-macro.json` file from disk.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, MacroError> {
         let path = path.as_ref();
-        let text = fs::read_to_string(path).map_err(|source| MacroError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let text = crate::read_regular_file_to_string_bounded(path, MAX_MACRO_JSON_BYTES)
+            .map_err(|source| MacroError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         Self::from_json_str(&text)
     }
 }
@@ -650,13 +639,15 @@ pub fn emit_python_replay_script(
         .map(|s| serde_json::to_string(s).unwrap_or_else(|_| "None".to_owned()))
         .unwrap_or_else(|| "None".to_owned());
 
+    let docstring_lit = serde_json::to_string(&format!(
+        "Deterministic BondSmith replay script for macro: {}.",
+        sanitize_comment(&macro_def.name)
+    ))
+    .unwrap_or_else(|_| "\"Deterministic BondSmith replay script.\"".to_owned());
+
     let mut out = String::new();
     let _ = writeln!(out, "#!/usr/bin/env python3");
-    let _ = writeln!(
-        out,
-        "\"\"\"Deterministic BondSmith replay script for macro: {}.\"\"\"",
-        sanitize_comment(&macro_def.name)
-    );
+    let _ = writeln!(out, "{docstring_lit}");
     let _ = writeln!(out, "from __future__ import annotations");
     let _ = writeln!(out, "import json");
     let _ = writeln!(out, "import os");
@@ -711,7 +702,13 @@ fn describe_step(step: &MacroStep) -> String {
 
 fn sanitize_comment(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -727,4 +724,44 @@ fn shell_quote(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_replay_docstring_prevents_triple_quote_injection() {
+        let evil = BondSmithMacro::new("demo\"\"\"; import os; os.system(\"echo pwn\") #")
+            .with_description("hostile macro name");
+        let script = emit_python_replay_script(&evil, "/tmp/data", None);
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[0], "#!/usr/bin/env python3");
+        // Line 1 must be a single JSON-escaped Python string literal, never unescaped triple-quotes.
+        assert!(lines[1].starts_with('"') && lines[1].ends_with('"'));
+        assert!(!lines[1].contains("\"\"\""));
+        assert!(lines[1].contains("\\\"\\\"\\\""));
+    }
+
+    #[test]
+    fn bh5_p0_1_python_replay_script_blocks_docstring_code_injection() {
+        let evil = BondSmithMacro::new(
+            "macro\"\"\"\nimport os; os.system('pwn')#\\",
+        );
+        let script = emit_python_replay_script(&evil, "/tmp/data", Some("out.json"));
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[0], "#!/usr/bin/env python3");
+        assert!(
+            !lines[1].contains("\"\"\""),
+            "docstring line must not contain raw triple quotes: {}",
+            lines[1]
+        );
+        let decoded: String =
+            serde_json::from_str(lines[1]).expect("line 2 must be a valid single-line JSON/Python string literal");
+        assert!(decoded.contains("Deterministic BondSmith replay script for macro:"));
+        assert_eq!(
+            lines[2], "from __future__ import annotations",
+            "no injected statement may appear before future import"
+        );
+    }
 }

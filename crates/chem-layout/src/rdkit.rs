@@ -42,11 +42,18 @@ pub fn scene_from_molecule_2d(mol: &Molecule2D, style: &JournalStyle) -> SceneGr
             BondKind::Quadruple => BondOrder::Quadruple,
             BondKind::Aromatic => BondOrder::Aromatic,
         };
-        let stereo = match bond.wedge {
-            WedgeKind::None => BondStereo::None,
-            WedgeKind::Wedge => BondStereo::SolidWedge,
-            WedgeKind::Hash => BondStereo::HashedWedge,
-            WedgeKind::Wavy => BondStereo::Wavy,
+        let stereo = if bond.crossed
+            || (bond.kind == BondKind::Double
+                && bond.stereo == chem_rdkit_bridge::BondStereo::Any)
+        {
+            BondStereo::Wavy
+        } else {
+            match bond.wedge {
+                WedgeKind::None => BondStereo::None,
+                WedgeKind::Wedge => BondStereo::SolidWedge,
+                WedgeKind::Hash => BondStereo::HashedWedge,
+                WedgeKind::Wavy => BondStereo::Wavy,
+            }
         };
         let mut sb = SceneBond::new(
             BondId(u64::from(bond.idx) + 1),
@@ -123,5 +130,122 @@ fn compute_bond_scale(mol: &Molecule2D, target_len: f64) -> f64 {
         target_len / median
     } else {
         target_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use chem_model::load_styles_dir;
+    use chem_rdkit_bridge::{Atom2D, Bond2D, ChiralTag, Layout};
+
+    fn acs_style() -> JournalStyle {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let styles = load_styles_dir(&root.join("styles")).expect("load styles");
+        styles["acs_journal_14_4pt"].clone()
+    }
+
+    fn dummy_mol_with_bond(
+        kind: BondKind,
+        crossed: bool,
+        stereo: chem_rdkit_bridge::BondStereo,
+        wedge: WedgeKind,
+    ) -> Molecule2D {
+        Molecule2D {
+            abi: 1,
+            layout: Layout::Coordgen,
+            canonical_smiles: "CC=CC".to_owned(),
+            inchi: None,
+            inchikey: None,
+            inchi_return_code: 0,
+            inchi_message: None,
+            rdkit_formula: "C2H4".to_owned(),
+            rdkit_avg_mw: 28.05,
+            rdkit_exact_mw: 28.0313,
+            net_charge: 0,
+            num_fragments: 1,
+            stereo: Vec::new(),
+            atoms: vec![
+                Atom2D {
+                    idx: 0,
+                    symbol: "C".to_owned(),
+                    atomic_num: 6,
+                    isotope: 0,
+                    formal_charge: 0,
+                    num_hs: 1,
+                    num_radical_electrons: 0,
+                    aromatic: false,
+                    x: 0.0,
+                    y: 0.0,
+                    cip: None,
+                    chiral_tag: ChiralTag::None,
+                },
+                Atom2D {
+                    idx: 1,
+                    symbol: "C".to_owned(),
+                    atomic_num: 6,
+                    isotope: 0,
+                    formal_charge: 0,
+                    num_hs: 1,
+                    num_radical_electrons: 0,
+                    aromatic: false,
+                    x: 1.0,
+                    y: 0.0,
+                    cip: None,
+                    chiral_tag: ChiralTag::None,
+                },
+            ],
+            bonds: vec![Bond2D {
+                idx: 0,
+                begin: 0,
+                end: 1,
+                kind,
+                aromatic: false,
+                wedge,
+                cip: None,
+                stereo,
+                crossed,
+            }],
+            molblock_v3000: String::new(),
+        }
+    }
+
+    #[test]
+    fn scene_from_molecule_2d_maps_crossed_and_stereo_any_double_bonds_to_wavy() {
+        let style = acs_style();
+
+        // 1. `bond.crossed == true` maps to `BondStereo::Wavy` even when `wedge == None`.
+        let mol_crossed = dummy_mol_with_bond(
+            BondKind::Double,
+            true,
+            chem_rdkit_bridge::BondStereo::None,
+            WedgeKind::None,
+        );
+        let scene_crossed = scene_from_molecule_2d(&mol_crossed, &style);
+        assert_eq!(scene_crossed.bonds[0].order, BondOrder::Double);
+        assert_eq!(scene_crossed.bonds[0].stereo, BondStereo::Wavy);
+
+        // 2. Double bond with `BondStereo::Any` maps to `BondStereo::Wavy`.
+        let mol_any = dummy_mol_with_bond(
+            BondKind::Double,
+            false,
+            chem_rdkit_bridge::BondStereo::Any,
+            WedgeKind::None,
+        );
+        let scene_any = scene_from_molecule_2d(&mol_any, &style);
+        assert_eq!(scene_any.bonds[0].order, BondOrder::Double);
+        assert_eq!(scene_any.bonds[0].stereo, BondStereo::Wavy);
+
+        // 3. Regular single bond with `BondStereo::Any` and `crossed == false` still uses `wedge`.
+        let mol_single = dummy_mol_with_bond(
+            BondKind::Single,
+            false,
+            chem_rdkit_bridge::BondStereo::Any,
+            WedgeKind::Wedge,
+        );
+        let scene_single = scene_from_molecule_2d(&mol_single, &style);
+        assert_eq!(scene_single.bonds[0].stereo, BondStereo::SolidWedge);
     }
 }

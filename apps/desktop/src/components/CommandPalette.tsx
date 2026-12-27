@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ALL_PALETTE_BINDINGS, formatChord, type KeyBinding } from "../data/keymaps";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import type { RuntimeCapabilities } from "../ipc/client";
 
 export interface CommandPaletteProps {
@@ -290,6 +291,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, dialogRef);
 
   const availableItems = useMemo(
     () => PALETTE_ITEMS.filter((b) => isActionSupported(b.action, capabilities)),
@@ -353,6 +356,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   return (
     <div className="palette-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="palette-dialog"
         role="dialog"
         aria-modal="true"

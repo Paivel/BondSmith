@@ -410,6 +410,7 @@ pub enum UndoEntry {
     Scene {
         seq: u64,
         scene: Box<SceneGraph>,
+        assignments: Vec<AssignmentLink>,
     },
     Nmr {
         seq: u64,
@@ -1973,12 +1974,137 @@ impl EngineCore {
         })
     }
 
-    /// Parses any SMILES via lazy-loaded `libchem_rdkit` -> CoordGen 2D -> `SceneGraph` + exact
-    /// properties, gracefully falling back to pure-Rust `chem_model::naming` when RDKit is unavailable.
+    fn split_reaction_smiles(clean: &str) -> Option<(&str, &str, &str)> {
+        if !clean.contains('>') {
+            return None;
+        }
+        let mut parts = clean.split('>');
+        let reactants = parts.next()?.trim();
+        let agents = parts.next()?.trim();
+        let products = parts.next()?.trim();
+        if parts.next().is_some() {
+            return None;
+        }
+        if reactants.is_empty() && products.is_empty() {
+            return None;
+        }
+        Some((reactants, agents, products))
+    }
+
+    fn depict_single_smiles_fragment(&self, smiles: &str) -> Result<SceneGraph, String> {
+        let clean = smiles.trim();
+        if clean.is_empty() {
+            return Err("SMILES input is empty".into());
+        }
+        match chem_rdkit_bridge::bridge() {
+            Ok(bridge) => {
+                let mol = bridge
+                    .from_smiles(clean)
+                    .map_err(|e| format!("RDKit SMILES parse failed: {e}"))?;
+                Ok(scene_from_molecule_2d(&mol, &self.active_style()))
+            }
+            Err(_) => Ok(
+                crate::v04_dto::scene_without_rdkit(clean, &self.active_style_id, self.bond_len())?
+                    .0,
+            ),
+        }
+    }
+
+    fn depict_reaction_smiles(
+        &self,
+        reactants: &str,
+        agents: &str,
+        products: &str,
+    ) -> Result<SceneGraph, String> {
+        let bond_len = self.bond_len();
+        let frag_gap = bond_len * 1.6;
+        let arrow_gap = bond_len * 1.4;
+        let arrow_len = (bond_len * 3.2).max(40.0);
+        let mut rxn = SceneGraph::new(self.active_style_id.clone());
+        let mut cursor_x = 0.0_f64;
+        let mut has_reactant = false;
+
+        let atom_bbox = |g: &SceneGraph| -> Option<(f64, f64, f64, f64)> {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for a in &g.atoms {
+                min_x = min_x.min(a.position.x);
+                max_x = max_x.max(a.position.x);
+                min_y = min_y.min(a.position.y);
+                max_y = max_y.max(a.position.y);
+            }
+            min_x.is_finite().then_some((min_x, max_x, min_y, max_y))
+        };
+
+        for comp in reactants.split('.').map(str::trim).filter(|s| !s.is_empty()) {
+            let frag = self.depict_single_smiles_fragment(comp)?;
+            if let Some((min_x, max_x, min_y, max_y)) = atom_bbox(&frag) {
+                let dx = cursor_x - min_x;
+                let dy = -0.5 * (min_y + max_y);
+                scheme_ops::merge_fragment(&mut rxn, &frag, dx, dy);
+                cursor_x += (max_x - min_x).max(bond_len) + frag_gap;
+                has_reactant = true;
+            }
+        }
+
+        let arrow_start_x = if has_reactant {
+            cursor_x - frag_gap + arrow_gap
+        } else {
+            0.0
+        };
+        let arrow_end_x = arrow_start_x + arrow_len;
+        let arrow_id = scheme_ops::next_arrow_id(&rxn);
+        let above_label = (!agents.is_empty()).then(|| chem_model::RichText::plain(agents));
+        rxn.arrows.push(chem_model::SchemeArrow {
+            id: arrow_id,
+            kind: chem_model::ArrowKind::Straight,
+            start: Point2D::new(arrow_start_x, 0.0),
+            end: Point2D::new(arrow_end_x, 0.0),
+            control: None,
+            color: None,
+            width_pt: None,
+            fill_hex: None,
+            above_label,
+            below_label: None,
+            above_offset_pt: 0.0,
+            below_offset_pt: 0.0,
+        });
+        cursor_x = arrow_end_x + arrow_gap;
+
+        for comp in products.split('.').map(str::trim).filter(|s| !s.is_empty()) {
+            let frag = self.depict_single_smiles_fragment(comp)?;
+            if let Some((min_x, max_x, min_y, max_y)) = atom_bbox(&frag) {
+                let dx = cursor_x - min_x;
+                let dy = -0.5 * (min_y + max_y);
+                scheme_ops::merge_fragment(&mut rxn, &frag, dx, dy);
+                cursor_x += (max_x - min_x).max(bond_len) + frag_gap;
+            }
+        }
+
+        if rxn.atoms.is_empty() {
+            return Err("Reaction SMILES contains no drawable molecules".into());
+        }
+        Ok(rxn)
+    }
+
+    /// Parses any SMILES (or reaction SMILES `reactants>>products` / `reactants>agents>products`)
+    /// via lazy-loaded `libchem_rdkit` -> CoordGen 2D -> `SceneGraph` + exact properties,
+    /// gracefully falling back to pure-Rust `chem_model::naming` when RDKit is unavailable.
     pub fn load_smiles(&mut self, smiles: &str) -> Result<CompoundPropertiesDto, String> {
         let clean = smiles.trim();
         if clean.is_empty() {
             return Err("SMILES input is empty".into());
+        }
+        if let Some((reactants, agents, products)) = Self::split_reaction_smiles(clean) {
+            let next_scene = self.depict_reaction_smiles(reactants, agents, products)?;
+            self.push_undo();
+            self.scene = next_scene;
+            self.prune_stale_assignments();
+            self.refresh_properties(false);
+            self.mark_dirty();
+            return Ok(self.properties.clone());
         }
         let Ok(bridge) = chem_rdkit_bridge::bridge() else {
             let (next_scene, _note) =
@@ -2076,6 +2202,7 @@ impl EngineCore {
         self.undo_stack.push(UndoEntry::Scene {
             seq,
             scene: Box::new(self.scene.clone()),
+            assignments: self.assignments.clone(),
         });
         if self.undo_stack.len() > 64 {
             self.undo_stack.remove(0);
@@ -2164,7 +2291,7 @@ impl EngineCore {
         }
     }
 
-    fn push_study_undo(&mut self, description: impl Into<String>) {
+    pub(crate) fn push_study_undo(&mut self, description: impl Into<String>) {
         let seq = self.next_history_seq();
         // Clear any forward redo timeline on active, study, and parked slots BEFORE snapshotting
         // so undoing this study step cannot resurrect obsolete compound redo entries.
@@ -2335,17 +2462,24 @@ impl EngineCore {
         };
 
         match entry {
-            UndoEntry::Scene { seq, scene } => {
+            UndoEntry::Scene {
+                seq,
+                scene,
+                assignments,
+            } => {
                 let current = std::mem::replace(&mut self.scene, *scene);
+                let current_assignments = std::mem::replace(&mut self.assignments, assignments);
                 let reverse = UndoEntry::Scene {
                     seq,
                     scene: Box::new(current),
+                    assignments: current_assignments,
                 };
                 if is_undo {
                     self.redo_stack.push(reverse);
                 } else {
                     self.undo_stack.push(reverse);
                 }
+                self.prune_stale_assignments();
                 self.sync_active_style_from_scene();
                 self.refresh_properties(false);
                 self.mark_dirty();
@@ -2417,9 +2551,19 @@ impl EngineCore {
     /// Validates `next`, pushes exactly ONE undo snapshot (skipping no-ops), swaps it in, and re-syncs properties.
     fn commit_scene(
         &mut self,
+        next: SceneGraph,
+        message: String,
+        started: Instant,
+    ) -> Result<EditReceipt, String> {
+        self.commit_scene_with_assignment_migration(next, message, started, None)
+    }
+
+    fn commit_scene_with_assignment_migration(
+        &mut self,
         mut next: SceneGraph,
         message: String,
         started: Instant,
+        assignment_migration: Option<(AtomId, AtomId)>,
     ) -> Result<EditReceipt, String> {
         draw_ops::prune_dangling(&mut next);
         draw_ops::recompute_implicit_h(&mut next);
@@ -2429,6 +2573,9 @@ impl EngineCore {
             return Ok(self.receipt(true, message, started));
         }
         self.push_undo();
+        if let Some((dropped_id, kept_id)) = assignment_migration {
+            migrate_assignments_atom(&mut self.assignments, dropped_id, kept_id);
+        }
         self.scene = next;
         self.prune_stale_assignments();
         self.sync_active_style_from_scene();
@@ -3328,8 +3475,12 @@ impl EngineCore {
                 let (kept_id, dropped_id) = draw_ops::merge_atoms(&mut next, keep_id, drop_id)?;
                 next.validate()
                     .map_err(|e| format!("edit rejected (scene validation): {e}"))?;
-                migrate_assignments_atom(&mut self.assignments, dropped_id, kept_id);
-                format!("Merged overlapping atom {dropped_id} into {kept_id}")
+                return self.commit_scene_with_assignment_migration(
+                    next,
+                    format!("Merged overlapping atom {dropped_id} into {kept_id}"),
+                    started,
+                    Some((dropped_id, kept_id)),
+                );
             }
             _ => {
                 return Err(
@@ -3386,17 +3537,37 @@ impl EngineCore {
                 continue;
             }
             self.cleanup_2d_fragment(&mut sub)?;
-            for sa in &sub.atoms {
-                if let Some(a) = g.atoms.iter_mut().find(|a| a.id == sa.id) {
-                    a.position = sa.position;
+            let ids_preserved = sub.atoms.len() == comp.len()
+                && sub.atoms.iter().all(|sa| comp.contains(&sa.id))
+                && sub
+                    .bonds
+                    .iter()
+                    .all(|sb| g.bonds.iter().any(|b| b.id == sb.id));
+            if ids_preserved {
+                for sa in &sub.atoms {
+                    if let Some(a) = g.atoms.iter_mut().find(|a| a.id == sa.id) {
+                        a.position = sa.position;
+                    }
                 }
-            }
-            for sb in &sub.bonds {
-                if let Some(b) = g.bonds.iter_mut().find(|b| b.id == sb.id) {
-                    b.begin = sb.begin;
-                    b.end = sb.end;
-                    b.stereo = sb.stereo;
+                for sb in &sub.bonds {
+                    if let Some(b) = g.bonds.iter_mut().find(|b| b.id == sb.id) {
+                        b.begin = sb.begin;
+                        b.end = sb.end;
+                        b.stereo = sb.stereo;
+                    }
                 }
+            } else {
+                g.atoms.retain(|a| !comp.contains(&a.id));
+                g.bonds
+                    .retain(|b| !comp.contains(&b.begin) && !comp.contains(&b.end));
+                g.superatoms.retain(|s| !comp.contains(&s.attachment_atom));
+                g.ring_fills
+                    .retain(|rf| !rf.atom_ids.iter().any(|id| comp.contains(id)));
+                g.ring_crossing_bonds.retain(|rc| {
+                    !comp.contains(&rc.external_atom)
+                        && !rc.ring_atom_ids.iter().any(|id| comp.contains(id))
+                });
+                scheme_ops::merge_fragment(g, &sub, 0.0, 0.0);
             }
             cleaned += 1;
             atom_count += sub.atoms.len();
@@ -3444,17 +3615,37 @@ impl EngineCore {
                 continue; // lone atoms / labels keep their position
             }
             self.cleanup_2d_fragment(&mut sub)?;
-            for sa in &sub.atoms {
-                if let Some(a) = g.atoms.iter_mut().find(|a| a.id == sa.id) {
-                    a.position = sa.position;
+            let ids_preserved = sub.atoms.len() == comp.len()
+                && sub.atoms.iter().all(|sa| comp.contains(&sa.id))
+                && sub
+                    .bonds
+                    .iter()
+                    .all(|sb| g.bonds.iter().any(|b| b.id == sb.id));
+            if ids_preserved {
+                for sa in &sub.atoms {
+                    if let Some(a) = g.atoms.iter_mut().find(|a| a.id == sa.id) {
+                        a.position = sa.position;
+                    }
                 }
-            }
-            for sb in &sub.bonds {
-                if let Some(b) = g.bonds.iter_mut().find(|b| b.id == sb.id) {
-                    b.begin = sb.begin;
-                    b.end = sb.end;
-                    b.stereo = sb.stereo;
+                for sb in &sub.bonds {
+                    if let Some(b) = g.bonds.iter_mut().find(|b| b.id == sb.id) {
+                        b.begin = sb.begin;
+                        b.end = sb.end;
+                        b.stereo = sb.stereo;
+                    }
                 }
+            } else {
+                g.atoms.retain(|a| !comp.contains(&a.id));
+                g.bonds
+                    .retain(|b| !comp.contains(&b.begin) && !comp.contains(&b.end));
+                g.superatoms.retain(|s| !comp.contains(&s.attachment_atom));
+                g.ring_fills
+                    .retain(|rf| !rf.atom_ids.iter().any(|id| comp.contains(id)));
+                g.ring_crossing_bonds.retain(|rc| {
+                    !comp.contains(&rc.external_atom)
+                        && !rc.ring_atom_ids.iter().any(|id| comp.contains(id))
+                });
+                scheme_ops::merge_fragment(g, &sub, 0.0, 0.0);
             }
             cleaned += 1;
         }
@@ -3465,12 +3656,45 @@ impl EngineCore {
     }
 
     /// CoordGen cleanup of one connected fragment (keeps its centroid).
+    /// Falls back to pure-Rust SMILES re-depiction when RDKit is unavailable.
     fn cleanup_2d_fragment(&self, g: &mut SceneGraph) -> Result<String, String> {
         if g.atoms.is_empty() {
             return Err("Canvas is empty: nothing to clean up".into());
         }
-        let rd = chem_rdkit_bridge::bridge()
-            .map_err(|e| format!("RDKit unavailable for CoordGen 2D cleanup: {e}"))?;
+        let n = g.atoms.len() as f64;
+        let old_cx = g.atoms.iter().map(|a| a.position.x).sum::<f64>() / n;
+        let old_cy = g.atoms.iter().map(|a| a.position.y).sum::<f64>() / n;
+        let len = self.bond_len();
+        let Ok(rd) = chem_rdkit_bridge::bridge() else {
+            let smi = chem_model::naming::scene_to_smiles(g)
+                .ok_or_else(|| "Pure-Rust 2D cleanup failed: could not derive SMILES".to_owned())?;
+            let depicted = chem_model::naming::scene_from_smiles(&smi, &g.style_id, len)
+                .ok_or_else(|| {
+                    format!("Pure-Rust 2D cleanup failed: could not depict SMILES `{smi}`")
+                })?;
+            if depicted.scene.atoms.is_empty() {
+                return Err("Pure-Rust 2D cleanup produced an empty structure".into());
+            }
+            let dn = depicted.scene.atoms.len() as f64;
+            let new_cx = depicted.scene.atoms.iter().map(|a| a.position.x).sum::<f64>() / dn;
+            let new_cy = depicted.scene.atoms.iter().map(|a| a.position.y).sum::<f64>() / dn;
+            let mut cleaned_atoms = depicted.scene.atoms;
+            for atom in &mut cleaned_atoms {
+                atom.position = Point2D::new(
+                    atom.position.x - new_cx + old_cx,
+                    atom.position.y - new_cy + old_cy,
+                );
+            }
+            g.atoms = cleaned_atoms;
+            g.bonds = depicted.scene.bonds;
+            g.superatoms.clear();
+            g.ring_fills.clear();
+            g.ring_crossing_bonds.clear();
+            return Ok(format!(
+                "Pure-Rust 2D cleanup: {} atoms rescaled to {len:.1} pt bonds",
+                g.atoms.len()
+            ));
+        };
         let mol = rd
             .clean_2d_molblock(&draw_ops::write_molblock_v3000(g))
             .map_err(|e| format!("CoordGen 2D cleanup failed: {e}"))?;
@@ -3494,15 +3718,11 @@ impl EngineCore {
             })
             .collect();
         lengths.sort_by(f64::total_cmp);
-        let len = self.bond_len();
         let s = if lengths.is_empty() {
             len
         } else {
             len / lengths[lengths.len() / 2]
         };
-        let n = g.atoms.len() as f64;
-        let old_cx = g.atoms.iter().map(|a| a.position.x).sum::<f64>() / n;
-        let old_cy = g.atoms.iter().map(|a| a.position.y).sum::<f64>() / n;
         let new_cx = mol.atoms.iter().map(|a| a.x * s).sum::<f64>() / n;
         let new_cy = mol.atoms.iter().map(|a| a.y * s).sum::<f64>() / n;
         let ids: Vec<AtomId> = g.atoms.iter().map(|a| a.id).collect();
@@ -3796,7 +4016,12 @@ impl EngineCore {
                         std::mem::swap(&mut bond.begin, &mut bond.end);
                         format!("Flipped {stereo_str} on {b}")
                     } else {
-                        bond.order = BondOrder::Single;
+                        if matches!(
+                            target_stereo,
+                            BondStereo::SolidWedge | BondStereo::HashedWedge
+                        ) {
+                            bond.order = BondOrder::Single;
+                        }
                         bond.stereo = target_stereo;
                         format!("Applied {stereo_str} on {b}")
                     }
@@ -4729,9 +4954,6 @@ impl EngineCore {
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("chemz") || e.eq_ignore_ascii_case("bchem"))
             .unwrap_or(false);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if is_zip {
             save_chemz(&study, path).map_err(|e| format!("save_chemz failed: {e}"))?;
         } else {
@@ -5117,6 +5339,7 @@ impl EngineCore {
             self.persisted_spectrum = None;
             self.extra_spectra.clear();
             self.active_extra_spectrum_id = None;
+            self.v05.clear_study_session();
             self.activate(0);
             self.refresh_properties(chem_rdkit_bridge::is_loaded());
             self.properties.active_style_id = self.active_style_id.clone();
@@ -5264,6 +5487,7 @@ impl EngineCore {
         self.persisted_spectrum = None;
         self.extra_spectra.clear();
         self.active_extra_spectrum_id = None;
+        self.v05.clear_study_session();
         self.activate(0);
         self.refresh_properties(chem_rdkit_bridge::is_loaded());
         self.properties.active_style_id = self.active_style_id.clone();
@@ -5329,17 +5553,10 @@ impl EngineCore {
         if clean.is_empty() {
             return Err("SMILES input is empty".into());
         }
-        let frag = match chem_rdkit_bridge::bridge() {
-            Ok(bridge) => {
-                let mol = bridge
-                    .from_smiles(clean)
-                    .map_err(|e| format!("RDKit SMILES parse failed: {e}"))?;
-                scene_from_molecule_2d(&mol, &self.active_style())
-            }
-            Err(_) => {
-                crate::v04_dto::scene_without_rdkit(clean, &self.active_style_id, self.bond_len())?
-                    .0
-            }
+        let frag = if let Some((reactants, agents, products)) = Self::split_reaction_smiles(clean) {
+            self.depict_reaction_smiles(reactants, agents, products)?
+        } else {
+            self.depict_single_smiles_fragment(clean)?
         };
         let (dx, dy) = self.compute_insert_offset(&frag, x_pt, y_pt);
         let mut next = self.scene.clone();
@@ -5489,6 +5706,15 @@ impl EngineCore {
                     && let Ok(s) = serde_json::from_str::<SceneGraph>(trimmed)
                 {
                     (s, "BondSmith JSON")
+                } else if trimmed.contains("<svg") {
+                    let s = extract_scene_from_svg(trimmed)
+                        .map_err(|e| {
+                            format!("SVG embedded BondSmith structure data decode failed: {e}")
+                        })?
+                        .ok_or_else(|| {
+                            "clipboard SVG has no embedded BondSmith structure data".to_owned()
+                        })?;
+                    (s, "SVG")
                 } else if trimmed.contains("<CDXML") {
                     let s = import_cdxml(trimmed)
                         .map_err(|e| format!("clipboard CDXML parse failed: {e}"))?;
@@ -5501,15 +5727,42 @@ impl EngineCore {
                     let s = import_mol(&text)
                         .map_err(|e| format!("clipboard MOL parse failed: {e}"))?;
                     (s, "MOL block")
+                } else if let Some((reactants, agents, products)) =
+                    Self::split_reaction_smiles(trimmed)
+                {
+                    let s = self
+                        .depict_reaction_smiles(reactants, agents, products)
+                        .map_err(|e| {
+                            format!(
+                                "Clipboard text is not valid reaction SMILES, MOL, or embedded BondSmith structure data: {e}"
+                            )
+                        })?;
+                    (s, "reaction SMILES")
                 } else {
-                    let bridge = chem_rdkit_bridge::bridge()
-                        .map_err(|e| format!("RDKit unavailable for SMILES paste: {e}"))?;
-                    let mol = bridge.from_smiles(trimmed).map_err(|e| {
-                        format!(
-                            "Clipboard text is not valid SMILES, MOL, or embedded BondSmith structure data: {e}"
-                        )
-                    })?;
-                    (scene_from_molecule_2d(&mol, &self.active_style()), "SMILES")
+                    let s = match chem_rdkit_bridge::bridge() {
+                        Ok(bridge) => {
+                            let mol = bridge.from_smiles(trimmed).map_err(|e| {
+                                format!(
+                                    "Clipboard text is not valid SMILES, MOL, or embedded BondSmith structure data: {e}"
+                                )
+                            })?;
+                            scene_from_molecule_2d(&mol, &self.active_style())
+                        }
+                        Err(_) => {
+                            crate::v04_dto::scene_without_rdkit(
+                                trimmed,
+                                &self.active_style_id,
+                                self.bond_len(),
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "Clipboard text is not valid SMILES, MOL, or embedded BondSmith structure data: {e}"
+                                )
+                            })?
+                            .0
+                        }
+                    };
+                    (s, "SMILES")
                 }
             }
             ClipboardReadResult::Empty => {
@@ -8724,7 +8977,20 @@ impl EngineCore {
         let iso = isolated_mg.filter(|v| v.is_finite() && *v >= 0.0);
         let has_arrow = !self.scene.arrows.is_empty();
 
-        if let Some(ov) = overrides.filter(|slice| !slice.is_empty()) {
+        if let Some(ov) = overrides {
+            if ov.is_empty() {
+                return Some(crate::v04_dto::StoichTableDto {
+                    scale_mmol: scale,
+                    isolated_mg: iso,
+                    theoretical_yield_mg: None,
+                    yield_pct: None,
+                    has_reaction_arrow: has_arrow,
+                    rows: Vec::new(),
+                    markdown: None,
+                    csv: None,
+                    tsv: None,
+                });
+            }
             let core_rows = crate::v04_dto::prepare_stoich_inputs_from_overrides(ov);
             let table = chem_model::stoich::compute_stoichiometry(&core_rows, scale, iso);
             return Some(crate::v04_dto::adapt_stoich_table(
@@ -9115,6 +9381,7 @@ impl EngineCore {
         self.persisted_spectrum = None;
         self.extra_spectra.clear();
         self.active_extra_spectrum_id = None;
+        self.v05.clear_study_session();
         self.activate(0);
         self.document_path = None;
         self.refresh_properties(chem_rdkit_bridge::is_loaded());
@@ -15005,5 +15272,280 @@ mod tests {
         let after_undo = e2.study_state("").spectra.expect("1H after undo peak");
         assert_eq!(after_undo.manual_peaks.len(), 1);
         assert!((after_undo.manual_peaks[0].ppm - 3.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fix4_draw_fallbacks_reaction_smiles_stereo_stoich_undo_and_unicode_charge() {
+        // 1. Unicode minus `−` (`\u{2212}`) in multi-charges (`O2−`, `S2−`)
+        let mut g = SceneGraph::new("acs_journal_14_4pt");
+        draw_ops::set_label(&mut g, None, (0.0, 0.0), "O2\u{2212}", 14.4).expect("parse O2−");
+        assert_eq!(g.atoms[0].element, "O");
+        assert_eq!(g.atoms[0].formal_charge, -2);
+        draw_ops::set_label(&mut g, None, (20.0, 0.0), "S2\u{2212}", 14.4).expect("parse S2−");
+        assert_eq!(g.atoms[1].element, "S");
+        assert_eq!(g.atoms[1].formal_charge, -2);
+
+        // 2. `bond.set_style.*` preserves Double bond on wavy/bold/dashed/front_undercut,
+        //    and forces Single only on solid_wedge / hashed_wedge.
+        let mut e = EngineCore::new();
+        e.load_smiles("C=C").expect("load ethene");
+        let bid = e.scene.bonds[0].id.to_string();
+        assert_eq!(e.scene.bonds[0].order, BondOrder::Double);
+        for (action, expected_stereo) in [
+            ("bond.set_style.wavy", BondStereo::Wavy),
+            ("bond.set_style.bold", BondStereo::Bold),
+            ("bond.set_style.dashed", BondStereo::Dashed),
+            ("bond.set_style.front_undercut", BondStereo::FrontUndercut),
+        ] {
+            e.apply_draw_action(action, Some(&bid)).expect(action);
+            assert_eq!(
+                e.scene.bonds[0].order,
+                BondOrder::Double,
+                "{action} must preserve Double bond order"
+            );
+            assert_eq!(e.scene.bonds[0].stereo, expected_stereo);
+        }
+        e.apply_draw_action("bond.set_style.solid_wedge", Some(&bid))
+            .expect("solid_wedge");
+        assert_eq!(e.scene.bonds[0].order, BondOrder::Single);
+        assert_eq!(e.scene.bonds[0].stereo, BondStereo::SolidWedge);
+
+        // 3. Stoichiometry `overrides: Some(&[])` returns empty rows instead of resurrecting canvas.
+        let from_canvas = e
+            .compute_stoichiometry(None, Some(1.0), None)
+            .expect("canvas stoich");
+        assert!(!from_canvas.rows.is_empty());
+        let empty_override = e
+            .compute_stoichiometry(Some(&[]), Some(1.0), None)
+            .expect("empty override stoich");
+        assert!(
+            empty_override.rows.is_empty(),
+            "Some(&[]) override must return empty rows without resurrecting canvas"
+        );
+
+        // 4. Reaction SMILES (`reactants>>products` and `reactants>agents>products`) in
+        //    `load_smiles`, `insert_smiles`, and `smart_paste_from_result`.
+        e.load_smiles("CCO.CC(=O)O>[H+]>CC(=O)OCC.O")
+            .expect("load reaction SMILES");
+        assert_eq!(e.scene.arrows.len(), 1);
+        assert_eq!(e.scene.arrows[0].kind, chem_model::ArrowKind::Straight);
+        assert_eq!(
+            e.scene.arrows[0]
+                .above_label
+                .as_ref()
+                .map(|r| r.plain_text()),
+            Some("[H+]".to_owned())
+        );
+        assert!(e.scene.atoms.len() >= 10);
+
+        let before_arrows = e.scene.arrows.len();
+        e.insert_smiles("c1ccccc1>>c1ccccc1O", Some(200.0), Some(0.0))
+            .expect("insert reaction SMILES");
+        assert_eq!(e.scene.arrows.len(), before_arrows + 1);
+
+        let before_arrows2 = e.scene.arrows.len();
+        e.smart_paste_from_result(
+            ClipboardReadResult::PlainText("CCBr>NaOH>CCO".to_owned()),
+            Some(400.0),
+            Some(0.0),
+        )
+        .expect("smart paste reaction SMILES");
+        assert_eq!(e.scene.arrows.len(), before_arrows2 + 1);
+
+        // 5. Smart paste `<svg>` plain text with embedded BondSmith SceneGraph.
+        let mut svg_eng = EngineCore::new();
+        svg_eng.load_smiles("c1ccccc1").expect("load benzene");
+        let ds = compile_scene(
+            &svg_eng.scene,
+            &svg_eng.active_style(),
+            &mut FontRegistry::new(),
+            LayoutOptions::default(),
+        )
+        .expect("compile display scene");
+        let svg_str = render_svg(&ds, &svg_eng.scene, &SvgOptions::default())
+            .expect("render svg with embedded scene");
+        assert!(svg_str.contains("<svg"));
+        let mut paste_target = EngineCore::new();
+        paste_target.apply_draw_action("structure.clear", None).unwrap();
+        let paste_rcpt = paste_target
+            .smart_paste_from_result(ClipboardReadResult::PlainText(svg_str), None, None)
+            .expect("smart paste embedded SVG plain text");
+        assert!(paste_rcpt.ok);
+        assert_eq!(paste_target.scene.atoms.len(), 6);
+
+        // 6. Undo atom creation leaves ZERO stale assignment links.
+        let mut undo_eng = EngineCore::new();
+        undo_eng.load_smiles("CC").expect("load ethane");
+        let spec_1h = make_w4_synthetic_1d("undo_assign_1h.jdx", "1H", 500.0, 1.25);
+        undo_eng
+            .install_imported_spectrum_1d(&spec_1h, Path::new("/tmp/fix4_undo_1h.jdx"), None, true)
+            .expect("install 1H");
+        undo_eng.multiplets.push(MultipletRecord {
+            id: Uuid::now_v7(),
+            k_start: 10,
+            k_end: 20,
+            ppm_center: 1.25,
+            ppm_high: 1.35,
+            ppm_low: 1.15,
+            raw_area: 100.0,
+            n_h: Some(3.0),
+            multiplicity: "s".to_owned(),
+            j_hz: Vec::new(),
+            lines_hz: Vec::new(),
+            label: Some("M1".to_owned()),
+        });
+        let mid = undo_eng.multiplets[0].id.to_string();
+        // Sprout a new atom from atom 1, link it to multiplet M1, then undo the atom creation.
+        let first_aid = undo_eng.scene.atoms[0].id.to_string();
+        undo_eng
+            .apply_edit(&DrawOp::BondFromAtom {
+                atom_id: first_aid,
+                preset: draw_ops::BondPreset::Single,
+                angle_deg: None,
+                to_atom_id: None,
+            })
+            .expect("add atom via BondFromAtom");
+        let new_aid = undo_eng.scene.atoms.last().unwrap().id.to_string();
+        undo_eng
+            .create_assignment_link(&new_aid, &mid, None)
+            .expect("link new atom");
+        assert_eq!(undo_eng.assignments.len(), 1);
+        undo_eng.undo().expect("undo atom creation");
+        assert!(
+            undo_eng.assignments.is_empty(),
+            "undoing atom creation must not leave stale assignment links"
+        );
+    }
+
+    #[test]
+    fn bh4_p0_6_overlapping_atoms_merge_undo_restores_assignments() {
+        let mut engine = EngineCore::new();
+        engine.load_smiles("CC").expect("load ethane");
+        // Place a third carbon right on top of atom 1 to simulate an overlapping atom.
+        let keep_id = engine.scene.atoms[0].id;
+        let overlap_pos = engine.scene.atoms[0].position;
+        let drop_id = AtomId(99);
+        engine
+            .scene
+            .atoms
+            .push(SceneAtom::new(drop_id, "C", overlap_pos.x, overlap_pos.y));
+        let mult_id = Uuid::now_v7();
+        engine.multiplets.push(MultipletRecord {
+            id: mult_id,
+            k_start: 10,
+            k_end: 20,
+            ppm_center: 1.50,
+            ppm_high: 1.60,
+            ppm_low: 1.40,
+            raw_area: 100.0,
+            n_h: Some(3.0),
+            multiplicity: "s".to_owned(),
+            j_hz: Vec::new(),
+            lines_hz: Vec::new(),
+            label: Some("M1".to_owned()),
+        });
+        engine
+            .create_assignment_link(&drop_id.to_string(), &mult_id.to_string(), None)
+            .expect("assign multiplet to dropped atom");
+        assert_eq!(engine.assignments.len(), 1);
+        let has_atom = |links: &[AssignmentLink], aid: AtomId| {
+            links.iter().any(|l| {
+                l.targets.iter().any(|t| match *t {
+                    ChemTargetId::HeavyAtom { atom_id } => atom_id == aid,
+                    ChemTargetId::AttachedHydrogens { parent, .. } => parent == aid,
+                    _ => false,
+                })
+            })
+        };
+        assert!(has_atom(&engine.assignments, drop_id));
+
+        // Apply OVERLAPPING_ATOMS fix -> assignment migrates onto `keep_id`.
+        engine
+            .apply_lint_fix(
+                "warn_1",
+                "OVERLAPPING_ATOMS",
+                &[keep_id.to_string(), drop_id.to_string()],
+                &[],
+            )
+            .expect("apply OVERLAPPING_ATOMS fix");
+        assert_eq!(engine.assignments.len(), 1);
+        assert!(has_atom(&engine.assignments, keep_id));
+        assert!(!has_atom(&engine.assignments, drop_id));
+
+        // Undo MUST restore `drop_id` AND its original NMR assignment!
+        engine.undo().expect("undo overlapping atom merge");
+        assert!(engine.scene.atom(drop_id).is_some());
+        assert_eq!(engine.assignments.len(), 1);
+        assert!(
+            has_atom(&engine.assignments, drop_id),
+            "undo must restore pre-merge assignment target"
+        );
+
+        // Redo re-applies merge and migrated assignment cleanly.
+        engine.redo().expect("redo overlapping atom merge");
+        assert!(engine.scene.atom(drop_id).is_none());
+        assert_eq!(engine.assignments.len(), 1);
+        assert!(has_atom(&engine.assignments, keep_id));
+    }
+
+    #[test]
+    fn bh6_p1_2_open_document_and_lab_example_clear_v05_session() {
+        let mut engine = EngineCore::new();
+        engine.load_smiles("CCO").expect("load ethanol");
+
+        // Save a valid .chemz document to temp dir for open_document check.
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith_bh6_p1_2_{}.chemz",
+            Uuid::now_v7().simple()
+        ));
+        engine.save_document(&tmp).expect("save .chemz");
+
+        // Populate v05 conformer cache with Study A state.
+        {
+            let mut guard = engine.v05.inner.lock().unwrap();
+            guard.store_conformer_ensemble(
+                "study_a_conf".to_owned(),
+                chem_rdkit_bridge::conformer_etkdg::ConformerEnsemble {
+                    smiles: "CCO".to_owned(),
+                    conformers: Vec::new(),
+                    temperature_k: 298.15,
+                    method: "test".to_owned(),
+                },
+            );
+        }
+        assert!(engine.v05.inner.lock().unwrap().latest_conformer_key.is_some());
+
+        // 1. open_document must clear Study A's v05 session.
+        engine.open_document(&tmp).expect("open_document .chemz");
+        assert!(
+            engine.v05.inner.lock().unwrap().conformer_cache.is_empty(),
+            "open_document must clear v05 session cache"
+        );
+
+        // Re-populate v05 cache, then call open_lab_example.
+        {
+            let mut guard = engine.v05.inner.lock().unwrap();
+            guard.store_conformer_ensemble(
+                "study_b_conf".to_owned(),
+                chem_rdkit_bridge::conformer_etkdg::ConformerEnsemble {
+                    smiles: "CCO".to_owned(),
+                    conformers: Vec::new(),
+                    temperature_k: 298.15,
+                    method: "test".to_owned(),
+                },
+            );
+        }
+        assert!(engine.v05.inner.lock().unwrap().latest_conformer_key.is_some());
+
+        // 2. open_lab_example must clear Study B's v05 session.
+        engine
+            .open_lab_example("ibuprofen_stereo")
+            .expect("open_lab_example ibuprofen_stereo");
+        assert!(
+            engine.v05.inner.lock().unwrap().conformer_cache.is_empty(),
+            "open_lab_example must clear v05 session cache"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

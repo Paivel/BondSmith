@@ -106,7 +106,8 @@ fn main() {
     };
     let mut ctx = ToolContext::new()
         .with_exporter(Arc::new(ChemRenderExporter::new()))
-        .with_workspace_root(workspace_root)
+        .with_workspace_root(workspace_root.clone())
+        .with_allowed_export_dir(workspace_root)
         .with_privacy_tier(privacy_tier)
         .with_live_bridge_discovery(discovery.clone());
     if let Some(info) = discover_live_bridge(

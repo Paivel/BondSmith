@@ -543,6 +543,7 @@ test("every command the client sends exists in the engine or belongs to the nati
     "set_layout_annotation_options",
     "spectra_pick_2d_dialog",
     "spectra_pick_batch_folder_dialog",
+    "spectra_pick_mzml_dialog",
     "write_autosave_snapshot",
   ]);
   const source = fs.readFileSync(path.join(desktopDir, "src/ipc/client.ts"), "utf8");

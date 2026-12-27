@@ -1423,3 +1423,104 @@ fn mechanism_clears_stale_wedges_and_cip_on_planarized_sp2_carbocations_and_alke
     );
     assert_eq!(alkene_step.next_scene.atom(AtomId(4)).expect("C4").cip, None);
 }
+
+#[test]
+fn mechanism_step_preserves_tetrahedral_oxo_heteroatom_and_allene_stereobonds() {
+    let mut scene = SceneGraph::new(DEFAULT_STYLE_ID);
+
+    // Disconnected spectator chiral sulfoxide: Me-S(=O)-Et (S=1, O=2, C=3, C=4)
+    let mut s1 = SceneAtom::new(AtomId(1), "S", 0.0, 0.0);
+    s1.cip = Some("R".to_owned());
+    let o2 = SceneAtom::new(AtomId(2), "O", 0.0, 14.4);
+    let c3 = SceneAtom::new(AtomId(3), "C", -12.47, -7.2);
+    let c4 = SceneAtom::new(AtomId(4), "C", 12.47, -7.2);
+
+    // Spectator chiral selenoxide: Me-Se(=O)-Et (Se=5, O=6, C=7, C=8)
+    let mut se5 = SceneAtom::new(AtomId(5), "Se", 50.0, 0.0);
+    se5.cip = Some("S".to_owned());
+    let o6 = SceneAtom::new(AtomId(6), "O", 50.0, 14.4);
+    let c7 = SceneAtom::new(AtomId(7), "C", 37.53, -7.2);
+    let c8 = SceneAtom::new(AtomId(8), "C", 62.47, -7.2);
+
+    // Spectator chiral phosphine oxide: Me(Et)(F)P=O (P=9, O=10, C=11, C=12, F=13)
+    let mut p9 = SceneAtom::new(AtomId(9), "P", 100.0, 0.0);
+    p9.cip = Some("R".to_owned());
+    let o10 = SceneAtom::new(AtomId(10), "O", 100.0, 14.4);
+    let c11 = SceneAtom::new(AtomId(11), "C", 87.53, -7.2);
+    let c12 = SceneAtom::new(AtomId(12), "C", 112.47, -7.2);
+    let f13 = SceneAtom::new(AtomId(13), "F", 100.0, -14.4);
+
+    // Spectator axial chiral allene: F(Me)C=C=C(H)Cl (C14=C15=C16, F=17, C=18, Cl=19)
+    let c14 = SceneAtom::new(AtomId(14), "C", 150.0, 0.0);
+    let c15 = SceneAtom::new(AtomId(15), "C", 164.4, 0.0);
+    let c16 = SceneAtom::new(AtomId(16), "C", 178.8, 0.0);
+    let f17 = SceneAtom::new(AtomId(17), "F", 142.8, 12.47);
+    let c18 = SceneAtom::new(AtomId(18), "C", 142.8, -12.47);
+    let cl19 = SceneAtom::new(AtomId(19), "Cl", 186.0, 12.47);
+
+    // Reacting fragment: simple C20-Br21 heterolysis so apply_mechanism_step executes cleanly
+    let c20 = SceneAtom::new(AtomId(20), "C", 220.0, 0.0);
+    let br21 = SceneAtom::new(AtomId(21), "Br", 234.4, 0.0);
+
+    scene.atoms.extend([
+        s1, o2, c3, c4, se5, o6, c7, c8, p9, o10, c11, c12, f13, c14, c15, c16, f17, c18, cl19,
+        c20, br21,
+    ]);
+
+    let mut b_s_c3 = SceneBond::new(BondId(2), AtomId(1), AtomId(3), BondOrder::Single);
+    b_s_c3.stereo = BondStereo::SolidWedge;
+    let mut b_se_c7 = SceneBond::new(BondId(5), AtomId(5), AtomId(7), BondOrder::Single);
+    b_se_c7.stereo = BondStereo::HashedWedge;
+    let mut b_p_f13 = SceneBond::new(BondId(10), AtomId(9), AtomId(13), BondOrder::Single);
+    b_p_f13.stereo = BondStereo::SolidWedge;
+    let mut b_allene_f17 = SceneBond::new(BondId(13), AtomId(14), AtomId(17), BondOrder::Single);
+    b_allene_f17.stereo = BondStereo::SolidWedge;
+    let mut b_allene_c18 = SceneBond::new(BondId(14), AtomId(14), AtomId(18), BondOrder::Single);
+    b_allene_c18.stereo = BondStereo::HashedWedge;
+
+    scene.bonds.extend([
+        // Sulfoxide
+        SceneBond::new(BondId(1), AtomId(1), AtomId(2), BondOrder::Double),
+        b_s_c3,
+        SceneBond::new(BondId(3), AtomId(1), AtomId(4), BondOrder::Single),
+        // Selenoxide
+        SceneBond::new(BondId(4), AtomId(5), AtomId(6), BondOrder::Double),
+        b_se_c7,
+        SceneBond::new(BondId(6), AtomId(5), AtomId(8), BondOrder::Single),
+        // Phosphine oxide
+        SceneBond::new(BondId(7), AtomId(9), AtomId(10), BondOrder::Double),
+        SceneBond::new(BondId(8), AtomId(9), AtomId(11), BondOrder::Single),
+        SceneBond::new(BondId(9), AtomId(9), AtomId(12), BondOrder::Single),
+        b_p_f13,
+        // Allene
+        SceneBond::new(BondId(11), AtomId(14), AtomId(15), BondOrder::Double),
+        SceneBond::new(BondId(12), AtomId(15), AtomId(16), BondOrder::Double),
+        b_allene_f17,
+        b_allene_c18,
+        SceneBond::new(BondId(15), AtomId(16), AtomId(19), BondOrder::Single),
+        // Reacting C-Br
+        SceneBond::new(BondId(16), AtomId(20), AtomId(21), BondOrder::Single),
+    ]);
+
+    let res = apply_mechanism_step(
+        &scene,
+        &[MechanismArrow {
+            kind: ArrowElectronKind::TwoElectron,
+            source: ElectronSource::BondPair(BondId(16)),
+            sink: ElectronSink::Atom(AtomId(21)),
+        }],
+    )
+    .expect("mechanism step with spectator sulfoxide/selenoxide/phosphine oxide/allene");
+
+    // Tetrahedral oxo heteroatom wedges and CIP labels must remain intact.
+    assert_eq!(res.next_scene.bond(BondId(2)).unwrap().stereo, BondStereo::SolidWedge);
+    assert_eq!(res.next_scene.atom(AtomId(1)).unwrap().cip.as_deref(), Some("R"));
+    assert_eq!(res.next_scene.bond(BondId(5)).unwrap().stereo, BondStereo::HashedWedge);
+    assert_eq!(res.next_scene.atom(AtomId(5)).unwrap().cip.as_deref(), Some("S"));
+    assert_eq!(res.next_scene.bond(BondId(10)).unwrap().stereo, BondStereo::SolidWedge);
+    assert_eq!(res.next_scene.atom(AtomId(9)).unwrap().cip.as_deref(), Some("R"));
+
+    // Axial allene terminal wedges must remain intact.
+    assert_eq!(res.next_scene.bond(BondId(13)).unwrap().stereo, BondStereo::SolidWedge);
+    assert_eq!(res.next_scene.bond(BondId(14)).unwrap().stereo, BondStereo::HashedWedge);
+}

@@ -1,7 +1,7 @@
 //! Standards-compliant Model Context Protocol (MCP `2024-11-05` & `2025-03-26`)
 //! stdio newline-delimited JSON-RPC 2.0 server backed by [`ToolEngine`].
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -19,8 +19,8 @@ use crate::nmr_assist::{LiveNmrSnapshot, fulmer_solvents_json};
 use crate::tools::{
     ToolContext, ToolEngine, fetch_live_compounds, fetch_live_nmr, fetch_live_scene,
     fetch_live_selection, fetch_live_spectra_summary, fetch_live_study,
-    format_atom_topology_table, parse_live_study_warnings, resolve_live_bridge_info,
-    switch_live_compound,
+    format_atom_topology_table, parse_live_study_warnings, redact_active_study_host_paths,
+    resolve_live_bridge_info, switch_live_compound,
 };
 
 /// Supported MCP protocol revisions (newest preferred).
@@ -29,13 +29,77 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 /// Maximum accepted JSON-RPC stdio line size (16 MiB) to protect against OOM DoS.
 pub const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum number of tracked cancelled request IDs (protects against OOM DoS).
+pub(crate) const MAX_CANCELLED_IDS: usize = 4_096;
+
+/// Maximum byte length accepted for a tracked cancelled request ID key.
+pub(crate) const MAX_CANCELLED_ID_BYTES: usize = 256;
+
+/// Bounded cancellation tracker that tracks active in-flight worker request IDs and caps
+/// stored cancelled IDs at [`MAX_CANCELLED_IDS`] entries / [`MAX_CANCELLED_ID_BYTES`] bytes
+/// per ID with FIFO eviction.
+#[derive(Debug, Default)]
+pub(crate) struct CancellationTracker {
+    in_flight_ids: HashSet<String>,
+    cancelled_set: HashSet<String>,
+    cancelled_order: VecDeque<String>,
+}
+
+impl CancellationTracker {
+    pub(crate) fn mark_in_flight(&mut self, key: String) {
+        if key.len() <= MAX_CANCELLED_ID_BYTES {
+            self.in_flight_ids.insert(key);
+        }
+    }
+
+    pub(crate) fn finish_in_flight(&mut self, key: &str) {
+        self.in_flight_ids.remove(key);
+        self.cancelled_set.remove(key);
+    }
+
+    /// Records a cancellation for `key` only when it matches an active in-flight worker
+    /// request and fits within [`MAX_CANCELLED_ID_BYTES`], enforcing FIFO eviction at
+    /// [`MAX_CANCELLED_IDS`].
+    pub(crate) fn record_cancel(&mut self, key: String) -> bool {
+        if key.len() > MAX_CANCELLED_ID_BYTES || !self.in_flight_ids.contains(&key) {
+            return false;
+        }
+        if self.cancelled_set.contains(&key) {
+            return true;
+        }
+        while self.cancelled_set.len() >= MAX_CANCELLED_IDS {
+            let Some(oldest) = self.cancelled_order.pop_front() else {
+                break;
+            };
+            self.cancelled_set.remove(&oldest);
+        }
+        self.cancelled_order.push_back(key.clone());
+        self.cancelled_set.insert(key);
+        if self.cancelled_order.len() > MAX_CANCELLED_IDS * 2 {
+            self.cancelled_order
+                .retain(|k| self.cancelled_set.contains(k));
+        }
+        true
+    }
+
+    pub(crate) fn take_cancelled(&mut self, key: &str) -> bool {
+        self.cancelled_set.remove(key)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn cancelled_len(&self) -> usize {
+        self.cancelled_set.len()
+    }
+}
+
 /// Stateful MCP stdio server exposing BondSmith tools, resources, and prompts.
 pub struct McpServer {
     engine: ToolEngine,
     ctx: ToolContext,
     http: reqwest::blocking::Client,
     protocol_version: String,
-    initialized: AtomicBool,
+    initialized: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for McpServer {
@@ -68,8 +132,13 @@ impl McpServer {
             ctx,
             http,
             protocol_version: SUPPORTED_PROTOCOL_VERSIONS[0].to_owned(),
-            initialized: AtomicBool::new(false),
+            initialized: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -139,30 +208,43 @@ impl McpServer {
     /// Runs the newline-delimited JSON-RPC 2.0 loop over `reader` and `writer` until EOF,
     /// capping individual lines at [`MAX_MCP_LINE_BYTES`] (16 MiB) to prevent OOM.
     ///
-    /// `tools/call` executes on a dedicated FIFO worker thread so the stdio main loop immediately
-    /// responds to `ping` and honors `notifications/cancelled` (dropping responses for cancelled
-    /// `requestId`s) without blocking. Stdout remains 100% pure JSON-RPC.
-    pub fn serve_stdio<R: BufRead, W: Write>(
+    /// A scoped reader thread feeds incoming lines into a unified event channel alongside
+    /// responses from the dedicated FIFO `tools/call` worker thread, while the main thread
+    /// exclusively owns `writer`. This guarantees completed `tools/call` responses are flushed
+    /// immediately without waiting for the next stdin line or EOF, while `ping` and
+    /// `notifications/cancelled` are handled without blocking. Stdout remains 100% pure JSON-RPC.
+    pub fn serve_stdio<R: BufRead + Send, W: Write>(
         &mut self,
         mut reader: R,
         mut writer: W,
     ) -> std::io::Result<()> {
+        enum StdioEvent {
+            Line { buf: Vec<u8>, oversized: bool },
+            ReadError(std::io::Error),
+            Eof,
+            WorkerReply { cancel_key: String, reply: String },
+        }
+
+        let initialized = Arc::clone(&self.initialized);
         let server = Mutex::new(self);
-        let cancelled_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let cancel_tracker: Arc<Mutex<CancellationTracker>> =
+            Arc::new(Mutex::new(CancellationTracker::default()));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
-        let (resp_tx, resp_rx) = mpsc::channel::<(String, String)>();
+        let (event_tx, event_rx) = mpsc::channel::<StdioEvent>();
+        let reader_tx = event_tx.clone();
+        let worker_tx = event_tx;
 
         let loop_res: std::io::Result<()> = std::thread::scope(|scope| {
             let worker_server = &server;
-            let worker_cancelled = Arc::clone(&cancelled_ids);
+            let worker_tracker = Arc::clone(&cancel_tracker);
             let worker_in_flight = Arc::clone(&in_flight);
             scope.spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     let cancel_key = request_id_key(&job.id);
-                    let already_cancelled = worker_cancelled
+                    let already_cancelled = worker_tracker
                         .lock()
-                        .map(|mut s| s.remove(&cancel_key))
+                        .map(|mut t| t.take_cancelled(&cancel_key))
                         .unwrap_or(false);
                     if !already_cancelled {
                         let reply = {
@@ -171,121 +253,167 @@ impl McpServer {
                                 .expect("McpServer mutex poisoned");
                             guard.dispatch_request(job.id, &job.method, &job.params)
                         };
-                        let cancelled_during = worker_cancelled
+                        let cancelled_during = worker_tracker
                             .lock()
-                            .map(|mut s| s.remove(&cancel_key))
+                            .map(|mut t| t.take_cancelled(&cancel_key))
                             .unwrap_or(false);
                         if !cancelled_during {
-                            let _ = resp_tx.send((cancel_key, reply.to_string()));
+                            let _ = worker_tx.send(StdioEvent::WorkerReply {
+                                cancel_key: cancel_key.clone(),
+                                reply: reply.to_string(),
+                            });
                         }
+                    }
+                    if let Ok(mut t) = worker_tracker.lock() {
+                        t.finish_in_flight(&cancel_key);
                     }
                     worker_in_flight.fetch_sub(1, Ordering::Release);
                 }
             });
 
-            let mut buf: Vec<u8> = Vec::new();
-            let mut io_res: std::io::Result<()> = Ok(());
-            loop {
-                if let Err(err) = drain_ready_responses(&resp_rx, &cancelled_ids, &mut writer) {
-                    io_res = Err(err);
-                    break;
-                }
-                buf.clear();
-                let (n, oversized) = match read_bounded_line(&mut reader, &mut buf, MAX_MCP_LINE_BYTES) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        io_res = Err(err);
-                        break;
-                    }
-                };
-                if n == 0 && !oversized {
-                    break;
-                }
-                if oversized {
-                    let err_reply = json_rpc_error(
-                        Value::Null,
-                        -32600,
-                        format!(
-                            "Invalid Request: line exceeds maximum size of {} bytes",
-                            MAX_MCP_LINE_BYTES
-                        ),
-                    )
-                    .to_string();
-                    if let Err(err) = write_json_line(&mut writer, &err_reply) {
-                        io_res = Err(err);
-                        break;
-                    }
-                    continue;
-                }
-                let Ok(line) = std::str::from_utf8(&buf) else {
-                    let err_reply = json_rpc_error(
-                        Value::Null,
-                        -32700,
-                        "Parse error: invalid UTF-8 in JSON-RPC line".to_owned(),
-                    )
-                    .to_string();
-                    if let Err(err) = write_json_line(&mut writer, &err_reply) {
-                        io_res = Err(err);
-                        break;
-                    }
-                    continue;
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                match parse_json_rpc_line(trimmed) {
-                    ParsedLine::ImmediateError(err_val) => {
-                        if let Err(err) = write_json_line(&mut writer, &err_val.to_string()) {
-                            io_res = Err(err);
+            scope.spawn(move || {
+                loop {
+                    let mut buf: Vec<u8> = Vec::new();
+                    match read_bounded_line(&mut reader, &mut buf, MAX_MCP_LINE_BYTES) {
+                        Ok((0, false)) => {
+                            let _ = reader_tx.send(StdioEvent::Eof);
+                            break;
+                        }
+                        Ok((_, oversized)) => {
+                            if reader_tx
+                                .send(StdioEvent::Line { buf, oversized })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = reader_tx.send(StdioEvent::ReadError(err));
                             break;
                         }
                     }
-                    ParsedLine::Notification { method, params } => {
-                        handle_notification(&method, &params, &server, &cancelled_ids);
+                }
+            });
+
+            let mut job_tx = Some(job_tx);
+            let mut io_res: std::io::Result<()> = Ok(());
+
+            while let Ok(ev) = event_rx.recv() {
+                match ev {
+                    StdioEvent::WorkerReply { cancel_key, reply } => {
+                        let cancelled = cancel_tracker
+                            .lock()
+                            .map(|mut t| t.take_cancelled(&cancel_key))
+                            .unwrap_or(false);
+                        if !cancelled
+                            && io_res.is_ok()
+                            && let Err(err) = write_json_line(&mut writer, &reply)
+                        {
+                            io_res = Err(err);
+                            job_tx.take();
+                        }
                     }
-                    ParsedLine::Request { id, method, params } => {
-                        if method == "ping" {
-                            let reply = json_rpc_ok(id, json!({})).to_string();
-                            if let Err(err) = write_json_line(&mut writer, &reply) {
+                    StdioEvent::Eof => {
+                        job_tx.take();
+                    }
+                    StdioEvent::ReadError(err) => {
+                        if io_res.is_ok() {
+                            io_res = Err(err);
+                        }
+                        job_tx.take();
+                    }
+                    StdioEvent::Line { buf, oversized } => {
+                        if io_res.is_err() {
+                            continue;
+                        }
+                        if oversized {
+                            let err_reply = json_rpc_error(
+                                Value::Null,
+                                -32600,
+                                format!(
+                                    "Invalid Request: line exceeds maximum size of {} bytes",
+                                    MAX_MCP_LINE_BYTES
+                                ),
+                            )
+                            .to_string();
+                            if let Err(err) = write_json_line(&mut writer, &err_reply) {
                                 io_res = Err(err);
-                                break;
+                                job_tx.take();
                             }
-                        } else if method == "tools/call" || in_flight.load(Ordering::Acquire) > 0 {
-                            in_flight.fetch_add(1, Ordering::AcqRel);
-                            let _ = job_tx.send(WorkerJob { id, method, params });
-                        } else {
-                            if let Err(err) =
-                                drain_ready_responses(&resp_rx, &cancelled_ids, &mut writer)
-                            {
+                            continue;
+                        }
+                        let Ok(line) = std::str::from_utf8(&buf) else {
+                            let err_reply = json_rpc_error(
+                                Value::Null,
+                                -32700,
+                                "Parse error: invalid UTF-8 in JSON-RPC line".to_owned(),
+                            )
+                            .to_string();
+                            if let Err(err) = write_json_line(&mut writer, &err_reply) {
                                 io_res = Err(err);
-                                break;
+                                job_tx.take();
                             }
-                            let reply = {
-                                let mut guard =
-                                    server.lock().expect("McpServer mutex poisoned");
-                                guard.dispatch_request(id, &method, &params)
-                            };
-                            if let Err(err) = write_json_line(&mut writer, &reply.to_string()) {
-                                io_res = Err(err);
-                                break;
+                            continue;
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+
+                        match parse_json_rpc_line(trimmed) {
+                            ParsedLine::ImmediateError(err_val) => {
+                                if let Err(err) =
+                                    write_json_line(&mut writer, &err_val.to_string())
+                                {
+                                    io_res = Err(err);
+                                    job_tx.take();
+                                }
+                            }
+                            ParsedLine::Notification { method, params } => {
+                                handle_notification(
+                                    &method,
+                                    &params,
+                                    &initialized,
+                                    &cancel_tracker,
+                                );
+                            }
+                            ParsedLine::Request { id, method, params } => {
+                                if method == "ping" {
+                                    let reply = json_rpc_ok(id, json!({})).to_string();
+                                    if let Err(err) = write_json_line(&mut writer, &reply) {
+                                        io_res = Err(err);
+                                        job_tx.take();
+                                    }
+                                } else if method == "tools/call"
+                                    || in_flight.load(Ordering::Acquire) > 0
+                                {
+                                    if let Some(ref tx) = job_tx {
+                                        let key = request_id_key(&id);
+                                        if let Ok(mut t) = cancel_tracker.lock() {
+                                            t.mark_in_flight(key);
+                                        }
+                                        in_flight.fetch_add(1, Ordering::AcqRel);
+                                        let _ = tx.send(WorkerJob { id, method, params });
+                                    }
+                                } else {
+                                    let reply = {
+                                        let mut guard =
+                                            server.lock().expect("McpServer mutex poisoned");
+                                        guard.dispatch_request(id, &method, &params)
+                                    };
+                                    if let Err(err) =
+                                        write_json_line(&mut writer, &reply.to_string())
+                                    {
+                                        io_res = Err(err);
+                                        job_tx.take();
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            drop(job_tx);
-            while let Ok((cancel_key, reply)) = resp_rx.recv() {
-                let cancelled = cancelled_ids
-                    .lock()
-                    .map(|mut s| s.remove(&cancel_key))
-                    .unwrap_or(false);
-                if !cancelled && io_res.is_ok() {
-                    io_res = write_json_line(&mut writer, &reply);
-                }
-            }
             io_res
         });
 
@@ -300,9 +428,11 @@ impl McpServer {
         mut reader: R,
         writer: W,
     ) -> std::io::Result<()> {
+        let initialized = Arc::clone(&self.initialized);
         let server = Mutex::new(self);
         let writer = Mutex::new(writer);
-        let cancelled_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let cancel_tracker: Arc<Mutex<CancellationTracker>> =
+            Arc::new(Mutex::new(CancellationTracker::default()));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let worker_io_err: Mutex<Option<std::io::Error>> = Mutex::new(None);
         let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
@@ -310,16 +440,16 @@ impl McpServer {
         let main_res: std::io::Result<()> = std::thread::scope(|scope| {
             let worker_server = &server;
             let worker_writer = &writer;
-            let worker_cancelled = Arc::clone(&cancelled_ids);
+            let worker_tracker = Arc::clone(&cancel_tracker);
             let worker_in_flight = Arc::clone(&in_flight);
             let worker_err_slot = &worker_io_err;
 
             scope.spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     let cancel_key = request_id_key(&job.id);
-                    let already_cancelled = worker_cancelled
+                    let already_cancelled = worker_tracker
                         .lock()
-                        .map(|mut s| s.remove(&cancel_key))
+                        .map(|mut t| t.take_cancelled(&cancel_key))
                         .unwrap_or(false);
                     if !already_cancelled {
                         let reply = {
@@ -328,9 +458,9 @@ impl McpServer {
                                 .expect("McpServer mutex poisoned");
                             guard.dispatch_request(job.id, &job.method, &job.params)
                         };
-                        let cancelled_during = worker_cancelled
+                        let cancelled_during = worker_tracker
                             .lock()
-                            .map(|mut s| s.remove(&cancel_key))
+                            .map(|mut t| t.take_cancelled(&cancel_key))
                             .unwrap_or(false);
                         if !cancelled_during {
                             let mut w = worker_writer.lock().expect("writer mutex poisoned");
@@ -341,6 +471,9 @@ impl McpServer {
                                 *slot = Some(err);
                             }
                         }
+                    }
+                    if let Ok(mut t) = worker_tracker.lock() {
+                        t.finish_in_flight(&cancel_key);
                     }
                     worker_in_flight.fetch_sub(1, Ordering::Release);
                 }
@@ -406,7 +539,7 @@ impl McpServer {
                         }
                     }
                     ParsedLine::Notification { method, params } => {
-                        handle_notification(&method, &params, &server, &cancelled_ids);
+                        handle_notification(&method, &params, &initialized, &cancel_tracker);
                     }
                     ParsedLine::Request { id, method, params } => {
                         if method == "ping" {
@@ -417,6 +550,10 @@ impl McpServer {
                                 break;
                             }
                         } else if method == "tools/call" || in_flight.load(Ordering::Acquire) > 0 {
+                            let key = request_id_key(&id);
+                            if let Ok(mut t) = cancel_tracker.lock() {
+                                t.mark_in_flight(key);
+                            }
                             in_flight.fetch_add(1, Ordering::AcqRel);
                             let _ = job_tx.send(WorkerJob { id, method, params });
                         } else {
@@ -1025,22 +1162,20 @@ fn request_id_key(id: &Value) -> String {
 fn handle_notification(
     method: &str,
     params: &Value,
-    server: &Mutex<&mut McpServer>,
-    cancelled_ids: &Arc<Mutex<HashSet<String>>>,
+    initialized: &Arc<AtomicBool>,
+    cancel_tracker: &Arc<Mutex<CancellationTracker>>,
 ) {
     match method {
         "notifications/initialized" => {
-            if let Ok(guard) = server.try_lock() {
-                guard.initialized.store(true, Ordering::Release);
-            }
+            initialized.store(true, Ordering::Release);
         }
         "notifications/cancelled" => {
             if let Some(req_id) = params
                 .get("requestId")
                 .filter(|v| v.is_string() || v.is_number())
-                && let Ok(mut set) = cancelled_ids.lock()
+                && let Ok(mut tracker) = cancel_tracker.lock()
             {
-                set.insert(request_id_key(req_id));
+                tracker.record_cancel(request_id_key(req_id));
             }
         }
         _ => {}
@@ -1051,57 +1186,6 @@ fn write_json_line<W: Write>(writer: &mut W, line: &str) -> std::io::Result<()> 
     writer.write_all(line.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()
-}
-
-fn drain_ready_responses<W: Write>(
-    resp_rx: &mpsc::Receiver<(String, String)>,
-    cancelled_ids: &Arc<Mutex<HashSet<String>>>,
-    writer: &mut W,
-) -> std::io::Result<()> {
-    while let Ok((cancel_key, reply)) = resp_rx.try_recv() {
-        let cancelled = cancelled_ids
-            .lock()
-            .map(|mut s| s.remove(&cancel_key))
-            .unwrap_or(false);
-        if !cancelled {
-            write_json_line(writer, &reply)?;
-        }
-    }
-    Ok(())
-}
-
-fn redact_active_study_host_paths(study: &mut Value) {
-    fn to_basename(raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        trimmed
-            .rsplit(['/', '\\'])
-            .find(|s| !s.is_empty())
-            .unwrap_or("redacted")
-            .to_owned()
-    }
-
-    if let Some(obj) = study.as_object_mut() {
-        if let Some(dp) = obj.get("document_path").and_then(Value::as_str) {
-            let basename = to_basename(dp);
-            obj.insert(
-                "document_path".to_owned(),
-                if basename.is_empty() {
-                    Value::Null
-                } else {
-                    Value::String(basename)
-                },
-            );
-        }
-        if let Some(nmr) = obj.get_mut("nmr_experiment").and_then(Value::as_object_mut)
-            && let Some(folder) = nmr.get("folder").and_then(Value::as_str)
-        {
-            let basename = to_basename(folder);
-            nmr.insert("folder".to_owned(), Value::String(basename));
-        }
-    }
 }
 
 fn json_rpc_ok(id: Value, result: Value) -> Value {
@@ -1121,4 +1205,201 @@ fn json_rpc_error(id: Value, code: i64, message: String) -> Value {
             "message": message
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{ExportFormat, ExportedFigure, FigureExporter};
+    use chem_model::{AtomId, JournalStyle, SceneAtom};
+    use std::io::BufReader;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    #[test]
+    fn bh5_p0_2_cancellation_tracker_bounds_size_length_and_ignores_non_inflight() {
+        let mut tracker = CancellationTracker::default();
+
+        // 1. Non-in-flight IDs must be ignored so floods cannot grow memory.
+        for i in 0..5_000 {
+            assert!(!tracker.record_cancel(format!("\"ghost_{i}\"")));
+        }
+        assert_eq!(tracker.cancelled_len(), 0);
+
+        // 2. Oversized IDs (> MAX_CANCELLED_ID_BYTES) must be ignored.
+        let huge = format!("\"{}\"", "x".repeat(MAX_CANCELLED_ID_BYTES + 32));
+        tracker.mark_in_flight(huge.clone());
+        assert!(!tracker.record_cancel(huge));
+        assert_eq!(tracker.cancelled_len(), 0);
+
+        // 3. In-flight cancellations are capped at MAX_CANCELLED_IDS with FIFO eviction.
+        for i in 0..(MAX_CANCELLED_IDS + 25) {
+            let key = format!("\"req_{i}\"");
+            tracker.mark_in_flight(key.clone());
+            assert!(tracker.record_cancel(key));
+        }
+        assert_eq!(tracker.cancelled_len(), MAX_CANCELLED_IDS);
+        assert!(
+            !tracker.take_cancelled("\"req_0\""),
+            "oldest entry must be FIFO-evicted once cap is exceeded"
+        );
+        let newest = format!("\"req_{}\"", MAX_CANCELLED_IDS + 24);
+        assert!(
+            tracker.take_cancelled(&newest),
+            "newest in-flight cancellation must be retained"
+        );
+        tracker.finish_in_flight(&newest);
+    }
+
+    #[test]
+    fn bh5_p1_4_serve_stdio_flushes_tools_call_reply_without_waiting_for_next_line_or_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let reader = BufReader::new(stream.try_clone().expect("clone"));
+            let writer = stream;
+            let mut server = McpServer::new(ToolContext::new());
+            server.serve_stdio(reader, writer).expect("serve_stdio");
+        });
+
+        let mut client_write = TcpStream::connect(addr).expect("connect");
+        let client_read_stream = client_write.try_clone().expect("clone client");
+        client_read_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut client_read = BufReader::new(client_read_stream);
+
+        // Send a single tools/call and intentionally keep the write half OPEN (no 2nd line, no EOF).
+        writeln!(
+            client_write,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": { "name": "lookup_reagent", "arguments": { "query": "HATU" } }
+            })
+        )
+        .unwrap();
+        client_write.flush().unwrap();
+
+        let mut reply_line = String::new();
+        let n = client_read
+            .read_line(&mut reply_line)
+            .expect("serve_stdio must flush tools/call response immediately without deadlock");
+        assert!(n > 0);
+        let reply: Value = serde_json::from_str(reply_line.trim()).expect("valid JSON-RPC");
+        assert_eq!(reply["id"], 77);
+        assert!(reply.get("result").is_some(), "expected result: {reply}");
+
+        let _ = client_write.shutdown(Shutdown::Write);
+        server_thread.join().expect("server exits cleanly on EOF");
+    }
+
+    #[test]
+    fn bh5_p2_4_notifications_initialized_sets_flag_while_worker_holds_server_lock() {
+        struct BlockingExporter {
+            started: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl FigureExporter for BlockingExporter {
+            fn export(
+                &self,
+                _scene: &SceneGraph,
+                _style: &JournalStyle,
+                format: ExportFormat,
+            ) -> Result<ExportedFigure, AiError> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Ok(ExportedFigure {
+                    format,
+                    bytes: b"<svg/>".to_vec(),
+                    width_pt: 10.0,
+                    height_pt: 10.0,
+                })
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let exporter = Arc::new(BlockingExporter {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let mut g = SceneGraph::new("acs_journal_14_4pt");
+        g.atoms.push(SceneAtom::new(AtomId(1), "C", 0.0, 0.0));
+        let ctx = ToolContext::new().with_scene(g).with_exporter(exporter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let reader = BufReader::new(stream.try_clone().expect("clone"));
+            let writer = stream;
+            let mut server = McpServer::new(ctx);
+            server.serve_stdio(reader, writer).expect("serve_stdio");
+            server.is_initialized()
+        });
+
+        let mut client_write = TcpStream::connect(addr).expect("connect");
+        let client_read_stream = client_write.try_clone().expect("clone client");
+        client_read_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut client_read = BufReader::new(client_read_stream);
+
+        // Start slow tools/call so the worker holds `server.lock()`.
+        writeln!(
+            client_write,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "export_publication_figure", "arguments": { "format": "svg" } }
+            })
+        )
+        .unwrap();
+        client_write.flush().unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker must hold server lock");
+
+        // Send notifications/initialized WHILE worker holds server lock, then barrier ping.
+        writeln!(
+            client_write,
+            "{}",
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} })
+        )
+        .unwrap();
+        writeln!(
+            client_write,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })
+        )
+        .unwrap();
+        client_write.flush().unwrap();
+
+        let mut ping_line = String::new();
+        client_read.read_line(&mut ping_line).expect("read ping");
+        assert_eq!(serde_json::from_str::<Value>(ping_line.trim()).unwrap()["id"], 2);
+
+        let _ = release_tx.send(());
+        let _ = client_write.shutdown(Shutdown::Write);
+
+        let was_initialized = server_thread.join().expect("server thread join");
+        assert!(
+            was_initialized,
+            "notifications/initialized must never be dropped when worker holds server mutex"
+        );
+    }
 }

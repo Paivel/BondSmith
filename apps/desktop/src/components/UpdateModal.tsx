@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import {
   appCheckUpdate,
   appDownloadAndOpenUpdate,
@@ -69,6 +70,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, current
   const [downloading, setDownloading] = useState(false);
   const [autoCheck, setAutoCheck] = useState<boolean>(readAutoCheckUpdates);
   const [result, setResult] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, dialogRef);
 
   useEffect(() => {
     if (!open) return;
@@ -132,7 +135,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, current
 
   return (
     <div className="palette-backdrop update-backdrop" onClick={onClose}>
-      <div className="update-dialog" role="dialog" aria-label="Software Update" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} className="update-dialog" role="dialog" aria-modal="true" aria-label="Software Update" onClick={(e) => e.stopPropagation()}>
         <header className="update-head">
           <strong>Software Update</strong>
           <button type="button" className="chrome-icon-btn" onClick={onClose} aria-label="Close" title="Close (Esc)">

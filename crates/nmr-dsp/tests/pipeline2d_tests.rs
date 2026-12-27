@@ -1490,3 +1490,81 @@ fn red04_burg_lp_survives_subnormal_and_huge_columns_and_canonical_zero_cache_ke
     assert_eq!(pipe.cached_entries(), 1);
     assert_eq!(pipe.cache_hits(), 1);
 }
+
+#[test]
+fn bh3_p1_1_from_bruker2d_baseopt_already_shifted_avoids_double_shift() {
+    use spectra_io::bruker2d::{
+        Bruker2D, Experiment2DType, FnMode2D, IndirectAcquisitionParams, Ser2D,
+    };
+    use spectra_io::{AcquisitionParams, ParamSet};
+
+    let acqus_raw = ParamSet::parse(
+        "##$TD= 512\n##$DTYPA= 0\n##$BYTORDA= 0\n##$NC= 0\n##$SW= 12.0\n##$SW_h= 6000.0\n\
+         ##$SFO1= 500.132\n##$BF1= 500.130\n##$O1= 2000.0\n##$DIGMOD= 3\n##$GRPDLY= 67.984\n\
+         ##$NUC1= <1H>\n##$PULPROG= <hsqcetgp>\n##END=\n",
+    );
+    let acqus = AcquisitionParams::from_params(&acqus_raw).expect("acqus");
+    let acqu2s_raw = ParamSet::parse(
+        "##$TD= 4\n##$SW= 160.0\n##$SW_h= 20000.0\n##$SFO1= 125.77\n##$BF1= 125.76\n\
+         ##$NUC1= <13C>\n##$FnMODE= 5\n##END=\n",
+    );
+    let acqu2s = IndirectAcquisitionParams::from_params(&acqu2s_raw).expect("acqu2s");
+
+    let build_exp = |row0: Vec<Complex64>| {
+        let cols = row0.len();
+        let mut data = Vec::with_capacity(4 * cols);
+        for _ in 0..4 {
+            data.extend_from_slice(&row0);
+        }
+        Bruker2D {
+            dir: std::path::PathBuf::new(),
+            acqus: acqus.clone(),
+            acqus_raw: acqus_raw.clone(),
+            acqu2s: acqu2s.clone(),
+            acqu2s_raw: acqu2s_raw.clone(),
+            fn_mode: FnMode2D::StatesTppi,
+            experiment_type: Experiment2DType::HSQC,
+            ser: Some(Ser2D {
+                rows_f1: 4,
+                cols_f2: cols,
+                declared_rows_f1: 4,
+                data,
+            }),
+            processed: None,
+            processed_2ri: None,
+            processed_2ir: None,
+            processed_2ii: None,
+            procs: None,
+            proc2s: None,
+            procno: None,
+            warnings: Vec::new(),
+            fn_type: None,
+            nus_schedule: None,
+            nus_amount_pct: None,
+            in0_s: None,
+            initial_delay_half_dwell: false,
+        }
+    };
+
+    // Already-shifted baseopt (DIGMOD == 3): impulse peak at index 0 -> effective_grpdly == 0.0.
+    let mut shifted_row = vec![Complex64::new(0.0, 0.0); 256];
+    for (k, z) in shifted_row.iter_mut().enumerate() {
+        *z = Complex64::new((-0.05 * k as f64).exp(), 0.0);
+    }
+    let exp_shifted = build_exp(shifted_row);
+    let (_, recipe_shifted) =
+        RawMatrix2D::from_bruker2d(&exp_shifted).expect("from_bruker2d shifted baseopt");
+    assert_eq!(recipe_shifted.group_delay_f2, 0.0);
+    assert_eq!(recipe_shifted.f2_ph0_deg, 0.0);
+
+    // Unshifted DIGMOD == 3: impulse peak at index 68 -> retains GRPDLY = 67.984.
+    let mut unshifted_row = vec![Complex64::new(1e-4, 0.0); 256];
+    for (idx, z) in unshifted_row.iter_mut().skip(68).enumerate() {
+        *z = Complex64::new((-0.05 * idx as f64).exp(), 0.0);
+    }
+    let exp_unshifted = build_exp(unshifted_row);
+    let (_, recipe_unshifted) =
+        RawMatrix2D::from_bruker2d(&exp_unshifted).expect("from_bruker2d unshifted baseopt");
+    assert!((recipe_unshifted.group_delay_f2 - 67.984).abs() < 1e-12);
+    assert!((recipe_unshifted.f2_ph0_deg - (-180.0 * 67.984)).abs() < 1e-9);
+}

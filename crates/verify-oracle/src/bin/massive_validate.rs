@@ -1,3 +1,7 @@
+// Fail-closed float tolerance checks intentionally negate partial-order comparisons (`!(err < tol)`)
+// so `NaN` is always treated as a failure rather than silently passing.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
 //! Massive Public Diverse Validation Runner for BondSmith (`verify-oracle --bin massive_validate`).
 //!
 //! Validates:
@@ -56,7 +60,20 @@ fn rel_err(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-300)
 }
 
+fn update_max_err(max: &mut f64, err: f64) {
+    if err.is_nan() || err > *max {
+        *max = err;
+    }
+}
+
+fn cip_maps_equal(got: &BTreeMap<u32, String>, want: &BTreeMap<u32, String>) -> bool {
+    got == want
+}
+
 fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return f64::NAN;
+    }
     let n = a.len() as f64;
     let ma = a.iter().sum::<f64>() / n;
     let mb = b.iter().sum::<f64>() / n;
@@ -71,7 +88,11 @@ fn pearson_r(a: &[f64], b: &[f64]) -> f64 {
         db += yb * yb;
     }
     let denom = da.sqrt() * db.sqrt();
-    if denom == 0.0 { 0.0 } else { num / denom }
+    if denom == 0.0 || !denom.is_finite() {
+        f64::NAN
+    } else {
+        num / denom
+    }
 }
 
 fn strip_charge_suffix(formula: &str, net_charge: i32) -> String {
@@ -435,10 +456,10 @@ fn validate_pubchem(cache_root: &Path) -> PubChemSummary {
             .and_then(Value::as_f64)
             .unwrap_or_else(|| f(&m["rdkit_exact_mass"]));
         let em_err = (props.monoisotopic_mass - ref_exact).abs();
-        max_exact = max_exact.max(em_err);
+        update_max_err(&mut max_exact, em_err);
         exact_errors_sample.push(em_err);
         total_assertions += 1;
-        if em_err >= 1e-6 {
+        if !(em_err < 1e-6) {
             record_fail(format!("exact_mass err={em_err:.3e} Da (got={:.8} want={ref_exact:.8})", props.monoisotopic_mass));
         }
 
@@ -446,9 +467,9 @@ fn validate_pubchem(cache_root: &Path) -> PubChemSummary {
         let electron_mass = 0.000_548_579_909_044_1_f64;
         let got_avg_charged = props.average_mw - f64::from(net_charge) * electron_mass;
         let mw_err = (got_avg_charged - f(&m["rdkit_avg_mw"])).abs();
-        max_mw = max_mw.max(mw_err);
+        update_max_err(&mut max_mw, mw_err);
         total_assertions += 1;
-        if mw_err >= 0.05 {
+        if !(mw_err < 0.05) {
             record_fail(format!(
                 "avg_mw err={mw_err:.4} Da (got={got_avg_charged:.5} want={:.5})",
                 f(&m["rdkit_avg_mw"])
@@ -460,9 +481,11 @@ fn validate_pubchem(cache_root: &Path) -> PubChemSummary {
             let e_mh = (got_a.m_plus_h - f(&m["adduct_mh_plus"])).abs();
             let e_mna = (got_a.m_plus_na - f(&m["adduct_mna_plus"])).abs();
             let e_mmh = (got_a.m_minus_h - f(&m["adduct_m_minus_h"])).abs();
-            max_adduct = max_adduct.max(e_mh).max(e_mna).max(e_mmh);
+            update_max_err(&mut max_adduct, e_mh);
+            update_max_err(&mut max_adduct, e_mna);
+            update_max_err(&mut max_adduct, e_mmh);
             total_assertions += 3;
-            if e_mh >= 1e-6 || e_mna >= 1e-6 || e_mmh >= 1e-6 {
+            if !(e_mh < 1e-6) || !(e_mna < 1e-6) || !(e_mmh < 1e-6) {
                 record_fail(format!("adduct err mh={e_mh:.2e} mna={e_mna:.2e} m-h={e_mmh:.2e}"));
             }
         }
@@ -496,42 +519,55 @@ fn validate_pubchem(cache_root: &Path) -> PubChemSummary {
             }
         }
 
-        // 6. CIP atom & bond labels
+        // 6. CIP atom & bond labels (exact BTreeMap equality rejects spurious extra labels)
         let got_cip_atoms: BTreeMap<u32, String> = props
             .cip
             .iter()
             .filter(|c| c.kind == StereoKind::Atom)
             .map(|c| (c.index, String::from(c.label.clone())))
             .collect();
-        for ca in m["cip_atom_labels"].as_array().unwrap() {
-            let idx = ca["idx"].as_u64().unwrap() as u32;
-            let want = ca["label"].as_str().unwrap();
-            total_assertions += 1;
-            cip_atoms_verified += 1;
-            if got_cip_atoms.get(&idx).map(String::as_str) != Some(want) {
-                record_fail(format!(
-                    "CIP atom[{idx}] got={:?} want={want}",
-                    got_cip_atoms.get(&idx)
-                ));
-            }
+        let want_cip_atoms: BTreeMap<u32, String> = m["cip_atom_labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ca| {
+                (
+                    ca["idx"].as_u64().unwrap() as u32,
+                    ca["label"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        cip_atoms_verified += want_cip_atoms.len();
+        total_assertions += 1 + want_cip_atoms.len();
+        if !cip_maps_equal(&got_cip_atoms, &want_cip_atoms) {
+            record_fail(format!(
+                "CIP atom mismatch got={got_cip_atoms:?} want={want_cip_atoms:?}"
+            ));
         }
+
         let got_cip_bonds: BTreeMap<u32, String> = props
             .cip
             .iter()
             .filter(|c| c.kind == StereoKind::Bond)
             .map(|c| (c.index, String::from(c.label.clone())))
             .collect();
-        for cb in m["cip_bond_labels"].as_array().unwrap() {
-            let idx = cb["idx"].as_u64().unwrap() as u32;
-            let want = cb["label"].as_str().unwrap();
-            total_assertions += 1;
-            cip_bonds_verified += 1;
-            if got_cip_bonds.get(&idx).map(String::as_str) != Some(want) {
-                record_fail(format!(
-                    "CIP bond[{idx}] got={:?} want={want}",
-                    got_cip_bonds.get(&idx)
-                ));
-            }
+        let want_cip_bonds: BTreeMap<u32, String> = m["cip_bond_labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cb| {
+                (
+                    cb["idx"].as_u64().unwrap() as u32,
+                    cb["label"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        cip_bonds_verified += want_cip_bonds.len();
+        total_assertions += 1 + want_cip_bonds.len();
+        if !cip_maps_equal(&got_cip_bonds, &want_cip_bonds) {
+            record_fail(format!(
+                "CIP bond mismatch got={got_cip_bonds:?} want={want_cip_bonds:?}"
+            ));
         }
 
         // 7. 2D CoordGen layout finite & atom/bond count parity
@@ -665,14 +701,14 @@ fn validate_bmrb(cache_root: &Path) -> BmrbSummary {
         let rdf_l2_err = rel_err(l2_complex(&rdf), f(&ng["rdf_l2"]));
         let p1r = &exp.processed.as_ref().unwrap().real;
         let p1r_l2_err = rel_err(l2_real(p1r), f(&ng["p1r_l2"]));
-        max_fid_l2 = max_fid_l2.max(fid_l2_err);
-        max_rdf_l2 = max_rdf_l2.max(rdf_l2_err);
+        update_max_err(&mut max_fid_l2, fid_l2_err);
+        update_max_err(&mut max_rdf_l2, rdf_l2_err);
         total_assertions += 4;
-        if fid_l2_err >= 1e-12 {
+        if !(fid_l2_err < 1e-12) {
             failed_assertions += 1;
             reasons.push(format!("fid_l2_rel_err={fid_l2_err:.2e} >= 1e-12"));
         }
-        if rdf.len() != ng["rdf_len"].as_u64().unwrap() as usize || rdf_l2_err >= 1e-12 {
+        if rdf.len() != ng["rdf_len"].as_u64().unwrap() as usize || !(rdf_l2_err < 1e-12) {
             failed_assertions += 1;
             reasons.push(format!(
                 "rdf mismatch len={} (want {}), l2_err={rdf_l2_err:.2e}",
@@ -680,7 +716,7 @@ fn validate_bmrb(cache_root: &Path) -> BmrbSummary {
                 ng["rdf_len"]
             ));
         }
-        if p1r_l2_err >= 1e-12 {
+        if !(p1r_l2_err < 1e-12) {
             failed_assertions += 1;
             reasons.push(format!("p1r_l2_rel_err={p1r_l2_err:.2e} >= 1e-12"));
         }
@@ -689,10 +725,11 @@ fn validate_bmrb(cache_root: &Path) -> BmrbSummary {
         let pr = exp.procs().unwrap();
         let e0 = (pr.ppm_at(0.0) - f(&ng["procs_first_ppm"])).abs();
         let e1 = (pr.ppm_at((pr.si - 1) as f64) - f(&ng["procs_last_ppm"])).abs();
-        let ppm_err = e0.max(e1);
-        max_ppm = max_ppm.max(ppm_err);
+        let mut ppm_err = e0;
+        update_max_err(&mut ppm_err, e1);
+        update_max_err(&mut max_ppm, ppm_err);
         total_assertions += 2;
-        if ppm_err >= 1e-12 {
+        if !(ppm_err < 1e-12) {
             failed_assertions += 1;
             reasons.push(format!("ppm_err={ppm_err:.2e} >= 1e-12"));
         }
@@ -700,13 +737,16 @@ fn validate_bmrb(cache_root: &Path) -> BmrbSummary {
         // 4. Mode-B TopSpin 1r Pearson r
         let recipe = DspRecipe1D::topspin_mode_b(&exp);
         let proc = pipe.process_bruker(&exp, &recipe).expect("process_bruker mode B");
-        let n = proc.real.len().min(p1r.len());
-        let r = pearson_r(&proc.real[..n], &p1r[..n]);
+        let r = if proc.real.len() == p1r.len() && !proc.real.is_empty() {
+            pearson_r(&proc.real, p1r)
+        } else {
+            f64::NAN
+        };
         let bc_mod = fx["bc_mod"].as_i64().unwrap_or(0);
         if bc_mod == 0 {
             bc0_rs.push(r);
             total_assertions += 1;
-            if r < 0.999 {
+            if !(r >= 0.999) {
                 failed_assertions += 1;
                 reasons.push(format!("BC_mod=0 TopSpin 1r Pearson r={r:.7} < 0.999"));
             }
@@ -872,7 +912,7 @@ fn validate_v6_500(cache_root: &Path) -> V6StressSummary {
                 ph0_errs.push(e0);
                 ph1_errs.push(e1);
                 total_assertions += 2;
-                if e0 >= f(&gt["tol_ph0_deg"]) || e1 >= f(&gt["tol_ph1_deg"]) {
+                if !(e0 < f(&gt["tol_ph0_deg"])) || !(e1 < f(&gt["tol_ph1_deg"])) {
                     fail(format!(
                         "e0={e0:.3}° (tol {}), e1={e1:.3}° (tol {})",
                         f(&gt["tol_ph0_deg"]),
@@ -884,7 +924,7 @@ fn validate_v6_500(cache_root: &Path) -> V6StressSummary {
                 let dec = analyze_digital_filter_raw(digmod, grpdly, digmod == 0, &fid);
                 total_assertions += 2;
                 if dec.baseopt_already_shifted != gt["expected_baseopt_already_shifted"].as_bool().unwrap()
-                    || (dec.effective_grpdly - f(&gt["expected_effective_grpdly"])).abs() >= 1e-12
+                    || !((dec.effective_grpdly - f(&gt["expected_effective_grpdly"])).abs() < 1e-12)
                 {
                     fail(format!(
                         "baseopt guard mismatch: shifted={} eff_grpdly={}",
@@ -899,10 +939,12 @@ fn validate_v6_500(cache_root: &Path) -> V6StressSummary {
                     let target = f(pk_ppm);
                     let k_est = ((offset_ppm - target) / sw_ppm * si as f64).round() as usize;
                     let lo = k_est.saturating_sub(40);
-                    let hi = (k_est + 40).min(si - 1);
-                    let mx = real[lo..=hi].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let hi = (k_est + 40).min(real.len().saturating_sub(1));
+                    let slice = real.get(lo..=hi).unwrap_or(&[]);
+                    let slice_finite = !slice.is_empty() && slice.iter().all(|v| v.is_finite());
+                    let mx = slice.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     total_assertions += 1;
-                    if mx <= 50.0 {
+                    if !slice_finite || !(mx > 50.0) {
                         fail(format!("missing positive peak at {target} ppm (max={mx:.1})"));
                     }
                 }
@@ -915,7 +957,7 @@ fn validate_v6_500(cache_root: &Path) -> V6StressSummary {
                 ph0_errs.push(e0);
                 ph1_errs.push(e1);
                 total_assertions += 3;
-                if e0 >= f(&gt["tol_ph0_deg"]) || e1 >= f(&gt["tol_ph1_deg"]) {
+                if !(e0 < f(&gt["tol_ph0_deg"])) || !(e1 < f(&gt["tol_ph1_deg"])) {
                     fail(format!("hump/presat e0={e0:.3}° e1={e1:.3}°"));
                 }
                 if gt.get("expected_water_mask_halfwidth_ppm").is_some() && !ap.water_mask_applied {
@@ -937,14 +979,14 @@ fn validate_v6_500(cache_root: &Path) -> V6StressSummary {
                 if let Some(sr) = auto_reference_solvent(&real, offset_ppm, sw_hz, sfo1, nuc, solv, Some(temp_k)) {
                     let err = (sr.delta_ppm - f(&gt["expected_delta_shift_ppm"])).abs();
                     if nuc == "1H" {
-                        solv_1h_max = solv_1h_max.max(err);
+                        update_max_err(&mut solv_1h_max, err);
                     } else {
-                        solv_13c_max = solv_13c_max.max(err);
+                        update_max_err(&mut solv_13c_max, err);
                     }
-                    if err >= f(&gt["tol_ppm"]) {
+                    if !(err < f(&gt["tol_ppm"])) {
                         fail(format!("{solv} {nuc} ref err={err:.5} ppm"));
                     }
-                    if solv == "D2O" && (d2o_hod_ppm(temp_k) - f(&gt["expected_ref_ppm"])).abs() >= 1e-5 {
+                    if solv == "D2O" && !((d2o_hod_ppm(temp_k) - f(&gt["expected_ref_ppm"])).abs() < 1e-5) {
                         fail("D2O(T) mismatch".into());
                     }
                 } else {
@@ -957,14 +999,14 @@ fn validate_v6_500(cache_root: &Path) -> V6StressSummary {
                 let e0 = angle_diff_deg(ap.params.ph0_deg, f(&gt["expected_ph0_deg"])).abs();
                 let e1 = (ap.params.ph1_deg - f(&gt["expected_ph1_deg"])).abs();
                 // DEPT/APT sign-invariant: 180-deg flip still keeps pure absorption lineshapes
-                let e0_mod180 = e0.min((180.0 - e0).abs());
+                let e0_mod180 = if e0.is_nan() { f64::NAN } else { e0.min((180.0 - e0).abs()) };
                 ph0_errs.push(e0_mod180);
                 ph1_errs.push(e1);
                 total_assertions += 3;
                 if ap.method != AutoPhaseMethod::WingSymmetry {
                     fail(format!("expected WingSymmetry, got {:?}", ap.method));
                 }
-                if e0_mod180 >= f(&gt["tol_ph0_deg"]) || e1 >= f(&gt["tol_ph1_deg"]) {
+                if !(e0_mod180 < f(&gt["tol_ph0_deg"])) || !(e1 < f(&gt["tol_ph1_deg"])) {
                     fail(format!("DEPT/APT e0_mod180={e0_mod180:.3}° e1={e1:.3}°"));
                 }
             }
@@ -991,7 +1033,7 @@ fn validate_v6_500(cache_root: &Path) -> V6StressSummary {
                 if u32::from_le_bytes(frame[0..4].try_into().unwrap()) != NMR1_MAGIC {
                     fail("256K NMR1 magic invalid".into());
                 }
-                if ms >= f(&gt["max_drag_frame_ms"]) {
+                if !(ms < f(&gt["max_drag_frame_ms"])) {
                     fail(format!("256K drag-phase {ms:.3} ms >= 1.0 ms"));
                 }
             }
@@ -1131,5 +1173,36 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bh2_p1_8_cip_map_equality_rejects_spurious_extra_labels() {
+        let want: BTreeMap<u32, String> = [(1, "R".to_owned())].into_iter().collect();
+        let exact: BTreeMap<u32, String> = [(1, "R".to_owned())].into_iter().collect();
+        let extra: BTreeMap<u32, String> =
+            [(1, "R".to_owned()), (2, "S".to_owned())].into_iter().collect();
+        let missing: BTreeMap<u32, String> = BTreeMap::new();
+        assert!(cip_maps_equal(&exact, &want));
+        assert!(
+            !cip_maps_equal(&extra, &want),
+            "spurious extra CIP label must fail exact map equality"
+        );
+        assert!(!cip_maps_equal(&missing, &want));
+    }
+
+    #[test]
+    fn bh2_p1_5_massive_validate_nan_helpers_fail_closed() {
+        let mut max_err = 0.0_f64;
+        update_max_err(&mut max_err, f64::NAN);
+        assert!(max_err.is_nan());
+        update_max_err(&mut max_err, 1.0);
+        assert!(max_err.is_nan());
+        assert!(pearson_r(&[1.0, 2.0], &[1.0]).is_nan());
+        assert!(pearson_r(&[1.0, 1.0], &[1.0, 2.0]).is_nan());
     }
 }

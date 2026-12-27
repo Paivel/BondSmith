@@ -2085,6 +2085,57 @@
       mock.aiSelection = Array.isArray(a.selectionIds) ? a.selectionIds : [];
       return null;
     },
+    ai_launch_cli_login: (a) => {
+      const provider = String(a?.provider || 'claude_cli');
+      return {
+        provider,
+        launched: true,
+        already_signed_in: false,
+        auth_status: 'signed_out',
+        account_hint: null,
+        verification_url: 'https://example.org/bondsmith-mock-login',
+        command_hint: `${provider} login`,
+        message: `Opened browser sign-in flow for ${provider}`,
+      };
+    },
+    ai_compact_handoff: (a) => {
+      const req = a?.req || a || {};
+      const msgs = Array.isArray(req.messages) ? req.messages : [];
+      const keepRecent = Math.max(0, Math.min(12, Number(req.keep_recent_turns ?? 4)));
+      const split = Math.max(0, msgs.length - keepRecent);
+      const older = msgs.slice(0, split);
+      const recent = msgs.slice(split);
+      const fromProvider = String(req.from_provider || mock.aiSettings.active_provider || 'claude_cli');
+      const fromModel = String(req.from_model || fromProvider);
+      const toProvider = String(req.to_provider || fromProvider);
+      const toModel = String(req.to_model || toProvider);
+      const summaryLines = [
+        `**Chemistry Handoff Capsule** (\`${fromModel}\` → \`${toModel}\`)`,
+        ...(req.note ? [`_Handoff note:_ ${req.note}`] : []),
+        ...older.slice(-6).map((m) => `- ${m.role === 'user' ? 'User' : 'Assistant'}: ${String(m.content || '').slice(0, 140)}`),
+      ];
+      const summary_markdown = summaryLines.join('\n');
+      const compacted_messages = [
+        { role: 'user', content: `[BondSmith Chemistry Handoff Capsule]\n\n${summary_markdown}` },
+        { role: 'assistant', content: `Context handoff received (${toModel}). Ready to continue.` },
+        ...recent,
+      ];
+      const tokensBefore = msgs.reduce((acc, m) => acc + Math.ceil(String(m.content || '').length / 4), 0);
+      const tokensAfter = compacted_messages.reduce((acc, m) => acc + Math.ceil(String(m.content || '').length / 4), 0);
+      return {
+        summary_markdown,
+        compacted_messages,
+        compacted_turn_count: older.length,
+        preserved_recent_count: recent.length,
+        tokens_before: tokensBefore,
+        tokens_after: tokensAfter,
+        pinned_facts: [`Formula: ${activeCompound().formula || 'C9H8O4'}`],
+        from_provider: fromProvider,
+        from_model: fromModel,
+        to_provider: toProvider,
+        to_model: toModel,
+      };
+    },
 
     // ---- v0.4 Name/CAS Search, Templates, Quick Insert ---------------------
     chem_search_names: (a) => {
@@ -3628,6 +3679,13 @@
       return a?.folder === false
         ? 'tests/oracle/fixtures/ibuprofen_HSQC.ft2'
         : 'tests/oracle/fixtures/ibuprofen_HSQC';
+    },
+    spectra_pick_mzml_dialog: () => {
+      if (mock.nextDialogCancel) {
+        mock.nextDialogCancel = false;
+        return null;
+      }
+      return 'tests/oracle/fixtures/ibuprofen_hrms.mzML';
     },
     spectra_pick_batch_folder_dialog: () => {
       if (mock.nextDialogCancel) {
@@ -5814,6 +5872,351 @@
           `- Gates: **${winner.gate_report.passed_count}/25 passed** (${winner.gate_report.failed_count} failed)`,
           `- HRMS: \`${formula}\` (${errPpm >= 0 ? '+' : ''}${errPpm.toFixed(2)} ppm)`,
         ].join('\n'),
+      };
+    },
+    // ---- v1.3 Open Lookup, ORD Export, Certified Chiral & PDA Homogeneity ----
+    lookup_get_status: () => ({
+      ready: true,
+      privacy_mode: 'strict_offline',
+      zero_egress_locked: false,
+      pack_dir: '/mock/open-lookup-pack',
+      pack_source: 'mock_seed',
+      loaded_shards: [
+        'uspto_cc0.sqlite',
+        'ord_cc_by_sa_4.sqlite',
+        'chembl_cc_by_sa_3.sqlite',
+        'surechembl_cc_by_4.sqlite',
+        'open_nmr_cc0_ccby.sqlite',
+        'openalex_cc0_meta.sqlite',
+      ],
+      reaction_count: 142,
+      compound_count: 85,
+      nmr_ref_count: 64,
+      byoc_loaded: false,
+      byoc_count: 0,
+      federated_allowlist: ['pubchem.ncbi.nlm.nih.gov', 'www.ebi.ac.uk', 'api.openalex.org', 'chemrxiv.org'],
+      egress_bytes_sent: 0,
+    }),
+    lookup_blur_reaction_preview: (a) => {
+      const req = a?.req || a || {};
+      const reactant = String(req.reactant_smiles || '').trim();
+      const product = String(req.product_smiles || '').trim();
+      const radius = Number(req.radius_bonds ?? 2);
+      const original = `${reactant}>>${product}`;
+      const blurred = '[*]Br.[*]B(O)O>>[*]c1ccccc1[*]';
+      return {
+        original_reaction_smiles: original,
+        blurred_reaction_smiles: blurred,
+        reactive_center_tags: ['aryl_halide', 'boronic_acid'],
+        radius_bonds: radius,
+        atoms_stripped: Math.max(0, Math.floor(original.length / 4)),
+        atoms_retained: 8,
+        outbound_payload_json: JSON.stringify({
+          blurred_reaction_smiles: blurred,
+          reactive_center_tags: ['aryl_halide', 'boronic_acid'],
+          radius_bonds: radius,
+          mode: 'blurred_reaction_center',
+        }),
+      };
+    },
+    lookup_reaction_precedents: (a) => {
+      const req = a?.req || a || {};
+      const privacy = String(req.privacy_mode || 'strict_offline');
+      const tClass = String(req.transformation_class || 'Suzuki-Miyaura cross-coupling');
+      const rxnSmiles = String(req.reaction_smiles || req.blurred_center_smiles || 'Brc1ccc(OC)cc1.OB(O)c1ccc(F)cc1>>COc1ccc(-c2ccc(F)cc2)cc1');
+      const cluster = {
+        cluster_id: 'cl_suzuki_pd_etoh',
+        transformation_class: tClass,
+        condition_label: 'Pd(PPh3)4 (5 mol%), K2CO3 (2.0 equiv), EtOH/H2O, 80 °C, 12 h',
+        scale_class: 'flask_prep',
+        prophetic_only: false,
+        representative_yield_median_pct: 91,
+        yield_min_pct: 84,
+        yield_max_pct: 95,
+        experimental_count: 14,
+        prophetic_count: 0,
+        collapsed_family_count: 11,
+        raw_record_count: 19,
+        green_solvent_rating: 'recommended',
+        workup_tags: ['aq_workup', 'silica_column'],
+        source_shards: ['uspto_cc0.sqlite', 'ord_cc_by_sa_4.sqlite'],
+        license_badges: ['CC0-1.0', 'CC-BY-SA-4.0'],
+        attribution_tasl: ['USPTO CC0', 'ORD CC BY-SA 4.0'],
+        stoichiometry_payload: {
+          transformation_class: tClass,
+          reagents: [
+            { name: 'Pd(PPh3)4', formula: 'C72H60P4Pd', smiles: null, role: 'catalyst', equivalents: 0.05, mw: 1155.56 },
+            { name: 'K2CO3', formula: 'CK2O3', smiles: null, role: 'reagent', equivalents: 2.0, mw: 138.21 },
+          ],
+          solvent: 'EtOH/H2O',
+          green_solvent_rating: 'recommended',
+          temp_c: 80,
+          time_hours: 12,
+          atmosphere: 'N2',
+          citation_id: 'US20190123456A1',
+          citation_doi_or_patent: 'US20190123456A1',
+          license: 'cc0',
+          attribution_tasl: 'USPTO CC0',
+        },
+        exemplars: [
+          {
+            record_id: 'uspto_001',
+            source_shard: 'uspto_cc0.sqlite',
+            source: 'USPTO / Lowe',
+            license: 'cc0',
+            attribution_tasl: 'USPTO CC0',
+            reaction_smiles: rxnSmiles,
+            yield_pct: 91,
+            scale_class: 'flask_prep',
+            scale_mmol: 1.0,
+            prophetic: false,
+            docdb_family_id: 'DOCDB-10042',
+            canonical_publication_id: 'US20190123456A1',
+            collapsed_family_count: 3,
+            collapsed_publications: ['US20190123456A1', 'EP3456789A1', 'WO2018123456A1'],
+            doi_or_patent: 'US20190123456A1',
+            year: 2019,
+            solvent: 'EtOH/H2O',
+            temp_c: 80,
+            time_hours: 12,
+            metal: 'Pd',
+          },
+        ],
+      };
+      const prophetic = req.exclude_prophetic === false
+        ? [
+            {
+              record_id: 'uspto_proph_01',
+              source_shard: 'uspto_cc0.sqlite',
+              source: 'USPTO / Lowe',
+              license: 'cc0',
+              attribution_tasl: 'USPTO CC0',
+              reaction_smiles: rxnSmiles,
+              yield_pct: null,
+              scale_class: 'flask_prep',
+              scale_mmol: null,
+              prophetic: true,
+              docdb_family_id: 'DOCDB-99001',
+              canonical_publication_id: 'WO2021000001A1',
+              collapsed_family_count: 2,
+              collapsed_publications: ['WO2021000001A1', 'US20220000002A1'],
+              doi_or_patent: 'WO2021000001A1',
+              year: 2021,
+              solvent: 'DMF',
+              temp_c: 110,
+              time_hours: 24,
+              metal: 'Pd',
+            },
+          ]
+        : [];
+      return {
+        clusters: [cluster],
+        flask_prep_clusters: [cluster],
+        nanomole_hte_clusters: [],
+        prophetic_quarantine: prophetic,
+        total_raw_matches: 19,
+        total_after_docdb_dedup: 11,
+        secondary_literature_strip: [
+          {
+            doi: '10.1021/ja0000001',
+            title: 'Palladium-Catalyzed Cross-Coupling Precedent (OpenAlex Metadata)',
+            journal: 'J. Am. Chem. Soc.',
+            year: 2020,
+            transformation_class: tClass,
+            source_kind: 'openalex_cc0',
+            badge: 'OpenAlex CC0',
+            external_url: 'https://doi.org/10.1021/ja0000001',
+            license: 'cc0',
+          },
+        ],
+        privacy_mode_used: privacy,
+        federated_audit: null,
+      };
+    },
+    lookup_compound_novelty: (a) => {
+      const req = a?.req || a || {};
+      const privacy = String(req.privacy_mode || 'strict_offline');
+      const ik = String(req.inchikey || activeCompound().inchi_key || 'BSYNRYMUTXBXSQ-UHFFFAOYSA-N');
+      const name = String(req.name || activeCompound().label || 'Aspirin');
+      return {
+        query_inchikey: ik,
+        connectivity_layer: ik.slice(0, 14),
+        exact_match: true,
+        novelty_status: 'exact_prior_art_found',
+        patent_family_count: 4,
+        earliest_priority_year: 1998,
+        surechembl_hits: [
+          {
+            record_id: 'sch_001',
+            inchikey: ik,
+            connectivity_layer: ik.slice(0, 14),
+            match_type: 'exact_inchikey',
+            preferred_name: name,
+            surechembl_id: 'SCHEMBL1234',
+            pubchem_cid: 2244,
+            docdb_family_id: 'DOCDB-2244',
+            patent_id: 'US6000001A',
+            priority_year: 1998,
+            patent_family_count: 4,
+            license: 'cc_by4',
+            attribution_tasl: 'SureChEMBL CC BY 4.0',
+          },
+        ],
+        uspto_reaction_count: 12,
+        chembl_summary: req.include_chembl_share_alike === false
+          ? null
+          : {
+              chembl_id: 'CHEMBL25',
+              inchikey: ik,
+              preferred_name: name,
+              max_phase: 4,
+              target_count: 3,
+              bioactivity_count: 18,
+              top_target_summary: 'COX-1 / COX-2 (IC50 1.2 uM)',
+              pubchem_cid: 2244,
+              license: 'cc_by_sa3',
+              license_badge: 'CC BY-SA 3.0',
+              attribution_tasl: 'ChEMBL CC BY-SA 3.0',
+            },
+        byoc_hits: [],
+        external_links: [
+          { id_type: 'PubChem', identifier: 'CID 2244', url: 'https://pubchem.ncbi.nlm.nih.gov/compound/2244' },
+        ],
+        privacy_mode_used: privacy,
+        federated_compounds: [],
+        federated_literature: [],
+        federated_audit: null,
+      };
+    },
+    lookup_reference_nmr: (a) => {
+      const req = a?.req || a || {};
+      const nucleus = String(req.nucleus || '1H');
+      const name = String(req.compound_name || activeCompound().label || 'Aspirin');
+      const ik = String(req.inchikey || activeCompound().inchi_key || 'BSYNRYMUTXBXSQ-UHFFFAOYSA-N');
+      return {
+        overlays: [
+          {
+            spectrum_id: `bmrb_${nucleus.toLowerCase()}_mock`,
+            compound_name: name,
+            inchikey: ik,
+            nucleus,
+            solvent: String(req.solvent || 'CDCl3'),
+            frequency_mhz: nucleus === '13C' ? 125 : 500,
+            peaks: nucleus === '13C'
+              ? [
+                  { ppm: 169.8, multiplicity: 's', j_hz: [], integration: null, assignment: 'C=O' },
+                  { ppm: 134.5, multiplicity: 's', j_hz: [], integration: null, assignment: 'Ar-C' },
+                ]
+              : [
+                  { ppm: 8.11, multiplicity: 'dd', j_hz: [7.9, 1.7], integration: 1.0, assignment: 'H6' },
+                  { ppm: 2.35, multiplicity: 's', j_hz: [], integration: 3.0, assignment: 'OAc' },
+                ],
+            source_id: 'bmse000231',
+            source_doi: '10.13018/BMSE000231',
+            license: 'cc_by4',
+            attribution: 'BMRB Open NMR (CC BY 4.0)',
+            overlay_disclaimer: 'Reference literature peaks for visual comparison only.',
+            match_score: 0.96,
+          },
+        ],
+        source_shard: 'open_nmr_cc0_ccby.sqlite',
+        privacy_mode_used: 'strict_offline',
+      };
+    },
+    lookup_export_verified_ord: (a) => {
+      const req = a?.req || a || {};
+      const embargo = req.embargo_until_doi !== false;
+      const ready = !embargo || Boolean(String(req.doi_or_preprint || '').trim());
+      const rxnId = String(req.reaction_id || 'bs_ord_mock_001');
+      const license = String(req.depositor_license || 'cc_by_sa4');
+      const pii = req.depositor_email && !req.allow_depositor_email
+        ? ['depositor_email:stripped_opt_in_required']
+        : [];
+      return {
+        schema_version: 'ord-schema-v0.3',
+        reaction_id: rxnId,
+        depositor_license: license,
+        embargo_until_doi: embargo,
+        ready_for_public_submission: ready,
+        ord_reaction_json: {
+          schema_version: 'ord-schema-v0.3',
+          reaction_id: rxnId,
+          identifiers: [
+            { type: 'REACTION_SMILES', value: String(req.reaction_smiles || '') },
+            { type: 'NAME', value: String(req.title || 'Untitled Reaction') },
+          ],
+          provenance: {
+            doi: req.doi_or_preprint || null,
+            license: license === 'cc0' ? 'CC0-1.0' : 'CC-BY-SA-4.0',
+            embargo_until_doi: embargo,
+            ready_for_public_submission: ready,
+          },
+        },
+        nmredata_manifest_json: {
+          manifest_version: '1.0',
+          reaction_id: rxnId,
+          nmredata_sha256: req.nmredata_sha256 || null,
+          hrms_verified: Boolean(req.hrms_verified),
+        },
+        pii_redactions_applied: pii,
+        ord_json_sha256: 'a'.repeat(64),
+        manifest_sha256: 'b'.repeat(64),
+        bundle_sha256: 'c'.repeat(64),
+      };
+    },
+    ms_analyze_chiral_certified: (a) => {
+      const req = a?.req || a || {};
+      const conv = String(req.convention || 'usp621_harmonized');
+      const split = String(req.split_mode || 'auto');
+      const skim = split !== 'perpendicular_drop';
+      const ee = skim ? 96.4 : 94.8;
+      const hasRac = Boolean(req.racemate_mzml_path || req.racemate_trace_json);
+      const rs = 2.18;
+      const minRs = Number(req.min_resolution_rs ?? 1.5);
+      return {
+        major_retention_min: 7.42,
+        minor_retention_min: 8.15,
+        major_area: 98.2,
+        minor_area: 1.8,
+        ee_pct: ee,
+        perp_drop_ee_percent: 94.8,
+        er_major_pct: 50 + ee / 2,
+        er_minor_pct: 50 - ee / 2,
+        resolution_rs: rs,
+        split_mode: skim ? 'exponential_tangent_skim' : 'perpendicular_drop',
+        rider_skim_applied: skim,
+        rider_skim_recommended: true,
+        racemate_ee_pct: hasRac ? 0.6 : null,
+        racemate_resolution_rs: hasRac ? 2.12 : null,
+        certified: hasRac && rs >= minRs,
+        convention: conv,
+        convention_badge:
+          conv === 'usp_legacy_tangent'
+            ? 'USP Legacy [Tangent, T@5%]'
+            : conv === 'foley_dorsey_emg'
+              ? 'Foley-Dorsey EMG [As@10%]'
+              : 'USP <621> Harmonized / Ph. Eur. [FWHM, T@5%]',
+        warnings: hasRac ? [] : ['No paired racemate reference attached; uncertified %ee estimate.'],
+      };
+    },
+    ms_analyze_pda_homogeneity: (a) => {
+      const req = a?.req || a || {};
+      const start = Number(req.start_min ?? 7.1);
+      const end = Number(req.end_min ?? 7.7);
+      return {
+        label: 'PDA Spectral Homogeneity (Chromophore Similarity)',
+        start_min: start,
+        end_min: end,
+        apex_rt_min: (start + end) * 0.5,
+        max_absorbance_au: 0.74,
+        saturation_warning: false,
+        min_cosine_similarity: 0.9984,
+        mean_cosine_similarity: 0.9992,
+        max_spectral_angle_deg: 3.24,
+        is_homogeneous: true,
+        caveat:
+          'Permanent caveat: PDA chromophore similarity cannot distinguish co-eluting isomers or impurities that share an identical UV-Vis chromophore.',
+        warnings: [],
       };
     },
     'plugin:event|listen': (a) => {

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type {
   AlignMode,
   CompoundPropertiesDto,
@@ -128,6 +128,22 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
   const [localAdduct, setLocalAdduct] = useState<EsiAdduct>("M+H");
   const [stoichExpandedOverride, setStoichExpandedOverride] = useState<boolean | null>(null);
   const [localStoichModalOpen, setLocalStoichModalOpen] = useState<boolean>(false);
+  const [rdkitSettled, setRdkitSettled] = useState<boolean>(
+    () => Boolean(properties.rdkit_ready || properties.rdkit_error),
+  );
+
+  useEffect(() => {
+    if (properties.rdkit_ready || properties.rdkit_error) {
+      setRdkitSettled(true);
+      return;
+    }
+    if (!hasNativeBondSmithPlugin()) {
+      setRdkitSettled(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setRdkitSettled(true), 6000);
+    return () => window.clearTimeout(timer);
+  }, [properties.rdkit_error, properties.rdkit_ready]);
 
   const effectiveStoichModalOpen = stoichModalOpen ?? localStoichModalOpen;
   const setEffectiveStoichModalOpen = (nextOpen: boolean): void => {
@@ -151,8 +167,13 @@ export const DrawInspector: React.FC<DrawInspectorProps> = React.memo(({
   const canvasEmpty = noAtoms && !hasSchemeObjects;
   const selCount = selectionCount(selection);
   const hasSelection = selCount > 0;
-  // RDKit starts in the background in the native apps. The browser engine has none to wait for.
-  const rdkitPending = !properties.rdkit_ready && !noAtoms && hasNativeBondSmithPlugin();
+  // RDKit starts in the background in the native apps. Never stay perpetually "computing" once settled or errored.
+  const rdkitPending =
+    !properties.rdkit_ready &&
+    !properties.rdkit_error &&
+    !rdkitSettled &&
+    !noAtoms &&
+    hasNativeBondSmithPlugin();
   const resolvedStructureName = (structureName ?? descriptors?.iupac_name ?? null)?.trim() || null;
   const showMedChemSection =
     descriptors !== undefined || isotopePattern !== undefined || onChangeIsotopeAdduct !== undefined;

@@ -19,6 +19,10 @@ pub const LIB_ENV_VAR: &str = "BONDSMITH_RDKIT_LIB";
 
 /// Upper bound on raw coordinate buffer bytes returned by `chem_bridge_smiles_coords_f32`
 /// (`20_000` atoms × 2 `f32` coords × 4 bytes = 160 KiB).
+#[cfg(any(
+    not(any(target_os = "ios", target_arch = "wasm32")),
+    bondsmith_ios_static_rdkit
+))]
 const MAX_COORDS_BYTES: usize = 20_000 * 8;
 
 /// Decodes an interleaved little-endian `[f32; 2]` buffer returned by `chem_bridge_smiles_coords_f32`,
@@ -61,6 +65,47 @@ fn decode_smiles_coords_bytes(bytes: &[u8]) -> Result<Vec<[f32; 2]>, crate::erro
         coords.push([x, y]);
     }
     Ok(coords)
+}
+
+/// Validates, decodes, and frees a raw coordinate buffer returned by `libchem_rdkit`.
+///
+/// Enforces `len <= MAX_COORDS_BYTES` before calling [`std::slice::from_raw_parts`] so an
+/// oversized or bogus length (e.g. `> isize::MAX`) cannot cause UB, while always freeing
+/// `buf` when non-null.
+///
+/// # Safety
+/// If `buf` is non-null, `free_buf(buf)` must be valid to call once, and whenever
+/// `0 < len <= MAX_COORDS_BYTES`, `buf` must be valid for reads of `len` bytes.
+#[cfg(any(
+    not(any(target_os = "ios", target_arch = "wasm32")),
+    bondsmith_ios_static_rdkit
+))]
+unsafe fn decode_and_free_coords_buffer(
+    buf: *mut u8,
+    len: usize,
+    free_buf: impl FnOnce(*mut u8),
+) -> Result<Vec<[f32; 2]>, crate::error::BridgeError> {
+    use crate::error::{BridgeError, StatusCode};
+
+    let coords = if buf.is_null() || len == 0 {
+        Ok(Vec::new())
+    } else if len > MAX_COORDS_BYTES {
+        Err(BridgeError::Native {
+            code: StatusCode::Internal,
+            message: format!(
+                "coordinate buffer length {len} exceeds limit {MAX_COORDS_BYTES}"
+            ),
+        })
+    } else {
+        // SAFETY: caller guarantees `len` readable bytes at `buf`, and we verified
+        // `len <= MAX_COORDS_BYTES` (well below `isize::MAX`) above.
+        let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+        decode_smiles_coords_bytes(bytes)
+    };
+    if !buf.is_null() {
+        free_buf(buf);
+    }
+    coords
 }
 
 /// Normalizes a Rust `u32` seed into a strictly positive `c_int` for RDKit ETKDGv3.
@@ -118,18 +163,25 @@ mod desktop {
     /// 1. `$BONDSMITH_RDKIT_LIB` (a file, or a directory containing the library);
     /// 2. next to the canonicalized executable: `<exe dir>/`, `<exe dir>/lib/`,
     ///    `<exe dir>/../Frameworks/` (macOS `.app`), `<exe dir>/../lib/` (Linux `$ORIGIN/../lib`),
-    ///    `<exe dir>/Frameworks/`;
+    ///    `<exe dir>/Frameworks/`, `<exe dir>/../Resources/` (lower-priority macOS fallback);
     /// 3. Linux AppImage: `$APPDIR/usr/lib/libchem_rdkit.so`;
     /// 4. debug builds only: the in-repo dev build `native/rdkit-bridge/build/dist/lib/`.
     pub fn candidate_paths() -> Vec<PathBuf> {
+        candidate_entries()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    fn candidate_entries() -> Vec<(PathBuf, bool)> {
         let name = library_file_name();
         let mut out = Vec::new();
         if let Some(v) = std::env::var_os(LIB_ENV_VAR).filter(|v| !v.is_empty()) {
             let p = PathBuf::from(v);
             if p.is_dir() {
-                out.push(p.join(&name));
+                out.push((p.join(&name), true));
             } else {
-                out.push(p);
+                out.push((p, true));
             }
         }
         if let Some(dir) = std::env::current_exe()
@@ -137,23 +189,28 @@ mod desktop {
             .map(|e| e.canonicalize().unwrap_or(e))
             .and_then(|e| e.parent().map(Path::to_path_buf))
         {
-            out.push(dir.join(&name));
-            out.push(dir.join("lib").join(&name));
-            out.push(dir.join("..").join("Frameworks").join(&name));
-            out.push(dir.join("..").join("lib").join(&name));
-            out.push(dir.join("Frameworks").join(&name));
+            out.push((dir.join(&name), false));
+            out.push((dir.join("lib").join(&name), false));
+            out.push((dir.join("..").join("Frameworks").join(&name), false));
+            out.push((dir.join("..").join("lib").join(&name), false));
+            out.push((dir.join("Frameworks").join(&name), false));
+            out.push((dir.join("..").join("Resources").join(&name), false));
         }
         if cfg!(target_os = "linux")
             && let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty())
         {
-            out.push(PathBuf::from(appdir).join("usr").join("lib").join(&name));
+            out.push((
+                PathBuf::from(appdir).join("usr").join("lib").join(&name),
+                false,
+            ));
         }
         if cfg!(debug_assertions) {
-            out.push(
+            out.push((
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../native/rdkit-bridge/build/dist/lib")
                     .join(&name),
-            );
+                false,
+            ));
         }
         out
     }
@@ -216,10 +273,16 @@ mod desktop {
 
     /// Validates a shared library path before invoking `dlopen` (`Library::new`).
     ///
-    /// Rejects relative paths, symlinks, non-regular files, files/parents not owned by the
-    /// current effective UID or root, group/world-writable library files, and world-writable
-    /// parent directories (such as `/tmp`).
-    pub(crate) fn validate_library_path(path: &Path) -> Result<PathBuf, BridgeError> {
+    /// Rejects relative paths, symlinks, non-regular files, files/parents not owned by a
+    /// trusted UID, world-writable library files, and world-writable parent directories (such as
+    /// `/tmp`). External `$BONDSMITH_RDKIT_LIB` overrides enforce strict `0o022` + `euid/0`
+    /// ownership; bundle-relative candidates inside `<exe_dir>/../Frameworks` or
+    /// `<exe_dir>/../Resources` also trust the executable's owner UID and tolerate non-world-writable
+    /// group-write (`0o020`).
+    pub(crate) fn validate_library_path_with_policy(
+        path: &Path,
+        allow_bundle_relaxation: bool,
+    ) -> Result<PathBuf, BridgeError> {
         if path.as_os_str().is_empty() || !path.is_absolute() {
             return Err(BridgeError::InvalidInput(format!(
                 "refusing to load shared library from non-absolute path `{}`",
@@ -264,7 +327,7 @@ mod desktop {
             )));
         }
         #[cfg(unix)]
-        check_unix_library_ownership_and_mode(path, &meta)?;
+        check_unix_library_ownership_and_mode(path, &meta, allow_bundle_relaxation)?;
 
         let canonical = std::fs::canonicalize(path).map_err(|e| {
             BridgeError::InvalidInput(format!(
@@ -285,28 +348,90 @@ mod desktop {
             )));
         }
         #[cfg(unix)]
-        check_unix_library_ownership_and_mode(&canonical, &canon_meta)?;
+        check_unix_library_ownership_and_mode(&canonical, &canon_meta, allow_bundle_relaxation)?;
         Ok(canonical)
+    }
+
+    #[cfg(unix)]
+    fn bundle_owner_uid_for_exe(path: &Path, exe: &Path, euid: u32) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let exe_canon = std::fs::canonicalize(exe).ok()?;
+        let exe_meta = std::fs::metadata(&exe_canon).ok()?;
+        let exe_uid = exe_meta.uid();
+        let exe_dir = exe_canon.parent()?;
+        let contents_dir = exe_dir.parent()?;
+        let contents_meta = std::fs::metadata(contents_dir).ok()?;
+        if (contents_meta.mode() & 0o002) != 0 {
+            return None;
+        }
+        let cuid = contents_meta.uid();
+        if cuid != exe_uid && cuid != euid && cuid != 0 {
+            return None;
+        }
+        let parent = path.parent()?;
+        let parent_canon = std::fs::canonicalize(parent).ok()?;
+        for subdir in ["Frameworks", "Resources"] {
+            let bundle_sub = contents_dir.join(subdir);
+            let Ok(sub_sym) = std::fs::symlink_metadata(&bundle_sub) else {
+                continue;
+            };
+            if sub_sym.file_type().is_symlink() {
+                continue;
+            }
+            if let Ok(bundle_sub_canon) = std::fs::canonicalize(&bundle_sub)
+                && parent_canon == bundle_sub_canon
+            {
+                return Some(exe_uid);
+            }
+        }
+        None
     }
 
     #[cfg(unix)]
     fn check_unix_library_ownership_and_mode(
         path: &Path,
         meta: &std::fs::Metadata,
+        allow_bundle_relaxation: bool,
+    ) -> Result<(), BridgeError> {
+        // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let bundle_owner_uid = if allow_bundle_relaxation {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| bundle_owner_uid_for_exe(path, &exe, euid))
+        } else {
+            None
+        };
+        check_unix_mode_and_uid(path, meta, euid, bundle_owner_uid)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn check_unix_mode_and_uid(
+        path: &Path,
+        meta: &std::fs::Metadata,
+        euid: u32,
+        bundle_owner_uid: Option<u32>,
     ) -> Result<(), BridgeError> {
         use std::os::unix::fs::MetadataExt as _;
 
-        // SAFETY: `geteuid` is an always-safe POSIX syscall with no preconditions.
-        let euid = unsafe { libc::geteuid() };
+        let is_trusted_uid = |uid: u32| uid == euid || uid == 0 || bundle_owner_uid == Some(uid);
         let uid = meta.uid();
-        if uid != euid && uid != 0 {
+        if !is_trusted_uid(uid) {
             return Err(BridgeError::InvalidInput(format!(
                 "refusing to load shared library `{}` owned by untrusted uid {uid}",
                 path.display()
             )));
         }
         let mode = meta.mode();
-        if (mode & 0o022) != 0 {
+        if (mode & 0o002) != 0 {
+            return Err(BridgeError::InvalidInput(format!(
+                "refusing to load world-writable shared library `{}` (mode {:04o})",
+                path.display(),
+                mode & 0o7777
+            )));
+        }
+        if bundle_owner_uid.is_none() && (mode & 0o020) != 0 {
             return Err(BridgeError::InvalidInput(format!(
                 "refusing to load group/world-writable shared library `{}` (mode {:04o})",
                 path.display(),
@@ -321,7 +446,7 @@ mod desktop {
                 ))
             })?;
             let puid = pmeta.uid();
-            if puid != euid && puid != 0 {
+            if !is_trusted_uid(puid) {
                 return Err(BridgeError::InvalidInput(format!(
                     "refusing to load shared library `{}` from directory owned by untrusted uid {puid}",
                     path.display()
@@ -340,24 +465,61 @@ mod desktop {
         Ok(())
     }
 
-    impl RdkitBridge {
-        /// Searches [`candidate_paths`] and loads the first library that exists.
-        pub fn discover() -> Result<Self, BridgeError> {
-            let candidates = candidate_paths();
-            match candidates
-                .iter()
-                .find(|p| std::fs::symlink_metadata(p).is_ok())
-            {
-                Some(p) => Self::load(p),
-                None => Err(BridgeError::LibraryNotFound {
-                    searched: candidates,
-                }),
+    pub(crate) fn discover_from_entries<T, F>(
+        entries: Vec<(PathBuf, bool)>,
+        mut loader: F,
+    ) -> Result<T, BridgeError>
+    where
+        F: FnMut(&Path, bool) -> Result<T, BridgeError>,
+    {
+        let mut failures: Vec<String> = Vec::new();
+        for (path, is_env_override) in &entries {
+            if std::fs::symlink_metadata(path).is_err() {
+                continue;
             }
+            match loader(path, !is_env_override) {
+                Ok(loaded) => return Ok(loaded),
+                Err(err) => {
+                    // An explicit existing `$BONDSMITH_RDKIT_LIB` override must not silently
+                    // fall back to an unrelated library when it fails validation or dlopen.
+                    if *is_env_override {
+                        return Err(err);
+                    }
+                    failures.push(format!("{}: {err}", path.display()));
+                }
+            }
+        }
+        if failures.is_empty() {
+            Err(BridgeError::LibraryNotFound {
+                searched: entries.into_iter().map(|(p, _)| p).collect(),
+            })
+        } else {
+            Err(BridgeError::Unavailable(format!(
+                "all existing libchem_rdkit candidates failed to load: {}",
+                failures.join("; ")
+            )))
+        }
+    }
+
+    impl RdkitBridge {
+        /// Searches all existing [`candidate_paths`] and loads the first library that succeeds.
+        /// Collects per-path error reasons if every existing candidate fails to load.
+        pub fn discover() -> Result<Self, BridgeError> {
+            discover_from_entries(candidate_entries(), |path, allow_bundle_relaxation| {
+                Self::load_with_policy(path, allow_bundle_relaxation)
+            })
         }
 
         /// Loads the library at `path` and verifies its ABI revision.
         pub fn load(path: impl AsRef<Path>) -> Result<Self, BridgeError> {
-            let path = validate_library_path(path.as_ref())?;
+            Self::load_with_policy(path.as_ref(), true)
+        }
+
+        fn load_with_policy(
+            path: &Path,
+            allow_bundle_relaxation: bool,
+        ) -> Result<Self, BridgeError> {
+            let path = validate_library_path_with_policy(path, allow_bundle_relaxation)?;
             // SAFETY: loading runs the library's static initialisers. libchem_rdkit's are
             // RDKit's own (periodic table, loggers) and have no preconditions.
             let lib = unsafe { Library::new(&path) }.map_err(|source| BridgeError::Load {
@@ -531,18 +693,10 @@ mod desktop {
                     message: err.unwrap_or_default(),
                 });
             }
-            let coords = if buf.is_null() || len == 0 {
-                Ok(Vec::new())
-            } else {
-                // SAFETY: the library guarantees `len` readable bytes at `buf`.
-                let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
-                super::decode_smiles_coords_bytes(bytes)
-            };
-            if !buf.is_null() {
-                // SAFETY: library-allocated buffer, freed once by the library.
-                unsafe { (self.free_buffer)(buf) };
+            // SAFETY: `buf` is library-allocated (or null) and `self.free_buffer` releases it once.
+            unsafe {
+                super::decode_and_free_coords_buffer(buf, len, |p| (self.free_buffer)(p))
             }
-            coords
         }
 
         /// SMILES -> RDKit ETKDGv3 multi-conformer ensemble + MMFF94s/UFF optimization as JSON.
@@ -924,18 +1078,10 @@ mod ios {
                         message: err.unwrap_or_default(),
                     });
                 }
-                let coords = if buf.is_null() || len == 0 {
-                    Ok(Vec::new())
-                } else {
-                    // SAFETY: the library guarantees `len` readable bytes at `buf`.
-                    let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
-                    super::decode_smiles_coords_bytes(bytes)
-                };
-                if !buf.is_null() {
-                    // SAFETY: library-allocated buffer, freed once by the library.
-                    unsafe { chem_bridge_free_buffer(buf) };
+                // SAFETY: `buf` is library-allocated (or null) and `chem_bridge_free_buffer` releases it once.
+                unsafe {
+                    super::decode_and_free_coords_buffer(buf, len, |p| chem_bridge_free_buffer(p))
                 }
-                coords
             }
             #[cfg(not(bondsmith_ios_static_rdkit))]
             {
@@ -1017,6 +1163,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bundle_policy_tolerates_group_write_and_exe_owner_while_external_stays_strict() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let base = std::env::temp_dir().join(format!(
+            "bondsmith-ffi-bundle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let macos_dir = base.join("BondSmith.app/Contents/MacOS");
+        let frameworks_dir = base.join("BondSmith.app/Contents/Frameworks");
+        let resources_dir = base.join("BondSmith.app/Contents/Resources");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&frameworks_dir).unwrap();
+        std::fs::create_dir_all(&resources_dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            base.join("BondSmith.app/Contents"),
+            std::fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        std::fs::set_permissions(&frameworks_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::fs::set_permissions(&resources_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let fake_exe = macos_dir.join("BondSmith");
+        std::fs::write(&fake_exe, b"exe").unwrap();
+        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gw_fw_lib = frameworks_dir.join("libchem_rdkit.dylib");
+        std::fs::write(&gw_fw_lib, b"not-a-dylib").unwrap();
+        std::fs::set_permissions(&gw_fw_lib, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let gw_res_lib = resources_dir.join("libchem_rdkit.dylib");
+        std::fs::write(&gw_res_lib, b"not-a-dylib").unwrap();
+        std::fs::set_permissions(&gw_res_lib, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        let meta_fw = std::fs::symlink_metadata(&gw_fw_lib).unwrap();
+        let owner_uid = meta_fw.uid();
+        // Simulate a different non-root euid reading an app bundle owned by `owner_uid`.
+        let simulated_euid = owner_uid.wrapping_add(1).max(1);
+
+        // Bundle-relative Frameworks and Resources paths trust the exe owner UID and tolerate 0o020.
+        assert!(
+            desktop::check_unix_mode_and_uid(&gw_fw_lib, &meta_fw, simulated_euid, Some(owner_uid))
+                .is_ok()
+        );
+        let meta_res = std::fs::symlink_metadata(&gw_res_lib).unwrap();
+        assert!(
+            desktop::check_unix_mode_and_uid(&gw_res_lib, &meta_res, simulated_euid, Some(owner_uid))
+                .is_ok()
+        );
+
+        // External override (`bundle_owner_uid = None`) strictly rejects group-write (0o020) and non-euid owner.
+        let ext_gw_err =
+            desktop::check_unix_mode_and_uid(&gw_fw_lib, &meta_fw, owner_uid, None).unwrap_err();
+        assert!(
+            matches!(ext_gw_err, crate::error::BridgeError::InvalidInput(ref m) if m.contains("group/world-writable")),
+            "expected strict group-write rejection for external override, got {ext_gw_err:?}"
+        );
+        let ext_uid_err =
+            desktop::check_unix_mode_and_uid(&gw_fw_lib, &meta_fw, simulated_euid, None).unwrap_err();
+        assert!(
+            matches!(ext_uid_err, crate::error::BridgeError::InvalidInput(ref m) if m.contains("untrusted uid")),
+            "expected strict uid rejection for external override, got {ext_uid_err:?}"
+        );
+
+        // World-writable (0o002) is ALWAYS rejected even inside the bundle.
+        std::fs::set_permissions(&gw_fw_lib, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let meta_ww = std::fs::symlink_metadata(&gw_fw_lib).unwrap();
+        let ww_err =
+            desktop::check_unix_mode_and_uid(&gw_fw_lib, &meta_ww, owner_uid, Some(owner_uid))
+                .unwrap_err();
+        assert!(
+            matches!(ww_err, crate::error::BridgeError::InvalidInput(ref m) if m.contains("world-writable")),
+            "expected world-writable rejection inside bundle, got {ww_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_tries_all_existing_candidates_and_collects_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "bondsmith-ffi-discover-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let first = base.join("first.so");
+        let missing = base.join("missing.so");
+        let second = base.join("second.so");
+        std::fs::write(&first, b"bad1").unwrap();
+        std::fs::write(&second, b"good2").unwrap();
+
+        // Fallback succeeds on the second existing candidate after the first fails.
+        let mut tried = Vec::new();
+        let ok = desktop::discover_from_entries(
+            vec![
+                (first.clone(), false),
+                (missing.clone(), false),
+                (second.clone(), false),
+            ],
+            |p, allow_bundle| {
+                tried.push((p.to_path_buf(), allow_bundle));
+                if p == first {
+                    Err(crate::error::BridgeError::InvalidInput("first failed".into()))
+                } else {
+                    Ok(p.to_path_buf())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, second);
+        assert_eq!(tried, vec![(first.clone(), true), (second.clone(), true)]);
+
+        // Explicit existing env override fails fast with strict policy (allow_bundle = false)
+        // instead of silently falling back to a later candidate.
+        let mut env_tried = Vec::new();
+        let env_err = desktop::discover_from_entries(
+            vec![(first.clone(), true), (second.clone(), false)],
+            |p, allow_bundle| {
+                env_tried.push((p.to_path_buf(), allow_bundle));
+                Err::<std::path::PathBuf, _>(crate::error::BridgeError::InvalidInput("env bad".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(env_err.to_string().contains("env bad"));
+        assert_eq!(env_tried, vec![(first.clone(), false)]);
+
+        // When every existing candidate fails, all per-path errors are collected.
+        let err = desktop::discover_from_entries(
+            vec![(first.clone(), false), (second.clone(), false)],
+            |p, _| Err::<(), _>(crate::error::BridgeError::InvalidInput(format!("bad {}", p.display()))),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("first.so"), "missing first path in {msg}");
+        assert!(msg.contains("second.so"), "missing second path in {msg}");
+
+        // `candidate_paths()` includes the lower-priority `../Resources` fallback.
+        let candidates = candidate_paths();
+        assert!(
+            candidates.iter().any(|p| p
+                .parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|n| n == "Resources")),
+            "expected ../Resources fallback in {candidates:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn decode_smiles_coords_rejects_trailing_oversized_and_non_finite() {
         // Valid 2-atom buffer
@@ -1042,5 +1342,35 @@ mod tests {
         let huge = vec![0u8; MAX_COORDS_BYTES + 8];
         let err = decode_smiles_coords_bytes(&huge).unwrap_err();
         assert!(matches!(err, crate::error::BridgeError::Native { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn decode_and_free_coords_buffer_rejects_oversized_before_slice_and_frees() {
+        let mut dummy: u8 = 0;
+        let ptr: *mut u8 = &mut dummy;
+
+        // `usize::MAX` would immediately trigger UB/panic in `from_raw_parts` if not
+        // rejected before forming the slice, and `free_buf` must still run exactly once.
+        for bad_len in [MAX_COORDS_BYTES + 1, usize::MAX] {
+            let mut freed_ptr: Option<*mut u8> = None;
+            let err = unsafe {
+                decode_and_free_coords_buffer(ptr, bad_len, |p| {
+                    assert!(freed_ptr.is_none(), "free_buf called more than once");
+                    freed_ptr = Some(p);
+                })
+            }
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::error::BridgeError::Native {
+                        code: crate::error::StatusCode::Internal,
+                        ..
+                    }
+                ),
+                "expected Internal error for len={bad_len}, got {err:?}"
+            );
+            assert_eq!(freed_ptr, Some(ptr), "non-null buffer must be freed");
+        }
     }
 }

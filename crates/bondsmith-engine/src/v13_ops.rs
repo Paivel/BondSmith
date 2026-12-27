@@ -28,7 +28,7 @@ use crate::v05_engine::V05SessionState;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use bondsmith_lookup::{
@@ -37,14 +37,17 @@ pub use bondsmith_lookup::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use bondsmith_lookup::{
-    CompoundLookupQuery, EgressLruCache, FederatedGateway, FederatedQueryMode, HostRateLimiter,
-    IsolatedShardManager, LookupPrivacyMode, NmrRefLookupQuery, OrdCharacterizationInput,
-    OrdComponentInput, OrdComponentRole, OrdConditionInput, OrdDepositLicense,
+    CompoundLookupQuery, EgressLruCache, FederatedGateway, FederatedLookupSummary,
+    FederatedQueryMode, HostRateLimiter, IsolatedShardManager, LookupPrivacyMode,
+    NmrRefLookupQuery, NoveltyStatus, OrdCharacterizationInput, OrdComponentInput,
+    OrdComponentRole, OrdConditionInput, OrdDepositLicense,
     OrdDepositRequest as CoreOrdDepositRequest, ReactionLookupQuery, ReqwestFederatedTransport,
     ScaleClass, ShardPaths, blur_reaction_center, enrich_compound_with_federated,
     enrich_reactions_with_federated, export_verified_ord_deposit, lookup_compound_novelty,
     lookup_reaction_precedents, lookup_reference_nmr, open_in_memory_seed_pack, validate_inchikey,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use sha2::{Digest as _, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
 use uuid::Uuid;
 
@@ -521,6 +524,36 @@ pub fn ms_analyze_pda_homogeneity_impl(
         return Err("noise_floor_au must be finite and >= 0".to_owned());
     }
 
+    let cached_pda = if req
+        .mzml_bytes_b64
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+        && req
+            .mzml_path
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        && let Some(session) = v05
+    {
+        let guard = session
+            .inner
+            .lock()
+            .map_err(|_| "v05 session lock poisoned".to_owned())?;
+        guard
+            .active_mzml
+            .as_ref()
+            .and_then(|m| m.pda_matrix.clone())
+    } else {
+        None
+    };
+
+    if let Some(matrix) = cached_pda {
+        return matrix
+            .compute_spectral_homogeneity(req.start_min, req.end_min, noise_floor)
+            .map_err(|e| format!("PDA spectral homogeneity analysis failed: {e}"));
+    }
+
     let matrix = if let Some(b64) = req
         .mzml_bytes_b64
         .as_deref()
@@ -538,23 +571,30 @@ pub fn ms_analyze_pda_homogeneity_impl(
     {
         load_pda_matrix_from_path(raw_path)?
     } else if let Some(session) = v05 {
-        let active_path = {
+        let active_info = {
             let guard = session
                 .inner
                 .lock()
                 .map_err(|_| "v05 session lock poisoned".to_owned())?;
-            guard
-                .active_mzml
-                .as_ref()
-                .map(|m| m.source_path.to_string_lossy().into_owned())
+            guard.active_mzml.as_ref().map(|m| {
+                (
+                    m.raw_mzml_bytes.clone(),
+                    m.source_path.to_string_lossy().into_owned(),
+                )
+            })
         };
-        let Some(p) = active_path else {
+        let Some((cached_bytes, p)) = active_info else {
             return Err(
                 "mzml_path, mzml_bytes_b64, or an active loaded .mzML run is required for PDA homogeneity"
                     .to_owned(),
             );
         };
-        load_pda_matrix_from_path(&p)?
+        if let Some(bytes) = cached_bytes {
+            PdaMatrix::parse_mzml_bytes(&bytes)
+                .map_err(|e| format!("PDA matrix parse from cached mzML bytes failed: {e}"))?
+        } else {
+            load_pda_matrix_from_path(&p)?
+        }
     } else {
         return Err(
             "mzml_path or mzml_bytes_b64 is required for PDA homogeneity analysis".to_owned(),
@@ -600,6 +640,8 @@ mod native_lookup {
         pub privacy_mode: String,
         pub zero_egress_enforced: bool,
         pub pack_source: String,
+        #[serde(default)]
+        pub pack_warning: Option<String>,
         pub loaded_shards: Vec<String>,
         pub reaction_count: usize,
         pub compound_count: usize,
@@ -740,22 +782,41 @@ mod native_lookup {
 
     struct CachedLookupRuntime {
         pack_source: String,
-        privacy_mode: LookupPrivacyMode,
         shards: IsolatedShardManager,
     }
 
     static LOOKUP_CACHE: OnceLock<Mutex<Option<CachedLookupRuntime>>> = OnceLock::new();
-    static FEDERATED_GATEWAY_CACHE: OnceLock<Mutex<Option<FederatedGateway>>> = OnceLock::new();
+    static FEDERATED_GATEWAY_CACHE: OnceLock<Result<Arc<FederatedGateway>, String>> =
+        OnceLock::new();
 
     fn privacy_mode_label(mode: LookupPrivacyMode) -> String {
         match mode {
             LookupPrivacyMode::StrictOffline => "strict_offline".to_owned(),
             LookupPrivacyMode::KAnonymityAndBlurred => "k_anonymity_and_blurred".to_owned(),
+            LookupPrivacyMode::FederatedOpenAllowlist => "federated_open_allowlist".to_owned(),
         }
     }
 
+    /// Checks `BONDSMITH_ZERO_EGRESS`, `OSI_STRICT_OFFLINE=1`, and `OSI_PRIVACY_TIER=strict_offline`.
+    fn is_lookup_zero_egress_enforced() -> bool {
+        if crate::capabilities::is_zero_egress_enforced() {
+            return true;
+        }
+        if let Ok(raw) = std::env::var("OSI_STRICT_OFFLINE")
+            && crate::capabilities::parse_zero_egress_flag(Some(&raw))
+        {
+            return true;
+        }
+        if let Ok(tier) = std::env::var("OSI_PRIVACY_TIER")
+            && tier.trim().eq_ignore_ascii_case("strict_offline")
+        {
+            return true;
+        }
+        false
+    }
+
     fn resolve_federated_mode(raw: Option<&str>) -> FederatedQueryMode {
-        let zero_egress = crate::capabilities::is_zero_egress_enforced();
+        let zero_egress = is_lookup_zero_egress_enforced();
         FederatedQueryMode::resolve(raw, zero_egress)
     }
 
@@ -763,52 +824,71 @@ mod native_lookup {
         resolve_federated_mode(raw).as_lookup_privacy_mode()
     }
 
+    fn user_home_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+                .map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("USERPROFILE")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .map(PathBuf::from)
+        }
+    }
+
     fn resolve_egress_audit_path() -> Option<PathBuf> {
-        let home = std::env::var("HOME")
-            .ok()
-            .or_else(|| std::env::var("USERPROFILE").ok())?;
         Some(
-            PathBuf::from(home)
+            user_home_dir()?
                 .join("OSI-Vault")
                 .join("BondSmith")
                 .join("egress_audit.jsonl"),
         )
     }
 
-    /// Lazily constructs and runs the shared opt-in [`FederatedGateway`].
-    /// In `StrictOffline` (or when `BONDSMITH_ZERO_EGRESS=1`), returns immediately without
-    /// instantiating any HTTP client or opening any network socket.
+    fn get_federated_gateway() -> Result<Arc<FederatedGateway>, String> {
+        FEDERATED_GATEWAY_CACHE
+            .get_or_init(|| {
+                let transport = ReqwestFederatedTransport::new()
+                    .map_err(|e| format!("federated HTTPS transport init failed: {e}"))?;
+                let cache = EgressLruCache::open_in_memory(256, 900)
+                    .map_err(|e| format!("federated LRU cache init failed: {e}"))?;
+                let limiter = HostRateLimiter::new(5, std::time::Duration::from_secs(1));
+                Ok(Arc::new(FederatedGateway::open_allowlist_opt_in(
+                    Box::new(transport),
+                    cache,
+                    limiter,
+                    resolve_egress_audit_path(),
+                )))
+            })
+            .clone()
+    }
+
+    /// Lazily constructs and runs the shared opt-in [`FederatedGateway`] without holding any mutex
+    /// across HTTP I/O. In `StrictOffline` (or when zero-egress env locks are set), returns
+    /// immediately without instantiating any HTTP client or opening any network socket.
     fn with_federated_gateway(
         mode: FederatedQueryMode,
         f: impl FnOnce(&FederatedGateway),
-    ) {
+    ) -> Result<(), String> {
         if mode == FederatedQueryMode::StrictOffline {
             let offline = FederatedGateway::strict_offline(None);
             f(&offline);
-            return;
+            return Ok(());
         }
-        let lock = FEDERATED_GATEWAY_CACHE.get_or_init(|| Mutex::new(None));
-        let Ok(mut guard) = lock.lock() else {
-            return;
-        };
-        if guard.is_none() {
-            let Ok(transport) = ReqwestFederatedTransport::new() else {
-                return;
-            };
-            let Ok(cache) = EgressLruCache::open_in_memory(256, 900) else {
-                return;
-            };
-            let limiter = HostRateLimiter::new(5, std::time::Duration::from_secs(1));
-            *guard = Some(FederatedGateway::hybrid_opt_in(
-                Box::new(transport),
-                cache,
-                limiter,
-                resolve_egress_audit_path(),
-            ));
-        }
-        if let Some(gw) = guard.as_ref() {
-            f(gw);
-        }
+        let gw = get_federated_gateway()?;
+        f(gw.as_ref());
+        Ok(())
     }
 
     fn has_all_six_shards(dir: &Path) -> bool {
@@ -821,37 +901,73 @@ mod native_lookup {
             && p.openalex_cc0_meta.is_file()
     }
 
-    fn resolve_pack_dir_override() -> Option<PathBuf> {
+    /// Checks `dir` for all 6 shards; if not present at top level, probes 1-level nested
+    /// subdirectories in sorted order (handling unzipped archive wrappers).
+    pub(super) fn find_pack_dir_in(dir: &Path) -> Option<PathBuf> {
+        if !dir.is_dir() {
+            return None;
+        }
+        if has_all_six_shards(dir) {
+            return Some(dir.to_path_buf());
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return None;
+        };
+        let mut subdirs: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        subdirs.into_iter().find(|sub| has_all_six_shards(sub))
+    }
+
+    fn resolve_pack_dir_override() -> (Option<PathBuf>, Option<String>) {
+        let mut warning: Option<String> = None;
         if let Ok(raw) = std::env::var(LOOKUP_PACK_DIR_ENV) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let p = PathBuf::from(trimmed);
-                if p.is_dir() && has_all_six_shards(&p) {
-                    return Some(p);
+                if let Some(found) = find_pack_dir_in(&p) {
+                    return (Some(found), None);
                 }
+                warning = Some(if p.exists() {
+                    format!(
+                        "{LOOKUP_PACK_DIR_ENV} (`{}`) exists but is incomplete (missing one or more of the 6 required SQLite shards); falling back to bundled seed pack.",
+                        p.display()
+                    )
+                } else {
+                    format!(
+                        "{LOOKUP_PACK_DIR_ENV} (`{}`) does not exist; falling back to bundled seed pack.",
+                        p.display()
+                    )
+                });
             }
         }
-        let home = std::env::var("HOME")
-            .ok()
-            .or_else(|| std::env::var("USERPROFILE").ok());
-        if let Some(h) = home {
-            let candidate = PathBuf::from(h)
+        if let Some(home) = user_home_dir() {
+            let candidate = home
                 .join("OSI-Vault")
                 .join("BondSmith")
                 .join("lookup-pack");
-            if candidate.is_dir() && has_all_six_shards(&candidate) {
-                return Some(candidate);
+            if let Some(found) = find_pack_dir_in(&candidate) {
+                return (Some(found), None);
+            }
+            if warning.is_none() && candidate.exists() {
+                warning = Some(format!(
+                    "Default lookup pack directory `{}` exists but is incomplete (missing one or more of the 6 required SQLite shards); falling back to bundled seed pack.",
+                    candidate.display()
+                ));
             }
         }
-        None
+        (None, warning)
     }
 
+    /// Runs a read-only local shard closure against `LOOKUP_CACHE`, keyed ONLY on `pack_source`
+    /// so privacy toggles and `lookup_get_status()` never close/reopen all 6 SQLite shards.
     fn with_lookup_shards<T>(
-        requested_privacy: Option<&str>,
-        f: impl FnOnce(&IsolatedShardManager, &str) -> Result<T, String>,
+        f: impl FnOnce(&IsolatedShardManager, &str, Option<String>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let effective_mode = parse_requested_privacy_mode(requested_privacy);
-        let dir_override = resolve_pack_dir_override();
+        let (dir_override, pack_warning) = resolve_pack_dir_override();
         let desired_source = dir_override
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
@@ -863,26 +979,27 @@ mod native_lookup {
             .map_err(|_| "lookup shard cache lock poisoned".to_owned())?;
 
         let needs_reload = match guard.as_ref() {
-            Some(cached) => {
-                cached.pack_source != desired_source || cached.privacy_mode != effective_mode
-            }
+            Some(cached) => cached.pack_source != desired_source,
             None => true,
         };
 
         if needs_reload {
             let shards = match dir_override {
-                Some(ref dir) => IsolatedShardManager::open_dir(dir, effective_mode).map_err(|e| {
-                    format!(
-                        "failed to open isolated lookup shards from `{}`: {e}",
-                        dir.display()
-                    )
-                })?,
-                None => open_in_memory_seed_pack(effective_mode)
+                Some(ref dir) => {
+                    IsolatedShardManager::open_dir(dir, LookupPrivacyMode::StrictOffline).map_err(
+                        |e| {
+                            format!(
+                                "failed to open isolated lookup shards from `{}`: {e}",
+                                dir.display()
+                            )
+                        },
+                    )?
+                }
+                None => open_in_memory_seed_pack(LookupPrivacyMode::StrictOffline)
                     .map_err(|e| format!("failed to initialize bundled lookup seed pack: {e}"))?,
             };
             *guard = Some(CachedLookupRuntime {
                 pack_source: desired_source,
-                privacy_mode: effective_mode,
                 shards,
             });
         }
@@ -890,14 +1007,15 @@ mod native_lookup {
         let runtime = guard
             .as_ref()
             .ok_or_else(|| "lookup shard runtime uninitialized".to_owned())?;
-        f(&runtime.shards, &runtime.pack_source)
+        f(&runtime.shards, &runtime.pack_source, pack_warning)
     }
 
     /// Returns status, shard inventory, row counts, and active zero-egress privacy mode for the
     /// offline-first `bondsmith-lookup` engine (`lookup_get_status`).
     pub fn lookup_get_status_impl() -> Result<LookupStatusDto, String> {
-        let zero_egress_enforced = crate::capabilities::is_zero_egress_enforced();
-        with_lookup_shards(None, |shards, pack_source| {
+        let zero_egress_enforced = is_lookup_zero_egress_enforced();
+        let default_mode = parse_requested_privacy_mode(None);
+        with_lookup_shards(|shards, pack_source, pack_warning| {
             let (reaction_count, compound_count, nmr_ref_count, byoc_loaded_count) = shards
                 .row_counts()
                 .map_err(|e| format!("failed counting lookup shard rows: {e}"))?;
@@ -907,9 +1025,10 @@ mod native_lookup {
                 .map(|m| m.shard_name.clone())
                 .collect();
             Ok(LookupStatusDto {
-                privacy_mode: privacy_mode_label(shards.privacy_mode()),
+                privacy_mode: privacy_mode_label(default_mode),
                 zero_egress_enforced,
                 pack_source: pack_source.to_owned(),
+                pack_warning,
                 loaded_shards,
                 reaction_count,
                 compound_count,
@@ -1023,14 +1142,77 @@ mod native_lookup {
         };
 
         let federated_mode = resolve_federated_mode(req.privacy_mode.as_deref());
-        let mut resp = with_lookup_shards(req.privacy_mode.as_deref(), |shards, _| {
+        let mut resp = with_lookup_shards(|shards, _, _| {
             lookup_reaction_precedents(shards, &query)
                 .map_err(|e| format!("reaction precedent lookup failed: {e}"))
         })?;
-        with_federated_gateway(federated_mode, |gw| {
+        resp.privacy_mode_used = federated_mode.as_lookup_privacy_mode();
+        resp.effective_privacy_mode = Some(federated_mode.as_label().to_owned());
+        if let Err(init_err) = with_federated_gateway(federated_mode, |gw| {
             enrich_reactions_with_federated(gw, federated_mode, &query, &mut resp);
-        });
+        }) {
+            let audit = resp
+                .federated_audit
+                .get_or_insert_with(|| FederatedLookupSummary {
+                    requested_mode: federated_mode,
+                    effective_mode: FederatedQueryMode::StrictOffline,
+                    ..FederatedLookupSummary::default()
+                });
+            audit.effective_mode = FederatedQueryMode::StrictOffline;
+            audit.notes.push(init_err);
+            resp.privacy_mode_used = LookupPrivacyMode::StrictOffline;
+            resp.effective_privacy_mode = Some(FederatedQueryMode::StrictOffline.as_label().to_owned());
+        }
         Ok(resp)
+    }
+
+    fn merge_local_compound_hits_into(
+        target: &mut CompoundLookupResponse,
+        local: CompoundLookupResponse,
+    ) {
+        target.exact_match |= local.exact_match;
+        if target.novelty_status == NoveltyStatus::NoLocalPriorArtFound {
+            target.novelty_status = local.novelty_status;
+        } else if local.novelty_status == NoveltyStatus::ExactPriorArtFound {
+            target.novelty_status = NoveltyStatus::ExactPriorArtFound;
+        }
+        if target.connectivity_layer.is_none() {
+            target.connectivity_layer = local.connectivity_layer;
+        }
+        if local.patent_family_count > target.patent_family_count {
+            target.patent_family_count = local.patent_family_count;
+        }
+        target.earliest_priority_year = match (target.earliest_priority_year, local.earliest_priority_year) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        for hit in local.surechembl_hits {
+            if !target
+                .surechembl_hits
+                .iter()
+                .any(|existing| existing.record_id == hit.record_id)
+            {
+                target.surechembl_hits.push(hit);
+            }
+        }
+        target.uspto_reaction_count = target.uspto_reaction_count.max(local.uspto_reaction_count);
+        if target.chembl_summary.is_none() {
+            target.chembl_summary = local.chembl_summary;
+        }
+        for hit in local.byoc_hits {
+            if !target.byoc_hits.contains(&hit) {
+                target.byoc_hits.push(hit);
+            }
+        }
+        for link in local.external_links {
+            let norm_url = link.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !target.external_links.iter().any(|e| {
+                (e.id_type == link.id_type && e.identifier == link.identifier)
+                    || e.url.trim().trim_end_matches('/').to_ascii_lowercase() == norm_url
+            }) {
+                target.external_links.push(link);
+            }
+        }
     }
 
     /// Queries SureChEMBL (`CC BY 4.0`), USPTO (`CC0`), isolated ChEMBL (`CC BY-SA 3.0`), and
@@ -1079,7 +1261,7 @@ mod native_lookup {
         };
 
         let federated_mode = resolve_federated_mode(req.privacy_mode.as_deref());
-        let mut resp = with_lookup_shards(req.privacy_mode.as_deref(), |shards, _| {
+        let mut resp = with_lookup_shards(|shards, _, _| {
             let mut resp = lookup_compound_novelty(shards, &primary_query)
                 .map_err(|e| format!("compound novelty lookup failed: {e}"))?;
             // If only `query` was supplied and no name match was found, try matching `query` as SMILES.
@@ -1104,9 +1286,66 @@ mod native_lookup {
             }
             Ok(resp)
         })?;
-        with_federated_gateway(federated_mode, |gw| {
+        let had_local_inchikey = resp.query_inchikey.is_some();
+        resp.privacy_mode_used = federated_mode.as_lookup_privacy_mode();
+        resp.effective_privacy_mode = Some(federated_mode.as_label().to_owned());
+
+        if let Err(init_err) = with_federated_gateway(federated_mode, |gw| {
             enrich_compound_with_federated(gw, federated_mode, &primary_query, &mut resp);
-        });
+            // If online `name` lookup returned 404/no hits and only `query` was supplied, retry
+            // federated lookup passing `query` as SMILES.
+            if federated_mode == FederatedQueryMode::FederatedOpenAllowlist
+                && resp.federated_compounds.is_empty()
+                && resp.query_inchikey.is_none()
+                && primary_query.smiles.is_none()
+                && primary_query.inchikey.is_none()
+                && let Some(ref q_as_smiles) = primary_query.name
+            {
+                let smiles_query = CompoundLookupQuery {
+                    inchikey: None,
+                    smiles: Some(q_as_smiles.clone()),
+                    name: None,
+                    include_connectivity_layer_matches: include_connectivity,
+                    include_byoc,
+                    include_chembl_share_alike,
+                };
+                enrich_compound_with_federated(gw, federated_mode, &smiles_query, &mut resp);
+            }
+        }) {
+            let audit = resp
+                .federated_audit
+                .get_or_insert_with(|| FederatedLookupSummary {
+                    requested_mode: federated_mode,
+                    effective_mode: FederatedQueryMode::StrictOffline,
+                    ..FederatedLookupSummary::default()
+                });
+            audit.effective_mode = FederatedQueryMode::StrictOffline;
+            audit.notes.push(init_err);
+            resp.privacy_mode_used = LookupPrivacyMode::StrictOffline;
+            resp.effective_privacy_mode =
+                Some(FederatedQueryMode::StrictOffline.as_label().to_owned());
+        }
+
+        // If online PubChem/ChEMBL lookup resolved a previously-`None` `query_inchikey`,
+        // re-query local shards with that InChIKey and merge local patent/novelty hits!
+        if !had_local_inchikey
+            && let Some(resolved_ik) = resp.query_inchikey.clone()
+            && let Ok(local_res) = with_lookup_shards(|shards, _, _| {
+                let ik_query = CompoundLookupQuery {
+                    inchikey: Some(resolved_ik.clone()),
+                    smiles: None,
+                    name: None,
+                    include_connectivity_layer_matches: include_connectivity,
+                    include_byoc,
+                    include_chembl_share_alike,
+                };
+                lookup_compound_novelty(shards, &ik_query)
+                    .map_err(|e| format!("local InChIKey follow-up lookup failed: {e}"))
+            })
+        {
+            merge_local_compound_hits_into(&mut resp, local_res);
+        }
+
         Ok(resp)
     }
 
@@ -1155,7 +1394,7 @@ mod native_lookup {
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
             .map(str::to_owned);
 
-        with_lookup_shards(None, |shards, _| {
+        with_lookup_shards(|shards, _, _| {
             if inchikey.is_none()
                 && let Some(ref smi) = smiles
             {
@@ -1205,6 +1444,140 @@ mod native_lookup {
             other => Err(format!(
                 "unsupported depositor_license `{other}` (ORD deposits require `cc_by_sa_4` / `CC-BY-SA-4.0` or `cc0` / `CC0-1.0`)"
             )),
+        }
+    }
+
+    fn solvent_looks_like_smiles(raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() || s.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let lower = s.to_ascii_lowercase();
+        const PLAIN_SOLVENT_NAMES: &[&str] = &[
+            "thf",
+            "dmf",
+            "dmso",
+            "dcm",
+            "cdcl3",
+            "chcl3",
+            "ch2cl2",
+            "meoh",
+            "etoh",
+            "mecn",
+            "h2o",
+            "d2o",
+            "water",
+            "toluene",
+            "benzene",
+            "acetone",
+            "dioxane",
+            "1,4-dioxane",
+            "dme",
+            "nmp",
+            "dmac",
+            "pyridine",
+            "acoh",
+            "tfa",
+            "etoac",
+            "et2o",
+            "mtbe",
+            "hexane",
+            "heptane",
+            "pentane",
+            "2-methf",
+            "iproh",
+            "tbuoh",
+            "phme",
+            "dce",
+            "hmpa",
+            "anisole",
+            "cyrene",
+            "dmc",
+            "iproac",
+            "dmso-d6",
+            "cd3od",
+            "cd3cn",
+            "c6d6",
+            "acetone-d6",
+            "thf-d8",
+            "dmf-d7",
+            "toluene-d8",
+            "pyridine-d5",
+            "chloroform",
+            "methanol",
+            "ethanol",
+            "acetonitrile",
+            "dichloromethane",
+        ];
+        if PLAIN_SOLVENT_NAMES.contains(&lower.as_str()) {
+            return false;
+        }
+        chem_model::naming::scene_from_smiles(s, chem_model::DEFAULT_STYLE_ID, 14.4).is_some()
+    }
+
+    fn sha256_hex_str(s: &str) -> String {
+        let digest = Sha256::digest(s.as_bytes());
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    fn strip_empty_solvent_smiles_identifiers(bundle: &mut OrdDepositBundle) {
+        let mut modified = false;
+        if let Some(inputs) = bundle
+            .ord_reaction_json
+            .get_mut("inputs")
+            .and_then(Value::as_object_mut)
+        {
+            for input_val in inputs.values_mut() {
+                if let Some(comps) = input_val.get_mut("components").and_then(Value::as_array_mut) {
+                    for comp in comps {
+                        let is_solvent = comp
+                            .get("reaction_role")
+                            .and_then(Value::as_str)
+                            .is_some_and(|r| r.eq_ignore_ascii_case("SOLVENT"));
+                        if is_solvent
+                            && let Some(ids) =
+                                comp.get_mut("identifiers").and_then(Value::as_array_mut)
+                        {
+                            let before = ids.len();
+                            ids.retain(|id| {
+                                let is_empty_smiles = id
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| t == "SMILES")
+                                    && id
+                                        .get("value")
+                                        .and_then(Value::as_str)
+                                        .is_none_or(|v| v.trim().is_empty());
+                                !is_empty_smiles
+                            });
+                            if ids.len() != before {
+                                modified = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if modified
+            && let Ok(ord_str) = serde_json::to_string_pretty(&bundle.ord_reaction_json)
+        {
+            let new_ord_sha = sha256_hex_str(&ord_str);
+            bundle.ord_json_sha256 = new_ord_sha.clone();
+            if let Some(manifest_obj) = bundle.nmredata_manifest_json.as_object_mut() {
+                manifest_obj.insert("ord_reaction_sha256".to_owned(), Value::String(new_ord_sha));
+            }
+            if let Ok(manifest_str) = serde_json::to_string_pretty(&bundle.nmredata_manifest_json) {
+                bundle.manifest_sha256 = sha256_hex_str(&manifest_str);
+                bundle.bundle_sha256 = sha256_hex_str(&format!(
+                    "{}:{}",
+                    bundle.ord_json_sha256, bundle.manifest_sha256
+                ));
+            }
         }
     }
 
@@ -1312,9 +1685,14 @@ mod native_lookup {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    let solv_smiles = if solvent_looks_like_smiles(solv) {
+                        solv.to_owned()
+                    } else {
+                        String::new()
+                    };
                     components.push(OrdComponentInput {
                         name: solv.to_owned(),
-                        smiles: solv.to_owned(),
+                        smiles: solv_smiles,
                         inchikey: None,
                         role: OrdComponentRole::Solvent,
                         equiv: None,
@@ -1356,8 +1734,10 @@ mod native_lookup {
             notes: req.notes.clone(),
         };
 
-        export_verified_ord_deposit(&core_req)
-            .map_err(|e| format!("verified ORD export failed: {e}"))
+        let mut bundle = export_verified_ord_deposit(&core_req)
+            .map_err(|e| format!("verified ORD export failed: {e}"))?;
+        strip_empty_solvent_smiles_identifiers(&mut bundle);
+        Ok(bundle)
     }
 }
 
@@ -1604,5 +1984,133 @@ mod tests {
         })
         .expect("ord export ready");
         assert!(ord_ready.ready_for_public_submission);
+
+        // 7. FIX-4: ORD solvent omits "SMILES" for plain names like "THF"/"DMF"/"CDCl3"
+        //    and retains "SMILES" for valid SMILES like "C1CCOC1".
+        let ord_plain_solv = lookup_export_verified_ord_impl(&OrdDepositRequestDto {
+            title: "THF reaction".to_owned(),
+            reaction_smiles: "COc1ccc(Br)cc1>>COc1ccccc1".to_owned(),
+            conditions_json: Some(r#"{"solvent":"THF"}"#.to_owned()),
+            depositor_license: "cc0".to_owned(),
+            ..OrdDepositRequestDto::default()
+        })
+        .expect("ord plain solvent");
+        let inputs = ord_plain_solv.ord_reaction_json["inputs"]
+            .as_object()
+            .unwrap();
+        let solv_comp = inputs
+            .values()
+            .flat_map(|v| v["components"].as_array().unwrap())
+            .find(|c| c["reaction_role"] == "SOLVENT")
+            .expect("solvent component");
+        let solv_ids = solv_comp["identifiers"].as_array().unwrap();
+        assert!(
+            !solv_ids.iter().any(|i| i["type"] == "SMILES"),
+            "plain solvent name THF must NOT emit a SMILES identifier: {solv_ids:?}"
+        );
+        assert!(
+            solv_ids
+                .iter()
+                .any(|i| i["type"] == "NAME" && i["value"] == "THF")
+        );
+
+        let ord_smiles_solv = lookup_export_verified_ord_impl(&OrdDepositRequestDto {
+            title: "SMILES solvent reaction".to_owned(),
+            reaction_smiles: "COc1ccc(Br)cc1>>COc1ccccc1".to_owned(),
+            conditions_json: Some(r#"{"solvent":"C1CCOC1"}"#.to_owned()),
+            depositor_license: "cc0".to_owned(),
+            ..OrdDepositRequestDto::default()
+        })
+        .expect("ord smiles solvent");
+        let smi_inputs = ord_smiles_solv.ord_reaction_json["inputs"]
+            .as_object()
+            .unwrap();
+        let smi_solv_comp = smi_inputs
+            .values()
+            .flat_map(|v| v["components"].as_array().unwrap())
+            .find(|c| c["reaction_role"] == "SOLVENT")
+            .expect("solvent component");
+        let smi_solv_ids = smi_solv_comp["identifiers"].as_array().unwrap();
+        assert!(
+            smi_solv_ids
+                .iter()
+                .any(|i| i["type"] == "SMILES" && i["value"] == "C1CCOC1"),
+            "valid solvent SMILES must emit SMILES identifier: {smi_solv_ids:?}"
+        );
+
+        // 8. FIX-4: `effective_privacy_mode` populated on reaction & compound lookup responses.
+        assert_eq!(
+            rxn_res.effective_privacy_mode.as_deref(),
+            Some("strict_offline")
+        );
+        assert_eq!(
+            cmp_res.effective_privacy_mode.as_deref(),
+            Some("strict_offline")
+        );
+
+        // 9. FIX-4: 1-level nested pack dir discovery.
+        let nested_root = std::env::temp_dir().join(format!(
+            "bondsmith_fix4_pack_probe_{}",
+            Uuid::now_v7().simple()
+        ));
+        let nested_inner = nested_root.join("release-v1");
+        std::fs::create_dir_all(&nested_inner).unwrap();
+        let sp = ShardPaths::from_dir(&nested_inner);
+        for f in [
+            &sp.uspto_cc0,
+            &sp.ord_cc_by_sa_4,
+            &sp.chembl_cc_by_sa_3,
+            &sp.surechembl_cc_by_4,
+            &sp.open_nmr_cc0_ccby,
+            &sp.openalex_cc0_meta,
+        ] {
+            std::fs::write(f, b"sqlite").unwrap();
+        }
+        assert_eq!(
+            native_lookup::find_pack_dir_in(&nested_root),
+            Some(nested_inner.clone())
+        );
+        let _ = std::fs::remove_dir_all(&nested_root);
+    }
+
+    #[test]
+    fn bh7_p0_4_pda_homogeneity_succeeds_from_cached_bytes_after_source_file_deleted() {
+        let v05 = V05SessionState::new();
+        let mzml_xml = synthetic_pda_mzml(0.65);
+        let tmp_mzml = std::env::temp_dir().join(format!(
+            "bondsmith_bh7_p0_4_{}.mzML",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::write(&tmp_mzml, mzml_xml.as_bytes()).expect("write temp .mzML");
+
+        crate::v05_engine::ms_load_mzml_impl(&tmp_mzml.to_string_lossy(), &v05)
+            .expect("load mzML via ms_load_mzml_impl");
+
+        // Simulate temporary file cleanup (e.g. WASM InputFile::drop) AND clear pre-extracted
+        // pda_matrix so we specifically exercise the cached raw_mzml_bytes fallback path.
+        std::fs::remove_file(&tmp_mzml).expect("remove temp .mzML");
+        {
+            let mut guard = v05.inner.lock().unwrap();
+            let active = guard.active_mzml.as_mut().expect("active_mzml cached");
+            assert!(
+                active.raw_mzml_bytes.is_some(),
+                "ms_load_mzml_impl must cache bounded raw_mzml_bytes"
+            );
+            active.pda_matrix = None;
+        }
+
+        let report = ms_analyze_pda_homogeneity_impl(
+            &PdaHomogeneityRequest {
+                mzml_path: None,
+                mzml_bytes_b64: None,
+                start_min: 4.2,
+                end_min: 5.8,
+                noise_floor_au: Some(0.01),
+            },
+            Some(&v05),
+        )
+        .expect("PDA homogeneity must succeed from cached raw_mzml_bytes after file deletion");
+        assert!(report.is_homogeneous);
+        assert!(!report.saturation_warning);
     }
 }

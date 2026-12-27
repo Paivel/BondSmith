@@ -3312,6 +3312,11 @@ fn update_drawing_extents(drawing_xml: &str, cx_emu: i64, cy_emu: i64) -> String
     updated
 }
 
+const MAX_DOCX_ENTRIES: usize = 2_048;
+const MAX_DOCX_PART_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DOCX_ENTRY_BYTES: u64 = MAX_DOCX_PART_BYTES;
+const MAX_DOCX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Updates tagged `word/media/` figures and `bs_exp_<cmpd_id>` compound experimental blocks inside
 /// an existing `.docx` archive **in-place**:
 /// - Preserves 100% of untouched co-author prose, `word/comments.xml` (+ inline comment anchors),
@@ -3326,14 +3331,27 @@ pub fn patch_docx_in_place(
     let mut archive = ZipArchive::new(Cursor::new(existing_docx))
         .map_err(|e| DocxPatchError::InvalidZip(e.to_string()))?;
 
+    if archive.len() > MAX_DOCX_ENTRIES {
+        return Err(DocxPatchError::InvalidZip(format!(
+            "DOCX archive contains {} entries, exceeding limit of {MAX_DOCX_ENTRIES}",
+            archive.len()
+        )));
+    }
+
     let mut entry_order: Vec<String> = Vec::with_capacity(archive.len());
     let mut entry_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut entry_methods: BTreeMap<String, CompressionMethod> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
 
     for idx in 0..archive.len() {
         let mut file = archive
             .by_index(idx)
             .map_err(|e| DocxPatchError::InvalidZip(e.to_string()))?;
+        if file.is_symlink() {
+            return Err(DocxPatchError::InvalidZip(format!(
+                "refusing symlink ZIP entry at index {idx}"
+            )));
+        }
         let name = file
             .enclosed_name()
             .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
@@ -3341,9 +3359,22 @@ pub fn patch_docx_in_place(
                 DocxPatchError::InvalidZip(format!("unsafe or non-UTF8 ZIP entry at index {idx}"))
             })?;
         let method = file.compression();
-        let mut buf = Vec::with_capacity(file.size().min(16 * 1024 * 1024) as usize);
-        file.read_to_end(&mut buf)
+        let mut buf = Vec::with_capacity(file.size().min(64 * 1024) as usize);
+        (&mut file)
+            .take(MAX_DOCX_PART_BYTES + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| DocxPatchError::InvalidZip(format!("reading `{name}`: {e}")))?;
+        if (buf.len() as u64) > MAX_DOCX_PART_BYTES {
+            return Err(DocxPatchError::InvalidZip(format!(
+                "DOCX entry `{name}` exceeds single-entry decompressed limit of {MAX_DOCX_ENTRY_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        if total_bytes > MAX_DOCX_TOTAL_BYTES {
+            return Err(DocxPatchError::InvalidZip(format!(
+                "DOCX archive decompressed size exceeds total limit of {MAX_DOCX_TOTAL_BYTES} bytes"
+            )));
+        }
         if !entry_bytes.contains_key(&name) {
             entry_order.push(name.clone());
         }
@@ -3736,20 +3767,45 @@ pub fn patch_docx_in_place(
 pub fn read_docx_archive_parts(docx: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, DocxPatchError> {
     let mut archive = ZipArchive::new(Cursor::new(docx))
         .map_err(|e| DocxPatchError::InvalidZip(e.to_string()))?;
+    if archive.len() > MAX_DOCX_ENTRIES {
+        return Err(DocxPatchError::InvalidZip(format!(
+            "DOCX archive contains {} entries, exceeding limit of {MAX_DOCX_ENTRIES}",
+            archive.len()
+        )));
+    }
     let mut map = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
     for idx in 0..archive.len() {
         let mut f = archive
             .by_index(idx)
             .map_err(|e| DocxPatchError::InvalidZip(e.to_string()))?;
+        if f.is_symlink() {
+            return Err(DocxPatchError::InvalidZip(format!(
+                "refusing symlink ZIP entry at index {idx}"
+            )));
+        }
         let name = f
             .enclosed_name()
             .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
             .ok_or_else(|| {
                 DocxPatchError::InvalidZip(format!("unsafe or non-UTF8 ZIP entry at index {idx}"))
             })?;
-        let mut buf = Vec::with_capacity(f.size().min(16 * 1024 * 1024) as usize);
-        f.read_to_end(&mut buf)
+        let mut buf = Vec::with_capacity(f.size().min(64 * 1024) as usize);
+        (&mut f)
+            .take(MAX_DOCX_PART_BYTES + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| DocxPatchError::InvalidZip(format!("reading `{name}`: {e}")))?;
+        if (buf.len() as u64) > MAX_DOCX_PART_BYTES {
+            return Err(DocxPatchError::InvalidZip(format!(
+                "DOCX entry `{name}` exceeds single-entry decompressed limit of {MAX_DOCX_PART_BYTES} bytes"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        if total_bytes > MAX_DOCX_TOTAL_BYTES {
+            return Err(DocxPatchError::InvalidZip(format!(
+                "DOCX archive decompressed size exceeds total limit of {MAX_DOCX_TOTAL_BYTES} bytes"
+            )));
+        }
         map.insert(name, buf);
     }
     Ok(map)
@@ -4021,5 +4077,159 @@ mod tests {
         assert!(bm2.inner_xml.contains("<w:ins "));
         assert!(bm2.inner_xml.contains("5b"));
         assert!(bm2.inner_xml.contains("87%"));
+    }
+
+    #[test]
+    fn patch_docx_in_place_rejects_zip_bombs_symlinks_and_entry_floods() {
+        let zopts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+
+        // 1. Entry count > MAX_DOCX_ENTRIES
+        let too_many_entries = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            for i in 0..=MAX_DOCX_ENTRIES {
+                zw.start_file(format!("e{i}.txt"), zopts).unwrap();
+            }
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = patch_docx_in_place(&too_many_entries, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding limit"),
+            "expected entry-limit error, got {err}"
+        );
+
+        // 2. Symlink entry
+        let with_symlink = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            zw.add_symlink("word/link.xml", "/etc/passwd", zopts)
+                .unwrap();
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = patch_docx_in_place(&with_symlink, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink error, got {err}"
+        );
+
+        // 3. Single-entry decompressed bomb (> 32 MiB of zeros compresses to ~35 KiB)
+        let single_entry_bomb = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            zw.start_file("word/document.xml", zopts).unwrap();
+            let chunk = vec![b'A'; 1024 * 1024];
+            for _ in 0..33 {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = patch_docx_in_place(&single_entry_bomb, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("single-entry decompressed limit"),
+            "expected single-entry limit error, got {err}"
+        );
+
+        // 4. Cumulative total decompressed size > 128 MiB (5 x 28 MiB = 140 MiB)
+        let total_bomb = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            let chunk = vec![b'B'; 1024 * 1024];
+            for k in 0..5 {
+                zw.start_file(format!("word/media/blob_{k}.bin"), zopts)
+                    .unwrap();
+                for _ in 0..28 {
+                    zw.write_all(&chunk).unwrap();
+                }
+            }
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = patch_docx_in_place(&total_bomb, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("total limit"),
+            "expected total-size limit error, got {err}"
+        );
+    }
+
+    #[test]
+    fn read_docx_archive_parts_rejects_zip_bombs_symlinks_and_entry_floods() {
+        let zopts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+
+        // 1. Entry count > MAX_DOCX_ENTRIES
+        let too_many_entries = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            for i in 0..=MAX_DOCX_ENTRIES {
+                zw.start_file(format!("e{i}.txt"), zopts).unwrap();
+            }
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = read_docx_archive_parts(&too_many_entries).unwrap_err();
+        assert!(
+            matches!(err, DocxPatchError::InvalidZip(ref msg) if msg.contains("exceeding limit")),
+            "expected InvalidZip entry-limit error, got {err:?}"
+        );
+
+        // 2. Symlink entry
+        let with_symlink = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            zw.add_symlink("word/link.xml", "/etc/passwd", zopts)
+                .unwrap();
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = read_docx_archive_parts(&with_symlink).unwrap_err();
+        assert!(
+            matches!(err, DocxPatchError::InvalidZip(ref msg) if msg.contains("symlink")),
+            "expected InvalidZip symlink error, got {err:?}"
+        );
+
+        // 3. Single-entry decompressed bomb (> MAX_DOCX_PART_BYTES)
+        let single_entry_bomb = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            zw.start_file("word/document.xml", zopts).unwrap();
+            let chunk = vec![b'A'; 1024 * 1024];
+            for _ in 0..33 {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = read_docx_archive_parts(&single_entry_bomb).unwrap_err();
+        assert!(
+            matches!(err, DocxPatchError::InvalidZip(ref msg) if msg.contains("single-entry decompressed limit")),
+            "expected InvalidZip single-entry limit error, got {err:?}"
+        );
+
+        // 4. Cumulative total decompressed size > MAX_DOCX_TOTAL_BYTES
+        let total_bomb = {
+            let mut cur = Cursor::new(Vec::new());
+            let mut zw = ZipWriter::new(&mut cur);
+            let chunk = vec![b'B'; 1024 * 1024];
+            for k in 0..5 {
+                zw.start_file(format!("word/media/blob_{k}.bin"), zopts)
+                    .unwrap();
+                for _ in 0..28 {
+                    zw.write_all(&chunk).unwrap();
+                }
+            }
+            zw.finish().unwrap();
+            cur.into_inner()
+        };
+        let err = read_docx_archive_parts(&total_bomb).unwrap_err();
+        assert!(
+            matches!(err, DocxPatchError::InvalidZip(ref msg) if msg.contains("total limit")),
+            "expected InvalidZip total-size limit error, got {err:?}"
+        );
     }
 }

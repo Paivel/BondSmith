@@ -790,10 +790,15 @@ pub fn merge_atoms(
         return Err(format!("atom {drop_id} not found"));
     };
 
-    if g.superatoms
-        .iter()
-        .any(|s| s.attachment_atom == keep_id || s.attachment_atom == drop_id)
-    {
+    if g.superatoms.iter().any(|s| {
+        s.attachment_atom == keep_id
+            || s.attachment_atom == drop_id
+            || (!s.collapsed
+                && s.internal_subgraph
+                    .atoms
+                    .iter()
+                    .any(|a| a.id == keep_id || a.id == drop_id))
+    }) {
         return Err(
             "cannot merge overlapping atoms: one or both atoms belong to a superatom group"
                 .to_owned(),
@@ -926,6 +931,7 @@ pub fn merge_atoms(
         rc.ring_atom_ids = migrated;
     }
 
+    scheme_ops::rewrite_group_atom_id(g, drop_id, keep_id);
     prune_dangling(g);
     recompute_implicit_h(g);
     Ok((keep_id, drop_id))
@@ -1572,19 +1578,24 @@ fn parse_element_label(text: &str) -> Option<(String, i8)> {
         "+" => 1,
         "-" | "\u{2212}" => -1,
         r => {
-            let sign = if r.contains('+') {
-                1
-            } else if r.contains('-') {
-                -1
-            } else {
-                return None;
+            let has_plus = r.contains('+');
+            let has_minus = r.contains('-') || r.contains('\u{2212}');
+            let sign: i8 = match (has_plus, has_minus) {
+                (true, false) => 1,
+                (false, true) => -1,
+                _ => return None,
             };
-            let digits: String = r.chars().filter(char::is_ascii_digit).collect();
-            let mag: i8 = digits.parse().ok()?;
-            if r.trim_matches(|c: char| c.is_ascii_digit()).len() != 1 {
+            let non_digit_count = r.chars().filter(|c| !c.is_ascii_digit()).count();
+            if non_digit_count != 1 {
                 return None;
             }
-            sign * mag
+            let trimmed_sign = r.trim_matches(|c: char| c.is_ascii_digit());
+            if trimmed_sign.chars().count() != 1 {
+                return None;
+            }
+            let digits: String = r.chars().filter(char::is_ascii_digit).collect();
+            let mag: i8 = digits.parse().ok()?;
+            sign.checked_mul(mag)?
         }
     };
     Some((symbol.to_owned(), charge))

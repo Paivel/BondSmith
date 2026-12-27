@@ -391,8 +391,12 @@ enum AsdfToken {
 
 /// Parse an ASCII numeric prefix starting at `bytes[*pos]`.
 /// Handles AFFN/PAC signed floats and scientific notation (`1.5E-03`, `1e+5`) while avoiding
-/// consuming SQZ pseudo-digits (`E` followed by digits without decimal point or sign).
-fn parse_ascii_number(bytes: &[u8], pos: &mut usize) -> Result<f64, SpectraIoError> {
+/// consuming SQZ pseudo-digits (`E`/`e` = `+5`/`-5`) when `allow_unsigned_exp` is `false`.
+fn parse_ascii_number(
+    bytes: &[u8],
+    pos: &mut usize,
+    allow_unsigned_exp: bool,
+) -> Result<f64, SpectraIoError> {
     let start = *pos;
     if *pos < bytes.len() && (bytes[*pos] == b'+' || bytes[*pos] == b'-') {
         *pos += 1;
@@ -416,10 +420,9 @@ fn parse_ascii_number(bytes: &[u8], pos: &mut usize) -> Result<f64, SpectraIoErr
     }
     // Check for scientific notation exponent:
     // 1. Explicitly signed `[Ee][+-][0-9]+` (e.g. `1.5E-03`, `1e+5`) is always an exponent.
-    // 2. Unsigned `[Ee][0-9]+` (e.g. `1.23E5`, `100e3`) is consumed as an exponent when the
-    //    exponent digits terminate at whitespace/delimiter/PAC sign/EOL (never when immediately
-    //    followed by ASDF pseudo-digits such as `10.00E25e10`, and never consuming the only Y
-    //    value of a single-point SQZ line like `0.0E5` where `start == 0` and EOL follows).
+    // 2. Unsigned `[Ee][0-9]+` is only allowed when `allow_unsigned_exp` is true; in ASDF
+    //    `XYDATA`, `'E'`/`'e'` are SQZ pseudo-digits (`+5`/`-5`), so packed tokens like
+    //    `100e50` or `10.0E50+20` must not be misparsed as scientific notation.
     if *pos < bytes.len() && (bytes[*pos] == b'e' || bytes[*pos] == b'E') {
         let next = bytes.get(*pos + 1).copied();
         let next2 = bytes.get(*pos + 2).copied();
@@ -430,7 +433,7 @@ fn parse_ascii_number(bytes: &[u8], pos: &mut usize) -> Result<f64, SpectraIoErr
             while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
                 *pos += 1;
             }
-        } else if next.is_some_and(|c| c.is_ascii_digit()) {
+        } else if allow_unsigned_exp && next.is_some_and(|c| c.is_ascii_digit()) {
             let mut exp_end = *pos + 1;
             while exp_end < bytes.len() && bytes[exp_end].is_ascii_digit() {
                 exp_end += 1;
@@ -535,7 +538,7 @@ fn tokenize_asdf_line(line: &str) -> Result<Vec<AsdfToken>, SpectraIoError> {
         }
         let tok = match b {
             b'0'..=b'9' | b'+' | b'-' | b'.' => {
-                AsdfToken::Absolute(parse_ascii_number(bytes, &mut pos)?)
+                AsdfToken::Absolute(parse_ascii_number(bytes, &mut pos, false)?)
             }
             // SQZ positive: '@' = +0, 'A'..='I' = +1..=+9
             b'@' => AsdfToken::Absolute(parse_pseudo_signed(bytes, &mut pos, 1.0, 0)?),
@@ -1535,18 +1538,23 @@ fn parse_jcamp_1d_with_hash(text: &str, sha256: String) -> Result<JcampSpectrum1
                         y_factor: blk.y_factor,
                     };
                 }
-                "END" if blk.out_real.is_some() => {
-                    let finished = std::mem::replace(&mut blk, BlockState::new(&link_defaults));
-                    let (cand, is_peak_table) = finished.finalize(&sha256)?;
-                    if (!cand.is_fid && !is_peak_table) || !is_link {
-                        return Ok(cand);
-                    }
-                    if is_peak_table {
-                        if saved_peak_table.is_none() {
-                            saved_peak_table = Some(cand);
+                "END" => {
+                    if blk.out_real.is_some() {
+                        let finished =
+                            std::mem::replace(&mut blk, BlockState::new(&link_defaults));
+                        let (cand, is_peak_table) = finished.finalize(&sha256)?;
+                        if (!cand.is_fid && !is_peak_table) || !is_link {
+                            return Ok(cand);
                         }
-                    } else if saved_fid.is_none() {
-                        saved_fid = Some(cand);
+                        if is_peak_table {
+                            if saved_peak_table.is_none() {
+                                saved_peak_table = Some(cand);
+                            }
+                        } else if saved_fid.is_none() {
+                            saved_fid = Some(cand);
+                        }
+                    } else if is_link {
+                        blk = BlockState::new(&link_defaults);
                     }
                 }
                 _ => {}

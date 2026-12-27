@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   lookupExportVerifiedOrd,
   type OrdDepositBundleDto,
@@ -31,6 +31,60 @@ function downloadJsonFile(data: unknown, fileName: string): void {
   }
 }
 
+function deriveInitialReactionSmiles(
+  compounds: readonly SiCompoundEntry[],
+  stoichTable?: StoichTableDto | null,
+): string {
+  const reactants: string[] = [];
+  const agents: string[] = [];
+  const products: string[] = [];
+  if (stoichTable && stoichTable.rows.length > 0) {
+    for (const row of stoichTable.rows) {
+      const smi = row.smiles?.trim();
+      if (!smi) continue;
+      if (row.role === "product") products.push(smi);
+      else if (row.role === "reactant") reactants.push(smi);
+      else agents.push(smi);
+    }
+  }
+  if (reactants.length > 0 && products.length > 0) {
+    return `${reactants.join(".")}>${agents.join(".")}>${products.join(".")}`;
+  }
+  const existingRxn = compounds.find((c) => c.smiles?.includes(">"))?.smiles?.trim();
+  if (existingRxn) return existingRxn;
+  const distinctSmiles = compounds
+    .map((c) => c.smiles?.trim() ?? "")
+    .filter((s) => s.length > 0);
+  if (distinctSmiles.length >= 2) {
+    const first = distinctSmiles[0]!;
+    const last = distinctSmiles[distinctSmiles.length - 1]!;
+    if (first !== last) {
+      return `${first}>>${last}`;
+    }
+  }
+  return "";
+}
+
+function validateReactionSmilesInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "Enter a valid reaction SMILES (reactants>>products or reactants>agents>products) before generating an ORD deposit.";
+  }
+  const parts = trimmed.split(">");
+  if (parts.length !== 3) {
+    return "Reaction SMILES must use 'reactants>>products' or 'reactants>agents>products' syntax.";
+  }
+  const reactants = parts[0]!.trim();
+  const products = parts[2]!.trim();
+  if (!reactants || !products) {
+    return "Reaction SMILES requires both non-empty reactants and non-empty products.";
+  }
+  if (reactants === products) {
+    return "Reactants and products cannot be identical (avoid A>>A placeholder).";
+  }
+  return null;
+}
+
 export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
   compounds,
   defaultTitle,
@@ -44,10 +98,23 @@ export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
   const [allowEmail, setAllowEmail] = useState(false);
   const [depositorEmail, setDepositorEmail] = useState("");
   const [notes, setNotes] = useState("");
+  const derivedReactionSmiles = useMemo(
+    () => deriveInitialReactionSmiles(compounds, stoichTable),
+    [compounds, stoichTable],
+  );
+  const [reactionSmilesInput, setReactionSmilesInput] = useState(derivedReactionSmiles);
+  const [reactionSmilesDirty, setReactionSmilesDirty] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [bundle, setBundle] = useState<OrdDepositBundleDto | null>(null);
   const [previewTab, setPreviewTab] = useState<"ord" | "manifest">("ord");
+
+  useEffect(() => {
+    if (!reactionSmilesDirty) {
+      setReactionSmilesInput(derivedReactionSmiles);
+    }
+  }, [derivedReactionSmiles, reactionSmilesDirty]);
 
   const reactionSlug = useMemo(() => {
     const clean = (defaultTitle || "bondsmith_rxn")
@@ -57,31 +124,26 @@ export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
     return `bs_ord_${clean || "study"}`;
   }, [defaultTitle]);
 
-  const buildReactionSmiles = useCallback((): string => {
-    const reactants: string[] = [];
-    const agents: string[] = [];
-    const products: string[] = [];
-    if (stoichTable && stoichTable.rows.length > 0) {
-      for (const row of stoichTable.rows) {
-        const smi = row.smiles?.trim();
-        if (!smi) continue;
-        if (row.role === "product") products.push(smi);
-        else if (row.role === "reactant") reactants.push(smi);
-        else agents.push(smi);
-      }
-    }
-    if (reactants.length === 0 && compounds.length > 0) {
-      reactants.push(compounds[0]!.smiles?.trim() || "c1ccccc1");
-    }
-    if (products.length === 0 && compounds.length > 0) {
-      products.push(compounds[compounds.length - 1]!.smiles?.trim() || "c1ccccc1");
-    }
-    return `${reactants.join(".")}>${agents.join(".")}>${products.join(".")}`;
-  }, [compounds, stoichTable]);
+  const reactionSolvent = useMemo(() => {
+    const row = stoichTable?.rows.find((r) => r.role === "solvent" && r.name.trim().length > 0);
+    return row ? row.name.trim() : null;
+  }, [stoichTable]);
+
+  const handleSaveJson = useCallback((data: unknown, fileName: string) => {
+    setSaveNotice(null);
+    downloadJsonFile(data, fileName);
+    setSaveNotice(`Downloaded ${fileName}`);
+  }, []);
 
   const handleExportOrd = useCallback(async () => {
+    const validationErr = validateReactionSmilesInput(reactionSmilesInput);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
     setBusy(true);
     setError(null);
+    setSaveNotice(null);
     try {
       const primaryComp = compounds[compounds.length - 1] ?? compounds[0];
       const rawHash = primaryComp?.completeness.rawFidSha256?.trim() ?? "";
@@ -90,10 +152,10 @@ export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
       const res = await lookupExportVerifiedOrd({
         reaction_id: reactionSlug,
         title: defaultTitle || "Verified BondSmith Reaction Deposit",
-        reaction_smiles: buildReactionSmiles(),
+        reaction_smiles: reactionSmilesInput.trim(),
         conditions_json: JSON.stringify({
           atmosphere: "N2",
-          solvent: primaryComp?.completeness.solvent ?? null,
+          solvent: reactionSolvent,
         }),
         yield_pct: stoichTable?.yield_pct ?? null,
         nmredata_sha256: validSha,
@@ -113,7 +175,6 @@ export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
     }
   }, [
     allowEmail,
-    buildReactionSmiles,
     compounds,
     defaultDoiUrl,
     defaultTitle,
@@ -123,6 +184,8 @@ export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
     license,
     notes,
     reactionSlug,
+    reactionSmilesInput,
+    reactionSolvent,
     stoichTable?.yield_pct,
   ]);
 
@@ -201,6 +264,24 @@ export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
               </span>
             </label>
           </div>
+
+          <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 10.5 }}>
+            <span style={{ color: "var(--ink-secondary)" }}>
+              Reaction SMILES (required · reactants&gt;&gt;products or reactants&gt;agents&gt;products)
+            </span>
+            <input
+              type="text"
+              className="bs-si-input mono"
+              value={reactionSmilesInput}
+              onChange={(e) => {
+                setReactionSmilesInput(e.target.value);
+                setReactionSmilesDirty(true);
+                if (error) setError(null);
+              }}
+              placeholder="e.g. Brc1ccccc1.OB(O)c1ccccc1>>c1ccc(-c2ccccc2)cc1"
+              aria-label="Reaction SMILES for ORD deposit"
+            />
+          </label>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 10.5 }}>
@@ -327,24 +408,32 @@ export const OrdDepositModal: React.FC<OrdDepositModalProps> = ({
                   type="button"
                   className="secondary-btn"
                   style={{ fontSize: 10.5, padding: "3px 8px", marginLeft: "auto" }}
-                  onClick={() => downloadJsonFile(bundle.ord_reaction_json, `${bundle.reaction_id}.ord.json`)}
+                  onClick={() =>
+                    handleSaveJson(bundle.ord_reaction_json, `${bundle.reaction_id}.ord.json`)
+                  }
                 >
-                  Download ORD JSON
+                  Save ORD JSON
                 </button>
                 <button
                   type="button"
                   className="secondary-btn"
                   style={{ fontSize: 10.5, padding: "3px 8px" }}
                   onClick={() =>
-                    downloadJsonFile(
+                    handleSaveJson(
                       bundle.nmredata_manifest_json,
                       `${bundle.reaction_id}.nmredata.manifest.json`,
                     )
                   }
                 >
-                  Download Manifest
+                  Save Manifest
                 </button>
               </div>
+
+              {saveNotice && (
+                <div style={{ fontSize: 10.5, color: "var(--ok)" }} role="status">
+                  ✓ {saveNotice}
+                </div>
+              )}
 
               <pre
                 className="mono"

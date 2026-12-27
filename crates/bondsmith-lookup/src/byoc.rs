@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
@@ -7,6 +8,50 @@ use serde::{Deserialize, Serialize};
 use crate::error::LookupError;
 use crate::license_firewall::looks_like_cas_rn;
 use crate::privacy::validate_inchikey;
+
+/// Hard file-size safety cap for BYOC `.smi`/`.sdf` disk imports (64 MiB).
+const MAX_BYOC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_byoc_file_bounded(path: &Path) -> Result<String, LookupError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(LookupError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to import BYOC catalog from symlink: {}", path.display()),
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(LookupError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("BYOC catalog path is not a regular file: {}", path.display()),
+        )));
+    }
+    if meta.len() > MAX_BYOC_FILE_BYTES {
+        return Err(LookupError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "BYOC catalog file ({} bytes) exceeds {} byte safety cap",
+                meta.len(),
+                MAX_BYOC_FILE_BYTES
+            ),
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(MAX_BYOC_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_BYOC_FILE_BYTES {
+        return Err(LookupError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("BYOC catalog file exceeded {} byte safety cap", MAX_BYOC_FILE_BYTES),
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        LookupError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("BYOC catalog file is not valid UTF-8: {e}"),
+        ))
+    })
+}
 
 /// Single parsed compound from a local Bring-Your-Own-Catalog (`.sdf` or `.smi`) file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +152,25 @@ impl ByocCatalog {
         Ok(())
     }
 
+    fn run_in_savepoint<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, LookupError>,
+    ) -> Result<T, LookupError> {
+        self.conn.execute_batch("SAVEPOINT byoc_import;")?;
+        match f() {
+            Ok(val) => {
+                self.conn.execute_batch("RELEASE SAVEPOINT byoc_import;")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO SAVEPOINT byoc_import; RELEASE SAVEPOINT byoc_import;");
+                Err(err)
+            }
+        }
+    }
+
     /// Ingest a `.smi` (whitespace/tab-delimited SMILES catalog) from text.
     ///
     /// Supported columns per non-comment line:
@@ -117,90 +181,110 @@ impl ByocCatalog {
         default_supplier: &str,
         content: &str,
     ) -> Result<ByocImportSummary, LookupError> {
-        let mut imported = 0usize;
-        let mut skipped = 0usize;
-        let mut cas_stripped = 0usize;
+        self.run_in_savepoint(|| {
+            let mut imported = 0usize;
+            let mut skipped = 0usize;
+            let mut cas_stripped = 0usize;
 
-        for (line_idx, raw_line) in content.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let cols: Vec<&str> = if line.contains('\t') {
-                line.split('\t').map(str::trim).collect()
+            let safe_default_supplier = if looks_like_cas_rn(default_supplier) {
+                cas_stripped += 1;
+                "BYOC"
             } else {
-                line.split_whitespace().collect()
+                default_supplier
             };
-            if cols.is_empty() {
-                skipped += 1;
-                continue;
-            }
-            let smiles = cols[0];
-            if line_idx == 0 && smiles.eq_ignore_ascii_case("smiles") {
-                continue;
-            }
-            if smiles.is_empty() {
-                skipped += 1;
-                continue;
-            }
 
-            let catalog_id = cols
-                .get(1)
-                .filter(|s| !s.is_empty())
-                .map(|s| (*s).to_string())
-                .unwrap_or_else(|| format!("BYOC-SMI-{}", line_idx + 1));
-
-            let mut inchikey = None;
-            let mut connectivity_layer = None;
-            if let Some(raw_ik) = cols.get(2)
-                && *raw_ik != "-"
-                && !raw_ik.is_empty()
-            {
-                if looks_like_cas_rn(raw_ik) {
-                    cas_stripped += 1;
-                } else if let Ok(valid) = validate_inchikey(raw_ik) {
-                    connectivity_layer = Some(valid[0..14].to_string());
-                    inchikey = Some(valid);
+            for (line_idx, raw_line) in content.lines().enumerate() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
                 }
+                let cols: Vec<&str> = if line.contains('\t') {
+                    line.split('\t').map(str::trim).collect()
+                } else {
+                    line.split_whitespace().collect()
+                };
+                if cols.is_empty() {
+                    skipped += 1;
+                    continue;
+                }
+                let smiles = cols[0];
+                if line_idx == 0 && smiles.eq_ignore_ascii_case("smiles") {
+                    continue;
+                }
+                if smiles.is_empty() {
+                    skipped += 1;
+                    continue;
+                }
+
+                let catalog_id = match cols.get(1).copied().filter(|s| !s.is_empty()) {
+                    Some(raw_id) if looks_like_cas_rn(raw_id) => {
+                        cas_stripped += 1;
+                        format!("BYOC-SMI-{}", line_idx + 1)
+                    }
+                    Some(raw_id) => raw_id.to_string(),
+                    None => format!("BYOC-SMI-{}", line_idx + 1),
+                };
+
+                let mut inchikey = None;
+                let mut connectivity_layer = None;
+                if let Some(raw_ik) = cols.get(2)
+                    && *raw_ik != "-"
+                    && !raw_ik.is_empty()
+                {
+                    if looks_like_cas_rn(raw_ik) {
+                        cas_stripped += 1;
+                    } else if let Ok(valid) = validate_inchikey(raw_ik) {
+                        connectivity_layer = valid.get(0..14).map(str::to_string);
+                        inchikey = Some(valid);
+                    }
+                }
+
+                let supplier = match cols.get(3).copied().filter(|s| !s.is_empty() && *s != "-") {
+                    Some(raw_sup) if looks_like_cas_rn(raw_sup) => {
+                        cas_stripped += 1;
+                        safe_default_supplier
+                    }
+                    Some(raw_sup) => raw_sup,
+                    None => safe_default_supplier,
+                };
+
+                let name = match cols.get(4).copied().filter(|s| !s.is_empty() && *s != "-") {
+                    Some(raw_name) if looks_like_cas_rn(raw_name) => {
+                        cas_stripped += 1;
+                        catalog_id.clone()
+                    }
+                    Some(raw_name) => raw_name.to_string(),
+                    None => catalog_id.clone(),
+                };
+
+                let stock_status = cols
+                    .get(5)
+                    .filter(|s| !s.is_empty() && **s != "-")
+                    .copied()
+                    .unwrap_or("in_stock");
+                let price_usd = cols.get(6).and_then(|s| s.parse::<f64>().ok());
+
+                self.insert_entry(&ByocCatalogEntry {
+                    catalog_id,
+                    source_file: source_file.to_string(),
+                    supplier: supplier.to_string(),
+                    compound_name: name,
+                    smiles: smiles.to_string(),
+                    inchikey,
+                    connectivity_layer,
+                    stock_status: stock_status.to_string(),
+                    price_usd,
+                    notes: "BYOC .smi local import".to_string(),
+                })?;
+                imported += 1;
             }
 
-            let supplier = cols
-                .get(3)
-                .filter(|s| !s.is_empty() && **s != "-")
-                .copied()
-                .unwrap_or(default_supplier);
-            let name = cols
-                .get(4)
-                .filter(|s| !s.is_empty() && **s != "-")
-                .map(|s| (*s).to_string())
-                .unwrap_or_else(|| catalog_id.clone());
-            let stock_status = cols
-                .get(5)
-                .filter(|s| !s.is_empty() && **s != "-")
-                .copied()
-                .unwrap_or("in_stock");
-            let price_usd = cols.get(6).and_then(|s| s.parse::<f64>().ok());
-
-            self.insert_entry(&ByocCatalogEntry {
-                catalog_id,
+            Ok(ByocImportSummary {
                 source_file: source_file.to_string(),
-                supplier: supplier.to_string(),
-                compound_name: name,
-                smiles: smiles.to_string(),
-                inchikey,
-                connectivity_layer,
-                stock_status: stock_status.to_string(),
-                price_usd,
-                notes: "BYOC .smi local import".to_string(),
-            })?;
-            imported += 1;
-        }
-
-        Ok(ByocImportSummary {
-            source_file: source_file.to_string(),
-            records_imported: imported,
-            records_skipped: skipped,
-            cas_fields_stripped: cas_stripped,
+                records_imported: imported,
+                records_skipped: skipped,
+                cas_fields_stripped: cas_stripped,
+            })
         })
     }
 
@@ -210,7 +294,7 @@ impl ByocCatalog {
         path: &Path,
         default_supplier: &str,
     ) -> Result<ByocImportSummary, LookupError> {
-        let content = std::fs::read_to_string(path)?;
+        let content = read_byoc_file_bounded(path)?;
         let label = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -227,122 +311,130 @@ impl ByocCatalog {
         default_supplier: &str,
         content: &str,
     ) -> Result<ByocImportSummary, LookupError> {
-        let mut imported = 0usize;
-        let mut skipped = 0usize;
-        let mut cas_stripped = 0usize;
+        self.run_in_savepoint(|| {
+            let mut imported = 0usize;
+            let mut skipped = 0usize;
+            let mut cas_stripped = 0usize;
 
-        for (rec_idx, block) in content.split("$$$$").enumerate() {
-            let trimmed = block.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lines: Vec<&str> = trimmed.lines().collect();
-            let title = lines.first().copied().unwrap_or("").trim();
-
-            let mut props: BTreeMap<String, String> = BTreeMap::new();
-            let mut idx = 0usize;
-            while idx < lines.len() {
-                let line = lines[idx].trim();
-                if line.starts_with('>')
-                    && let Some(start) = line.find('<')
-                    && let Some(end) = line[start + 1..].find('>')
-                {
-                    let key = line[start + 1..start + 1 + end].trim().to_ascii_uppercase();
-                    let mut val_lines = Vec::new();
-                    idx += 1;
-                    while idx < lines.len() {
-                        let vline = lines[idx].trim();
-                        if vline.is_empty() || vline.starts_with('>') {
-                            break;
-                        }
-                        val_lines.push(vline);
-                        idx += 1;
-                    }
-                    let val = val_lines.join(" ");
-                    if key.contains("CAS") || key.contains("P231") || looks_like_cas_rn(&val) {
-                        cas_stripped += 1;
-                    } else {
-                        props.insert(key, val);
-                    }
+            for (rec_idx, block) in content.split("$$$$").enumerate() {
+                let trimmed = block.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                idx += 1;
-            }
+                let lines: Vec<&str> = trimmed.lines().collect();
+                let raw_title = lines.first().copied().unwrap_or("").trim();
+                let title = if looks_like_cas_rn(raw_title) {
+                    cas_stripped += 1;
+                    ""
+                } else {
+                    raw_title
+                };
 
-            let smiles = props
-                .get("SMILES")
-                .or_else(|| props.get("CANONICAL_SMILES"))
-                .cloned()
-                .unwrap_or_default();
-
-            let raw_ik = props
-                .get("INCHIKEY")
-                .or_else(|| props.get("STANDARD_INCHIKEY"))
-                .cloned();
-            let (inchikey, connectivity_layer) = match raw_ik.as_deref().map(validate_inchikey) {
-                Some(Ok(valid)) => {
-                    let conn = valid[0..14].to_string();
-                    (Some(valid), Some(conn))
-                }
-                _ => (None, None),
-            };
-
-            if smiles.is_empty() && inchikey.is_none() {
-                skipped += 1;
-                continue;
-            }
-
-            let catalog_id = props
-                .get("CATALOG_ID")
-                .or_else(|| props.get("ZINC_ID"))
-                .or_else(|| props.get("ID"))
-                .cloned()
-                .or_else(|| (!title.is_empty()).then(|| title.to_string()))
-                .unwrap_or_else(|| format!("BYOC-SDF-{}", rec_idx + 1));
-
-            let supplier = props
-                .get("SUPPLIER")
-                .cloned()
-                .unwrap_or_else(|| default_supplier.to_string());
-            let name = props
-                .get("NAME")
-                .or_else(|| props.get("COMPOUND_NAME"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    if !title.is_empty() {
-                        title.to_string()
-                    } else {
-                        catalog_id.clone()
+                let mut props: BTreeMap<String, String> = BTreeMap::new();
+                let mut idx = 0usize;
+                while idx < lines.len() {
+                    let line = lines[idx].trim();
+                    if line.starts_with('>')
+                        && let Some(start) = line.find('<')
+                        && let Some(end) = line[start + 1..].find('>')
+                    {
+                        let key = line[start + 1..start + 1 + end].trim().to_ascii_uppercase();
+                        let mut val_lines = Vec::new();
+                        idx += 1;
+                        while idx < lines.len() {
+                            let vline = lines[idx].trim();
+                            if vline.is_empty() || vline.starts_with('>') {
+                                break;
+                            }
+                            val_lines.push(vline);
+                            idx += 1;
+                        }
+                        let val = val_lines.join(" ");
+                        if key.contains("CAS") || key.contains("P231") || looks_like_cas_rn(&val) {
+                            cas_stripped += 1;
+                        } else {
+                            props.insert(key, val);
+                        }
+                        continue;
                     }
-                });
-            let stock_status = props
-                .get("STOCK_STATUS")
-                .cloned()
-                .unwrap_or_else(|| "in_stock".to_string());
-            let price_usd = props
-                .get("PRICE_USD")
-                .and_then(|s| s.parse::<f64>().ok());
+                    idx += 1;
+                }
 
-            self.insert_entry(&ByocCatalogEntry {
-                catalog_id,
+                let smiles = props
+                    .get("SMILES")
+                    .or_else(|| props.get("CANONICAL_SMILES"))
+                    .cloned()
+                    .unwrap_or_default();
+
+                let raw_ik = props
+                    .get("INCHIKEY")
+                    .or_else(|| props.get("STANDARD_INCHIKEY"))
+                    .cloned();
+                let (inchikey, connectivity_layer) = match raw_ik.as_deref().map(validate_inchikey) {
+                    Some(Ok(valid)) => {
+                        let conn = valid.get(0..14).map(str::to_string);
+                        (Some(valid), conn)
+                    }
+                    _ => (None, None),
+                };
+
+                if smiles.is_empty() && inchikey.is_none() {
+                    skipped += 1;
+                    continue;
+                }
+
+                let catalog_id = props
+                    .get("CATALOG_ID")
+                    .or_else(|| props.get("ZINC_ID"))
+                    .or_else(|| props.get("ID"))
+                    .cloned()
+                    .or_else(|| (!title.is_empty()).then(|| title.to_string()))
+                    .unwrap_or_else(|| format!("BYOC-SDF-{}", rec_idx + 1));
+
+                let supplier = props
+                    .get("SUPPLIER")
+                    .cloned()
+                    .unwrap_or_else(|| default_supplier.to_string());
+                let name = props
+                    .get("NAME")
+                    .or_else(|| props.get("COMPOUND_NAME"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if !title.is_empty() {
+                            title.to_string()
+                        } else {
+                            catalog_id.clone()
+                        }
+                    });
+                let stock_status = props
+                    .get("STOCK_STATUS")
+                    .cloned()
+                    .unwrap_or_else(|| "in_stock".to_string());
+                let price_usd = props
+                    .get("PRICE_USD")
+                    .and_then(|s| s.parse::<f64>().ok());
+
+                self.insert_entry(&ByocCatalogEntry {
+                    catalog_id,
+                    source_file: source_file.to_string(),
+                    supplier,
+                    compound_name: name,
+                    smiles,
+                    inchikey,
+                    connectivity_layer,
+                    stock_status,
+                    price_usd,
+                    notes: "BYOC .sdf local import".to_string(),
+                })?;
+                imported += 1;
+            }
+
+            Ok(ByocImportSummary {
                 source_file: source_file.to_string(),
-                supplier,
-                compound_name: name,
-                smiles,
-                inchikey,
-                connectivity_layer,
-                stock_status,
-                price_usd,
-                notes: "BYOC .sdf local import".to_string(),
-            })?;
-            imported += 1;
-        }
-
-        Ok(ByocImportSummary {
-            source_file: source_file.to_string(),
-            records_imported: imported,
-            records_skipped: skipped,
-            cas_fields_stripped: cas_stripped,
+                records_imported: imported,
+                records_skipped: skipped,
+                cas_fields_stripped: cas_stripped,
+            })
         })
     }
 
@@ -352,7 +444,7 @@ impl ByocCatalog {
         path: &Path,
         default_supplier: &str,
     ) -> Result<ByocImportSummary, LookupError> {
-        let content = std::fs::read_to_string(path)?;
+        let content = read_byoc_file_bounded(path)?;
         let label = path
             .file_name()
             .and_then(|n| n.to_str())

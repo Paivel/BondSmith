@@ -874,16 +874,18 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
       readonly verified: boolean;
     } => {
       const draftRaw = hrmsDraftById[c.id];
+      const hasDraft = draftRaw !== undefined;
       const parsedDraft =
-        draftRaw !== undefined && draftRaw.trim() !== "" ? Number(draftRaw.trim()) : null;
-      const foundMz =
-        parsedDraft !== null && Number.isFinite(parsedDraft) && parsedDraft > 0
+        hasDraft && draftRaw.trim() !== "" ? Number(draftRaw.trim()) : null;
+      const foundMz = hasDraft
+        ? parsedDraft !== null && Number.isFinite(parsedDraft) && parsedDraft > 0
           ? parsedDraft
-          : typeof c.completeness.hrmsFoundMz === "number" &&
-              Number.isFinite(c.completeness.hrmsFoundMz) &&
-              c.completeness.hrmsFoundMz > 0
-            ? c.completeness.hrmsFoundMz
-            : null;
+          : null
+        : typeof c.completeness.hrmsFoundMz === "number" &&
+            Number.isFinite(c.completeness.hrmsFoundMz) &&
+            c.completeness.hrmsFoundMz > 0
+          ? c.completeness.hrmsFoundMz
+          : null;
       const calcdMz =
         typeof c.completeness.hrmsCalcdMz === "number" && c.completeness.hrmsCalcdMz > 0
           ? c.completeness.hrmsCalcdMz
@@ -1350,9 +1352,9 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
                                   const raw = e.target.value;
                                   setHrmsDraftById((prev) => ({ ...prev, [c.id]: raw }));
                                   const num = Number(raw.trim());
-                                  if (raw.trim() === "") {
+                                  if (raw.trim() === "" || !Number.isFinite(num) || num <= 0) {
                                     onUpdateCompoundHrms(c.id, null);
-                                  } else if (Number.isFinite(num) && num > 0) {
+                                  } else {
                                     onUpdateCompoundHrms(c.id, num);
                                   }
                                 }}
@@ -1489,7 +1491,9 @@ export const SupportingInfoModal: React.FC<SupportingInfoModalProps> = ({
                           <span>
                             {rec.compound_label} · {rec.nucleus} ({rec.spectrometer_mhz} MHz, {rec.solvent || "—"})
                           </span>
-                          <span title={rec.raw_sha256}>sha256:{rec.raw_sha256.slice(0, 14)}…</span>
+                          <span title={rec.raw_sha256 || "unhashed"}>
+                            {rec.raw_sha256 ? `sha256:${rec.raw_sha256.slice(0, 14)}…` : "unhashed"}
+                          </span>
                         </div>
                       ))
                     )}

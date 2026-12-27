@@ -18,6 +18,8 @@
 //!   redirect policy = none, and 512 KiB response cap).
 
 use std::collections::BTreeSet;
+#[cfg(any(feature = "federated-http", test))]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,9 +29,94 @@ use crate::compounds::{
 };
 use crate::license_firewall::{DataLicense, looks_like_cas_rn};
 use crate::privacy::{
-    FederatedGateway, LookupPrivacyMode, k_anonymity_inchikey_prefix, validate_inchikey,
+    FederatedGateway, LookupPrivacyMode, blur_reaction_center, is_valid_smiles_graph,
+    k_anonymity_inchikey_prefix, split_reaction_smiles, validate_inchikey,
 };
 use crate::reactions::{OpenAlexMetaPointer, ReactionLookupQuery, ReactionLookupResponse};
+
+/// Field projection appended to EMBL-EBI ChEMBL `molecule.json` queries so dense k-Anon buckets
+/// stay well below the 512 KiB safety cap.
+const CHEMBL_MOLECULE_ONLY_FIELDS: &str = "molecule_chembl_id,pref_name,max_phase,molecule_structures__standard_inchi_key,molecule_structures__canonical_smiles,molecule_properties__full_molformula,molecule_properties__full_mwt";
+
+/// Returns `true` if `ip` belongs to a loopback, private (RFC1918), CGNAT (`100.64.0.0/10`),
+/// link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), unspecified (`0.0.0.0`/`::`),
+/// multicast/broadcast/reserved, IPv4-mapped, or NAT64 private IP range.
+#[cfg(any(feature = "federated-http", test))]
+pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
+    }
+}
+
+#[cfg(any(feature = "federated-http", test))]
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0 // 0.0.0.0/8 "this network"
+        || (a == 100 && (b & 0xC0) == 64) // CGNAT 100.64.0.0/10
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments 192.0.0.0/24
+        || (a == 198 && (b == 18 || b == 19)) // Benchmarking 198.18.0.0/15
+        || a >= 240 // Reserved 240.0.0.0/4
+}
+
+#[cfg(any(feature = "federated-http", test))]
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    let segs = ip.segments();
+    // Link-local fe80::/10
+    if (segs[0] & 0xFFC0) == 0xFE80 {
+        return true;
+    }
+    // Unique local address (ULA) fc00::/7
+    if (segs[0] & 0xFE00) == 0xFC00 {
+        return true;
+    }
+    // Deprecated site-local fec0::/10
+    if (segs[0] & 0xFFC0) == 0xFEC0 {
+        return true;
+    }
+    // Documentation 2001:db8::/32
+    if segs[0] == 0x2001 && segs[1] == 0x0DB8 {
+        return true;
+    }
+    // IPv4-mapped ::ffff:0:0/96
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    // IPv4-compatible ::/96 (excluding :: and ::1 already handled above)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xFF) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xFF) as u8,
+        );
+        return is_forbidden_ipv4(v4);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if segs[0] == 0x0064
+        && segs[1] == 0xFF9B
+        && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+    {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xFF) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xFF) as u8,
+        );
+        return is_forbidden_ipv4(v4);
+    }
+    false
+}
 
 /// Requested privacy / egress mode for live federated enrichment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -64,9 +151,16 @@ impl FederatedQueryMode {
     pub fn as_lookup_privacy_mode(self) -> LookupPrivacyMode {
         match self {
             Self::StrictOffline => LookupPrivacyMode::StrictOffline,
-            Self::KAnonymityAndBlurred | Self::FederatedOpenAllowlist => {
-                LookupPrivacyMode::KAnonymityAndBlurred
-            }
+            Self::KAnonymityAndBlurred => LookupPrivacyMode::KAnonymityAndBlurred,
+            Self::FederatedOpenAllowlist => LookupPrivacyMode::FederatedOpenAllowlist,
+        }
+    }
+
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::StrictOffline => "strict_offline",
+            Self::KAnonymityAndBlurred => "k_anonymity_and_blurred",
+            Self::FederatedOpenAllowlist => "federated_open_allowlist",
         }
     }
 }
@@ -100,9 +194,60 @@ pub struct FederatedLookupSummary {
     pub notes: Vec<String>,
 }
 
+/// Custom DNS resolver that pins resolved addresses to public unicast IPs, rejecting
+/// loopback, RFC1918, CGNAT, link-local, ULA, unspecified, IPv4-mapped, and NAT64 private IPs
+/// to block DNS-rebinding SSRF attacks.
+#[cfg(feature = "federated-http")]
+#[derive(Debug, Default)]
+struct SafeDnsResolver;
+
+#[cfg(feature = "federated-http")]
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            use std::net::ToSocketAddrs as _;
+
+            let resolved = (host.as_str(), 443u16).to_socket_addrs().map_err(|e| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution failed for '{host}': {e}"),
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+
+            let mut safe_addrs: Vec<std::net::SocketAddr> = Vec::new();
+            for addr in resolved {
+                if is_forbidden_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "DNS resolution for '{host}' returned forbidden non-public IP {}",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe_addrs.push(addr);
+            }
+
+            if safe_addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution for '{host}' returned no addresses"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            let iter: reqwest::dns::Addrs = Box::new(safe_addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Blocking HTTPS transport for [`FederatedGateway`] when the `federated-http` feature is enabled.
 ///
 /// Enforces:
+/// - Custom SSRF-safe DNS pinning (rejects private, loopback, CGNAT, link-local, ULA, and NAT64 IPs)
+/// - No HTTP proxy bypass (`.no_proxy()`)
 /// - No HTTP redirects (`Policy::none()`) to prevent redirect-based SSRF off the allowlist
 /// - Short connect/request timeouts (`4s` connect, `8s` total)
 /// - `512 KiB` hard cap on response body size
@@ -115,49 +260,40 @@ pub struct ReqwestFederatedTransport {
 #[cfg(feature = "federated-http")]
 impl ReqwestFederatedTransport {
     const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
+    const USER_AGENT: &'static str = concat!(
+        "BondSmith/",
+        env!("CARGO_PKG_VERSION"),
+        " (OpenScienceInfra; https://github.com/jameshyojaelee/BondSmith)"
+    );
 
     pub fn new() -> Result<Self, crate::error::LookupError> {
         let client = reqwest::blocking::Client::builder()
+            .dns_resolver(std::sync::Arc::new(SafeDnsResolver))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(4))
             .timeout(std::time::Duration::from_secs(8))
-            .user_agent(
-                "BondSmith/1.3.0 (OpenScienceInfra; https://github.com/jameshyojaelee/BondSmith)",
-            )
+            .user_agent(Self::USER_AGENT)
             .build()
             .map_err(|e| crate::error::LookupError::TransportError {
                 message: format!("failed initializing HTTPS client: {e}"),
             })?;
         Ok(Self { client })
     }
-}
 
-#[cfg(feature = "federated-http")]
-impl crate::privacy::FederatedTransport for ReqwestFederatedTransport {
-    fn fetch_https_json(
-        &self,
+    fn execute_and_read_capped(
+        req: reqwest::blocking::RequestBuilder,
         url: &url::Url,
-        payload_json: Option<&str>,
     ) -> Result<String, crate::error::LookupError> {
         use std::io::Read as _;
-
-        let req = match payload_json {
-            Some(body) => self
-                .client
-                .post(url.as_str())
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(reqwest::header::ACCEPT, "application/json")
-                .body(body.to_owned()),
-            None => self
-                .client
-                .get(url.as_str())
-                .header(reqwest::header::ACCEPT, "application/json"),
-        };
 
         let resp = req
             .send()
             .map_err(|e| crate::error::LookupError::TransportError {
-                message: format!("HTTPS request to {} failed: {e}", url.host_str().unwrap_or("")),
+                message: format!(
+                    "HTTPS request to {} failed: {e}",
+                    url.host_str().unwrap_or("")
+                ),
             })?;
 
         let status = resp.status();
@@ -185,6 +321,48 @@ impl crate::privacy::FederatedTransport for ReqwestFederatedTransport {
     }
 }
 
+#[cfg(feature = "federated-http")]
+impl crate::privacy::FederatedTransport for ReqwestFederatedTransport {
+    fn fetch_https_json(
+        &self,
+        url: &url::Url,
+        payload_json: Option<&str>,
+    ) -> Result<String, crate::error::LookupError> {
+        let req = match payload_json {
+            Some(body) => self
+                .client
+                .post(url.as_str())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "application/json")
+                .body(body.to_owned()),
+            None => self
+                .client
+                .get(url.as_str())
+                .header(reqwest::header::ACCEPT, "application/json"),
+        };
+
+        Self::execute_and_read_capped(req, url)
+    }
+
+    fn fetch_https_form_json(
+        &self,
+        url: &url::Url,
+        form_body: &str,
+    ) -> Result<String, crate::error::LookupError> {
+        let req = self
+            .client
+            .post(url.as_str())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::ACCEPT, "application/json")
+            .body(form_body.to_owned());
+
+        Self::execute_and_read_capped(req, url)
+    }
+}
+
 /// Percent-encode a single URL path segment or query value (RFC 3986 unreserved characters only).
 fn encode_url_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
@@ -200,6 +378,147 @@ fn encode_url_component(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Canonical transformation classes allowed for outbound queries in `KAnonymityAndBlurred` mode.
+const CANONICAL_TRANSFORMATION_CLASSES: &[&str] = &[
+    "alcohol_oxidation",
+    "amide_coupling",
+    "boc_protect_deprotect",
+    "buchwald_hartwig",
+    "carbonyl_reduction",
+    "cbz_protect_deprotect",
+    "chan_lam",
+    "cuaac_click",
+    "diels_alder",
+    "electrophilic_aromatic_halogenation",
+    "ester_hydrolysis",
+    "fmoc_protect_deprotect",
+    "grignard_addition",
+    "heck_olefination",
+    "mitsunobu",
+    "miyaura_borylation",
+    "negishi_coupling",
+    "nitro_reduction",
+    "olefin_metathesis",
+    "reductive_amination",
+    "silyl_protect_deprotect",
+    "snar",
+    "sonogashira",
+    "stille_coupling",
+    "suzuki_miyaura",
+    "ullmann_coupling",
+    "wittig_hwe",
+];
+
+/// Canonical functional-group tags emitted by `detect_fg_tags`.
+const CANONICAL_FG_TAGS: &[&str] = &[
+    "alcohol",
+    "aldehyde",
+    "alkene",
+    "alkyl_halide",
+    "alkyne",
+    "amide",
+    "amine",
+    "aniline_or_arylamine",
+    "aryl_br",
+    "aryl_cl",
+    "aryl_f",
+    "aryl_halide",
+    "aryl_i",
+    "azide",
+    "biaryl_bond",
+    "boronic_acid_or_ester",
+    "carbamate",
+    "carboxylic_acid",
+    "ester",
+    "ketone",
+    "nitrile",
+    "nitro",
+    "organoboron",
+    "phenol",
+    "silyl_group",
+    "sulfonyl_or_triflate",
+];
+
+fn normalize_canonical_transformation_class(raw: &str) -> Option<&'static str> {
+    if contains_smiles_tokens(raw) {
+        return None;
+    }
+    let norm = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_");
+    CANONICAL_TRANSFORMATION_CLASSES
+        .iter()
+        .copied()
+        .find(|&c| c == norm)
+}
+
+fn is_canonical_fg_tag(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    CANONICAL_FG_TAGS.contains(&norm.as_str())
+}
+
+fn looks_like_smiles_query(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let has_smiles_marker = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '=' | '#' | '(' | ')' | '[' | ']' | '/' | '\\' | '@' | '.'
+        )
+    }) || (trimmed.chars().any(|c| c.is_ascii_digit())
+        && trimmed
+            .chars()
+            .any(|c| matches!(c, 'c' | 'n' | 'o' | 's' | 'C' | 'N' | 'O')));
+    has_smiles_marker && is_valid_smiles_graph(trimmed)
+}
+
+fn normalize_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn push_normalized_external_link(
+    resp: &mut CompoundLookupResponse,
+    existing_links: &mut BTreeSet<(String, String)>,
+    existing_urls: &mut BTreeSet<String>,
+    id_type: &str,
+    identifier: String,
+    url: String,
+) {
+    let norm_url = normalize_url_key(&url);
+    if existing_links.contains(&(id_type.to_owned(), identifier.clone()))
+        || existing_urls.contains(&norm_url)
+    {
+        return;
+    }
+    existing_links.insert((id_type.to_owned(), identifier.clone()));
+    existing_urls.insert(norm_url);
+    resp.external_links.push(ExternalCompoundLink {
+        id_type: id_type.to_owned(),
+        identifier,
+        url,
+    });
+}
+
+fn extract_chembl_page_meta(body: &str) -> (Option<usize>, bool) {
+    let Ok(root) = serde_json::from_str::<Value>(body) else {
+        return (None, false);
+    };
+    let Some(meta) = root.get("page_meta") else {
+        return (None, false);
+    };
+    let total_count = meta
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let has_next = meta
+        .get("next")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    (total_count, has_next)
 }
 
 /// Enrich a local [`CompoundLookupResponse`] with live opt-in federated results according to `mode`.
@@ -219,6 +538,7 @@ pub fn enrich_compound_with_federated(
     } else {
         mode
     };
+    let effective_lookup_mode = effective.as_lookup_privacy_mode();
 
     let mut summary = FederatedLookupSummary {
         requested_mode: mode,
@@ -230,6 +550,9 @@ pub fn enrich_compound_with_federated(
         notes: Vec::new(),
     };
 
+    resp.privacy_mode_used = effective_lookup_mode;
+    resp.effective_privacy_mode = Some(effective.as_label().to_owned());
+
     if effective == FederatedQueryMode::StrictOffline {
         resp.federated_audit = Some(summary);
         return;
@@ -240,6 +563,11 @@ pub fn enrich_compound_with_federated(
         .iter()
         .map(|l| (l.id_type.clone(), l.identifier.clone()))
         .collect();
+    let mut existing_urls: BTreeSet<String> = resp
+        .external_links
+        .iter()
+        .map(|l| normalize_url_key(&l.url))
+        .collect();
     let mut seen_dois: BTreeSet<String> = resp
         .federated_literature
         .iter()
@@ -249,6 +577,15 @@ pub fn enrich_compound_with_federated(
     match effective {
         FederatedQueryMode::StrictOffline => {}
         FederatedQueryMode::KAnonymityAndBlurred => {
+            if !query.include_chembl_share_alike {
+                summary.notes.push(
+                    "EMBL-EBI ChEMBL k-Anon [0..4] lookup skipped because include_chembl_share_alike=false."
+                        .to_owned(),
+                );
+                resp.federated_audit = Some(summary);
+                return;
+            }
+
             let candidate_ik = query
                 .inchikey
                 .as_deref()
@@ -273,50 +610,125 @@ pub fn enrich_compound_with_federated(
                 return;
             };
 
-            summary.live_queried = true;
             summary.k_anon_prefix_sent = Some(k_anon.prefix_4.clone());
             summary
                 .sources_queried
                 .push("EMBL-EBI ChEMBL (k-Anon [0..4])".to_owned());
 
-            let url = format!(
-                "https://www.ebi.ac.uk/chembl/api/data/molecule.json?molecule_structures__standard_inchi_key__istartswith={}&limit=50",
-                encode_url_component(&k_anon.prefix_4)
-            );
-            match gateway.execute_federated_json(&url, None) {
-                Ok(body) => {
-                    let hits = parse_chembl_molecules(&body, "ChEMBL Live (k-Anon [0..4])");
-                    let matched: Vec<FederatedCompoundHit> = hits
-                        .into_iter()
-                        .filter(|h| {
+            const MAX_K_ANON_PAGES: usize = 3;
+            const PAGE_LIMIT: usize = 50;
+            let mut matched = Vec::new();
+            let mut fetched_total = 0usize;
+            let mut reported_total: Option<usize> = None;
+            let mut truncated = false;
+            let mut any_page_ok = false;
+
+            for page_idx in 0..MAX_K_ANON_PAGES {
+                let url = if page_idx == 0 {
+                    format!(
+                        "https://www.ebi.ac.uk/chembl/api/data/molecule.json?molecule_structures__standard_inchi_key__istartswith={}&limit={PAGE_LIMIT}&only={CHEMBL_MOLECULE_ONLY_FIELDS}",
+                        encode_url_component(&k_anon.prefix_4)
+                    )
+                } else {
+                    let offset = page_idx * PAGE_LIMIT;
+                    format!(
+                        "https://www.ebi.ac.uk/chembl/api/data/molecule.json?molecule_structures__standard_inchi_key__istartswith={}&limit={PAGE_LIMIT}&offset={offset}&only={CHEMBL_MOLECULE_ONLY_FIELDS}",
+                        encode_url_component(&k_anon.prefix_4)
+                    )
+                };
+
+                match gateway.execute_federated_json_with_mode(effective_lookup_mode, &url, None) {
+                    Ok(body) => {
+                        any_page_ok = true;
+                        let (total_count, has_next) = extract_chembl_page_meta(&body);
+                        if total_count.is_some() {
+                            reported_total = total_count;
+                        }
+                        let hits = parse_chembl_molecules(&body, "ChEMBL Live (k-Anon [0..4])");
+                        let page_len = hits.len();
+                        fetched_total += page_len;
+                        matched.extend(hits.into_iter().filter(|h| {
                             h.inchikey.as_deref().is_some_and(|cand| {
                                 k_anon.matches_local_candidate(
                                     cand,
                                     query.include_connectivity_layer_matches,
                                 )
                             })
-                        })
-                        .collect();
-                    if matched.is_empty() {
-                        summary.notes.push(format!(
-                            "Checked EMBL-EBI ChEMBL k-Anon bucket [{}] locally: 0 exact/connectivity matches.",
-                            k_anon.prefix_4
-                        ));
-                    } else {
-                        for hit in matched {
-                            merge_chembl_hit(hit, resp, &mut existing_links, &mut summary);
+                        }));
+
+                        if !has_next || page_len == 0 {
+                            break;
+                        }
+                        if page_idx + 1 == MAX_K_ANON_PAGES
+                            && (has_next
+                                || reported_total.is_some_and(|tc| tc > fetched_total))
+                        {
+                            truncated = true;
                         }
                     }
+                    Err(err) => {
+                        if !any_page_ok {
+                            summary
+                                .notes
+                                .push(format!("EMBL-EBI ChEMBL k-Anon lookup unavailable: {err}"));
+                        } else {
+                            truncated = true;
+                            summary.notes.push(format!(
+                                "EMBL-EBI ChEMBL k-Anon pagination stopped after {fetched_total} records: {err}"
+                            ));
+                        }
+                        break;
+                    }
                 }
-                Err(err) => {
-                    summary
-                        .notes
-                        .push(format!("EMBL-EBI ChEMBL k-Anon lookup unavailable: {err}"));
+            }
+
+            if truncated {
+                let total_label = reported_total
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                summary.notes.push(format!(
+                    "ChEMBL k-Anon bucket [{}] was truncated after {} records (total_count={}); results may be incomplete.",
+                    k_anon.prefix_4, fetched_total, total_label
+                ));
+            }
+
+            if any_page_ok {
+                if matched.is_empty() {
+                    summary.notes.push(format!(
+                        "Checked EMBL-EBI ChEMBL k-Anon bucket [{}] locally: 0 exact/connectivity matches.",
+                        k_anon.prefix_4
+                    ));
+                } else {
+                    for hit in matched {
+                        merge_chembl_hit(
+                            hit,
+                            resp,
+                            &mut existing_links,
+                            &mut existing_urls,
+                            &mut summary,
+                        );
+                    }
                 }
             }
         }
         FederatedQueryMode::FederatedOpenAllowlist => {
-            summary.live_queried = true;
+            if query
+                .name
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(looks_like_cas_rn)
+            {
+                summary.notes.push(
+                    "CAS Registry Number queries are rejected by the License Firewall; query by InChIKey, SMILES, PubChem CID, ChEMBL ID, or compound name instead."
+                        .to_owned(),
+                );
+            }
+
+            let name_clean = query
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !looks_like_cas_rn(s));
 
             // 1) PubChem PUG-REST (~120M+ public-domain compounds)
             let pubchem_target = query
@@ -339,30 +751,81 @@ pub fn enrich_compound_with_federated(
                         .map(|s| ("smiles", s.to_owned()))
                 })
                 .or_else(|| {
-                    query
-                        .name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !looks_like_cas_rn(s))
-                        .map(|s| ("name", s.to_owned()))
+                    name_clean.map(|s| {
+                        if looks_like_smiles_query(s) {
+                            ("smiles", s.to_owned())
+                        } else {
+                            ("name", s.to_owned())
+                        }
+                    })
                 });
 
-            let mut resolved_title_for_lit: Option<String> = query
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !looks_like_cas_rn(s))
+            let mut resolved_title_for_lit: Option<String> = name_clean
+                .filter(|s| !looks_like_smiles_query(s))
                 .map(str::to_owned);
+
+            let pubchem_smiles_post_url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/property/MolecularFormula,MolecularWeight,CanonicalSMILES,ConnectivitySMILES,InChIKey,IUPACName,Title/JSON";
 
             if let Some((kind, value)) = pubchem_target {
                 summary.sources_queried.push("PubChem (120M+)".to_owned());
-                let pubchem_url = format!(
-                    "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/{kind}/{}/property/MolecularFormula,MolecularWeight,ConnectivitySMILES,InChIKey,IUPACName,Title/JSON",
-                    encode_url_component(&value)
-                );
-                match gateway.execute_federated_json(&pubchem_url, None) {
+                let pubchem_resp = if kind == "smiles" {
+                    let form_body = format!("smiles={}", encode_url_component(&value));
+                    gateway.execute_federated_form_json_with_mode(
+                        effective_lookup_mode,
+                        pubchem_smiles_post_url,
+                        &form_body,
+                    )
+                } else {
+                    let pubchem_url = format!(
+                        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/{kind}/{}/property/MolecularFormula,MolecularWeight,CanonicalSMILES,ConnectivitySMILES,InChIKey,IUPACName,Title/JSON",
+                        encode_url_component(&value)
+                    );
+                    gateway.execute_federated_json_with_mode(
+                        effective_lookup_mode,
+                        &pubchem_url,
+                        None,
+                    )
+                };
+
+                let final_hits = match pubchem_resp {
                     Ok(body) => {
-                        for hit in parse_pubchem_properties(&body) {
+                        let parsed = parse_pubchem_properties(&body);
+                        if parsed.is_empty()
+                            && kind == "name"
+                            && is_valid_smiles_graph(&value)
+                        {
+                            let form_body = format!("smiles={}", encode_url_component(&value));
+                            gateway
+                                .execute_federated_form_json_with_mode(
+                                    effective_lookup_mode,
+                                    pubchem_smiles_post_url,
+                                    &form_body,
+                                )
+                                .map(|b| parse_pubchem_properties(&b))
+                        } else {
+                            Ok(parsed)
+                        }
+                    }
+                    Err(err) => {
+                        if kind == "name" && is_valid_smiles_graph(&value) {
+                            let form_body = format!("smiles={}", encode_url_component(&value));
+                            match gateway.execute_federated_form_json_with_mode(
+                                effective_lookup_mode,
+                                pubchem_smiles_post_url,
+                                &form_body,
+                            ) {
+                                Ok(body) => Ok(parse_pubchem_properties(&body)),
+                                Err(_) => Err(err),
+                            }
+                        } else {
+                            Err(err)
+                        }
+                    }
+                };
+
+                match final_hits {
+                    Ok(hits) => {
+                        for hit in hits {
                             if resolved_title_for_lit.is_none() && !hit.title.is_empty() {
                                 resolved_title_for_lit = Some(hit.title.clone());
                             }
@@ -370,18 +833,23 @@ pub fn enrich_compound_with_federated(
                                 && let Some(ref ik) = hit.inchikey
                                 && let Ok(norm) = validate_inchikey(ik)
                             {
-                                resp.connectivity_layer = Some(norm[0..14].to_owned());
+                                resp.connectivity_layer = norm.get(0..14).map(str::to_owned);
                                 resp.query_inchikey = Some(norm);
                             }
-                            if existing_links
-                                .insert(("PubChem".to_owned(), hit.identifier.clone()))
-                            {
-                                resp.external_links.push(ExternalCompoundLink {
-                                    id_type: "PubChem".to_owned(),
-                                    identifier: hit.identifier.clone(),
-                                    url: hit.url.clone(),
-                                });
-                            }
+                            let cid = hit
+                                .identifier
+                                .strip_prefix("CID ")
+                                .unwrap_or(&hit.identifier)
+                                .trim()
+                                .to_owned();
+                            push_normalized_external_link(
+                                resp,
+                                &mut existing_links,
+                                &mut existing_urls,
+                                "PubChem CID",
+                                cid,
+                                hit.url.clone(),
+                            );
                             summary.live_hit_count += 1;
                             resp.federated_compounds.push(hit);
                         }
@@ -395,55 +863,73 @@ pub fn enrich_compound_with_federated(
                 }
             }
 
-            // 2) EMBL-EBI ChEMBL (~2.5M bioactive compounds)
-            let chembl_url = resp
-                .query_inchikey
-                .as_deref()
-                .and_then(|s| validate_inchikey(s).ok())
-                .map(|ik| {
-                    format!(
-                        "https://www.ebi.ac.uk/chembl/api/data/molecule.json?molecule_structures__standard_inchi_key={}&limit=2",
-                        encode_url_component(&ik)
-                    )
-                })
-                .or_else(|| {
-                    resolved_title_for_lit.as_deref().map(|nm| {
+            // 2) EMBL-EBI ChEMBL (~2.5M bioactive compounds; gated by ShareAlike opt-in)
+            if query.include_chembl_share_alike {
+                let chembl_url = resp
+                    .query_inchikey
+                    .as_deref()
+                    .and_then(|s| validate_inchikey(s).ok())
+                    .map(|ik| {
                         format!(
-                            "https://www.ebi.ac.uk/chembl/api/data/molecule.json?pref_name__iexact={}&limit=2",
-                            encode_url_component(nm)
+                            "https://www.ebi.ac.uk/chembl/api/data/molecule.json?molecule_structures__standard_inchi_key={}&limit=2&only={CHEMBL_MOLECULE_ONLY_FIELDS}",
+                            encode_url_component(&ik)
                         )
                     })
-                });
+                    .or_else(|| {
+                        resolved_title_for_lit.as_deref().map(|nm| {
+                            format!(
+                                "https://www.ebi.ac.uk/chembl/api/data/molecule.json?pref_name__iexact={}&limit=2&only={CHEMBL_MOLECULE_ONLY_FIELDS}",
+                                encode_url_component(nm)
+                            )
+                        })
+                    });
 
-            if let Some(url) = chembl_url {
-                summary.sources_queried.push("EMBL-EBI ChEMBL (2.5M)".to_owned());
-                match gateway.execute_federated_json(&url, None) {
-                    Ok(body) => {
-                        let expected_ik = resp.query_inchikey.clone();
-                        for hit in parse_chembl_molecules(&body, "ChEMBL Live") {
-                            if let (Some(exp), Some(cand)) =
-                                (expected_ik.as_deref(), hit.inchikey.as_deref())
-                                && exp != cand
-                                && (!query.include_connectivity_layer_matches
-                                    || exp[0..14] != cand[0..14])
-                            {
-                                continue;
+                if let Some(url) = chembl_url {
+                    summary.sources_queried.push("EMBL-EBI ChEMBL (2.5M)".to_owned());
+                    match gateway.execute_federated_json_with_mode(
+                        effective_lookup_mode,
+                        &url,
+                        None,
+                    ) {
+                        Ok(body) => {
+                            let expected_ik = resp.query_inchikey.clone();
+                            for hit in parse_chembl_molecules(&body, "ChEMBL Live") {
+                                if let (Some(exp), Some(cand)) =
+                                    (expected_ik.as_deref(), hit.inchikey.as_deref())
+                                    && exp != cand
+                                    && (!query.include_connectivity_layer_matches
+                                        || exp.get(0..14).is_none()
+                                        || exp.get(0..14) != cand.get(0..14))
+                                {
+                                    continue;
+                                }
+                                if resolved_title_for_lit.is_none() && !hit.title.is_empty() {
+                                    resolved_title_for_lit = Some(hit.title.clone());
+                                }
+                                merge_chembl_hit(
+                                    hit,
+                                    resp,
+                                    &mut existing_links,
+                                    &mut existing_urls,
+                                    &mut summary,
+                                );
                             }
-                            if resolved_title_for_lit.is_none() && !hit.title.is_empty() {
-                                resolved_title_for_lit = Some(hit.title.clone());
-                            }
-                            merge_chembl_hit(hit, resp, &mut existing_links, &mut summary);
                         }
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        if !msg.contains("HTTP 404") {
-                            summary
-                                .notes
-                                .push(format!("EMBL-EBI ChEMBL lookup unavailable: {msg}"));
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if !msg.contains("HTTP 404") {
+                                summary
+                                    .notes
+                                    .push(format!("EMBL-EBI ChEMBL lookup unavailable: {msg}"));
+                            }
                         }
                     }
                 }
+            } else {
+                summary.notes.push(
+                    "EMBL-EBI ChEMBL lookup skipped because include_chembl_share_alike=false."
+                        .to_owned(),
+                );
             }
 
             // 3) OpenAlex (~250M+ peer-reviewed works, CC0 metadata)
@@ -457,7 +943,11 @@ pub fn enrich_compound_with_federated(
                     "https://api.openalex.org/works?search={}&filter=has_doi:true&per-page=4&sort=cited_by_count:desc",
                     encode_url_component(search_name)
                 );
-                match gateway.execute_federated_json(&oa_url, None) {
+                match gateway.execute_federated_json_with_mode(
+                    effective_lookup_mode,
+                    &oa_url,
+                    None,
+                ) {
                     Ok(body) => {
                         for ptr in parse_openalex_works(
                             &body,
@@ -481,9 +971,62 @@ pub fn enrich_compound_with_federated(
         }
     }
 
+    summary.live_queried = !summary.sources_queried.is_empty();
     resp.external_links.sort();
     resp.external_links.dedup();
+    let mut final_urls = BTreeSet::new();
+    resp.external_links
+        .retain(|l| final_urls.insert(normalize_url_key(&l.url)));
     resp.federated_audit = Some(summary);
+}
+
+/// Returns `true` if `raw` contains reaction arrows (`>`), SMILES bracket/bond/branch/chirality/
+/// stereo tokens (`[`, `]`, `=`, `#`, `(`, `)`, `@`, `/`, `\`), `%NN` ring closures, or paired
+/// SMILES ring-closure digits (e.g. `c1ccccc1`), so raw chemical structures are NEVER leaked into
+/// OpenAlex/ChemRxiv queries.
+fn contains_smiles_tokens(raw: &str) -> bool {
+    if raw.contains('>')
+        || raw.contains('[')
+        || raw.contains(']')
+        || raw.contains('=')
+        || raw.contains('#')
+        || raw.contains('(')
+        || raw.contains(')')
+        || raw.contains('@')
+        || raw.contains('/')
+        || raw.contains('\\')
+    {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    // Detect paired SMILES ring-closure digits attached to organic/aromatic atom tokens (e.g. c1...c1, C1...N1).
+    let mut ring_digit_counts = [0u8; 10];
+    for i in 1..bytes.len() {
+        if bytes[i].is_ascii_digit() && bytes[i] != b'0' {
+            let prev = bytes[i - 1];
+            let is_smiles_atom_prev = matches!(
+                prev,
+                b'b' | b'c' | b'n' | b'o' | b'p' | b's' | b'B' | b'C' | b'N' | b'O' | b'P' | b'S'
+            );
+            if is_smiles_atom_prev {
+                let d = (bytes[i] - b'0') as usize;
+                ring_digit_counts[d] = ring_digit_counts[d].saturating_add(1);
+                if ring_digit_counts[d] >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Enrich a local [`ReactionLookupResponse`] with live opt-in OpenAlex peer-reviewed methodology
@@ -499,6 +1042,7 @@ pub fn enrich_reactions_with_federated(
     } else {
         mode
     };
+    let effective_lookup_mode = effective.as_lookup_privacy_mode();
 
     let mut summary = FederatedLookupSummary {
         requested_mode: mode,
@@ -510,45 +1054,98 @@ pub fn enrich_reactions_with_federated(
         notes: Vec::new(),
     };
 
+    resp.privacy_mode_used = effective_lookup_mode;
+    resp.effective_privacy_mode = Some(effective.as_label().to_owned());
+
     if effective == FederatedQueryMode::StrictOffline {
         resp.federated_audit = Some(summary);
         return;
     }
 
-    // Build a safe transformation search term (NEVER transmit raw reaction SMILES in any mode).
-    let raw_term = query
-        .transformation_class
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains(">>"))
-        .map(|s| s.replace('_', " "))
+    // Build a safe transformation search term (NEVER transmit raw reaction SMILES or SMILES tokens
+    // in any mode; in `KAnonymityAndBlurred`, NEVER transmit arbitrary free-text `transformation_class`).
+    let mut blocked_non_canonical = false;
+    let from_query_class = match query.transformation_class.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            if contains_smiles_tokens(raw) {
+                blocked_non_canonical = true;
+                None
+            } else if effective == FederatedQueryMode::KAnonymityAndBlurred {
+                if let Some(canonical) = normalize_canonical_transformation_class(raw) {
+                    Some(canonical.replace('_', " "))
+                } else {
+                    blocked_non_canonical = true;
+                    None
+                }
+            } else {
+                Some(raw.replace('_', " "))
+            }
+        }
+        _ => None,
+    };
+
+    let raw_term = from_query_class
         .or_else(|| {
             resp.clusters
                 .first()
-                .map(|c| c.transformation_class.replace('_', " "))
+                .map(|c| c.transformation_class.trim())
+                .filter(|s| !s.is_empty() && !contains_smiles_tokens(s))
+                .map(|s| s.replace('_', " "))
         })
         .or_else(|| {
-            if !query.reactant_fg_tags.is_empty() || !query.product_fg_tags.is_empty() {
-                let mut tags: Vec<&str> = query
-                    .reactant_fg_tags
-                    .iter()
-                    .chain(query.product_fg_tags.iter())
-                    .map(String::as_str)
-                    .take(4)
-                    .collect();
-                tags.sort_unstable();
-                tags.dedup();
-                Some(tags.join(" ").replace('_', " "))
-            } else {
+            let mut tags: Vec<String> = query
+                .reactant_fg_tags
+                .iter()
+                .chain(query.product_fg_tags.iter())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    !s.is_empty()
+                        && !contains_smiles_tokens(s)
+                        && (effective != FederatedQueryMode::KAnonymityAndBlurred
+                            || is_canonical_fg_tag(s))
+                })
+                .collect();
+
+            if tags.is_empty() {
+                for raw_rxn in [&query.blurred_center_smiles, &query.reaction_smiles]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some((lhs, rhs)) = split_reaction_smiles(raw_rxn)
+                        && let Ok(preview) = blur_reaction_center(lhs, rhs, 2)
+                    {
+                        tags.extend(
+                            preview
+                                .reactive_center_tags
+                                .into_iter()
+                                .filter(|t| is_canonical_fg_tag(t)),
+                        );
+                    }
+                }
+            }
+
+            tags.sort();
+            tags.dedup();
+            tags.truncate(4);
+            if tags.is_empty() {
                 None
+            } else {
+                Some(tags.join(" ").replace('_', " "))
             }
         });
 
     let Some(term) = raw_term.filter(|s| !s.trim().is_empty()) else {
-        summary.notes.push(
-            "Provide a transformation name or match a local class for live OpenAlex/ChemRxiv literature search."
-                .to_owned(),
-        );
+        if blocked_non_canonical {
+            summary.notes.push(
+                "Privacy guard blocked non-canonical free-text or SMILES query from outbound transmission; match a canonical transformation class or blurred FG tags first."
+                    .to_owned(),
+            );
+        } else {
+            summary.notes.push(
+                "Provide a safe transformation name, functional-group tags, or reaction SMILES with detectable reactive groups for live OpenAlex/ChemRxiv literature search."
+                    .to_owned(),
+            );
+        }
         resp.federated_audit = Some(summary);
         return;
     };
@@ -565,7 +1162,6 @@ pub fn enrich_reactions_with_federated(
         .map(|p| p.doi.to_ascii_lowercase())
         .collect();
 
-    summary.live_queried = true;
     if effective == FederatedQueryMode::KAnonymityAndBlurred {
         summary.notes.push(format!(
             "Privacy blur active: sent only generic reaction class `{term}` (0 scaffold atoms transmitted)."
@@ -581,7 +1177,7 @@ pub fn enrich_reactions_with_federated(
         "https://api.openalex.org/works?search={}&filter=has_doi:true&per-page=5&sort=cited_by_count:desc",
         encode_url_component(&format!("{term} organic synthesis"))
     );
-    match gateway.execute_federated_json(&oa_url, None) {
+    match gateway.execute_federated_json_with_mode(effective_lookup_mode, &oa_url, None) {
         Ok(body) => {
             for ptr in parse_openalex_works(
                 &body,
@@ -610,7 +1206,7 @@ pub fn enrich_reactions_with_federated(
         "https://api.openalex.org/works?search={}&filter=has_doi:true,primary_location.source.id:S4393918830&per-page=3&sort=publication_year:desc",
         encode_url_component(&term)
     );
-    match gateway.execute_federated_json(&cx_url, None) {
+    match gateway.execute_federated_json_with_mode(effective_lookup_mode, &cx_url, None) {
         Ok(body) => {
             for ptr in parse_openalex_works(
                 &body,
@@ -636,6 +1232,7 @@ pub fn enrich_reactions_with_federated(
         resp.secondary_literature_strip = live_ptrs;
     }
 
+    summary.live_queried = !summary.sources_queried.is_empty();
     resp.federated_audit = Some(summary);
 }
 
@@ -643,23 +1240,25 @@ fn merge_chembl_hit(
     hit: FederatedCompoundHit,
     resp: &mut CompoundLookupResponse,
     existing_links: &mut BTreeSet<(String, String)>,
+    existing_urls: &mut BTreeSet<String>,
     summary: &mut FederatedLookupSummary,
 ) {
     if resp.query_inchikey.is_none()
         && let Some(ref ik) = hit.inchikey
         && let Ok(norm) = validate_inchikey(ik)
     {
-        resp.connectivity_layer = Some(norm[0..14].to_owned());
+        resp.connectivity_layer = norm.get(0..14).map(str::to_owned);
         resp.query_inchikey = Some(norm);
     }
 
-    if existing_links.insert(("ChEMBL".to_owned(), hit.identifier.clone())) {
-        resp.external_links.push(ExternalCompoundLink {
-            id_type: "ChEMBL".to_owned(),
-            identifier: hit.identifier.clone(),
-            url: hit.url.clone(),
-        });
-    }
+    push_normalized_external_link(
+        resp,
+        existing_links,
+        existing_urls,
+        "ChEMBL ID",
+        hit.identifier.trim().to_ascii_uppercase(),
+        hit.url.clone(),
+    );
 
     if resp.chembl_summary.is_none() {
         resp.chembl_summary = Some(ChemblBioactiveSummary {
@@ -905,12 +1504,14 @@ mod tests {
     #[derive(Debug)]
     struct MockTransport {
         seen_urls: Mutex<Vec<String>>,
+        seen_form_bodies: Mutex<Vec<(String, String)>>,
     }
 
     impl MockTransport {
         fn new() -> Self {
             Self {
                 seen_urls: Mutex::new(Vec::new()),
+                seen_form_bodies: Mutex::new(Vec::new()),
             }
         }
     }
@@ -923,7 +1524,7 @@ mod tests {
         ) -> Result<String, LookupError> {
             self.seen_urls
                 .lock()
-                .expect("seen_urls lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .push(url.as_str().to_owned());
             let host = url.host_str().unwrap_or("");
             if host == "pubchem.ncbi.nlm.nih.gov" {
@@ -933,6 +1534,14 @@ mod tests {
             } else {
                 Ok(r#"{"results":[{"doi":"https://doi.org/10.1021/cr00039a007","title":"Palladium-Catalyzed Cross-Coupling","publication_year":1995,"primary_location":{"source":{"display_name":"Chemical Reviews"}}}]}"#.to_owned())
             }
+        }
+
+        fn fetch_https_form_json(&self, url: &Url, form_body: &str) -> Result<String, LookupError> {
+            self.seen_form_bodies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((url.as_str().to_owned(), form_body.to_owned()));
+            self.fetch_https_json(url, Some(form_body))
         }
     }
 
@@ -950,6 +1559,7 @@ mod tests {
             byoc_hits: Vec::new(),
             external_links: Vec::new(),
             privacy_mode_used: LookupPrivacyMode::StrictOffline,
+            effective_privacy_mode: None,
             federated_compounds: Vec::new(),
             federated_literature: Vec::new(),
             federated_audit: None,
@@ -1014,7 +1624,239 @@ mod tests {
         assert_eq!(resp.query_inchikey.as_deref(), Some("BSYNRYMUTXBXSQ-UHFFFAOYSA-N"));
         assert_eq!(resp.federated_compounds.len(), 2);
         assert_eq!(resp.federated_literature.len(), 1);
-        assert!(resp.external_links.iter().any(|l| l.identifier == "CID 2244"));
-        assert!(resp.external_links.iter().any(|l| l.identifier == "CHEMBL25"));
+        assert!(resp
+            .external_links
+            .iter()
+            .any(|l| l.id_type == "PubChem CID" && l.identifier == "2244"));
+        assert!(resp
+            .external_links
+            .iter()
+            .any(|l| l.id_type == "ChEMBL ID" && l.identifier == "CHEMBL25"));
+        assert_eq!(
+            resp.effective_privacy_mode.as_deref(),
+            Some("federated_open_allowlist")
+        );
+    }
+
+    #[test]
+    fn ssrf_ip_filter_blocks_private_loopback_cgnat_link_local_ula_mapped_and_nat64() {
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::192.168.1.1",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("valid test IP");
+            assert!(is_forbidden_ip(ip), "expected IP {blocked} to be forbidden");
+        }
+
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "130.14.29.110",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("valid test IP");
+            assert!(!is_forbidden_ip(ip), "expected public IP {allowed} to be allowed");
+        }
+    }
+
+    #[cfg(feature = "federated-http")]
+    #[test]
+    fn reqwest_transport_initializes_with_safe_dns_and_versioned_ua() {
+        let transport = ReqwestFederatedTransport::new().expect("transport initializes");
+        assert!(ReqwestFederatedTransport::USER_AGENT.contains(env!("CARGO_PKG_VERSION")));
+        assert!(format!("{transport:?}").contains("ReqwestFederatedTransport"));
+    }
+
+    #[test]
+    fn pubchem_smiles_uses_post_form_chembl_uses_only_and_links_deduplicate() {
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct SharedMock(Arc<MockTransport>);
+        impl FederatedTransport for SharedMock {
+            fn fetch_https_json(
+                &self,
+                url: &Url,
+                payload_json: Option<&str>,
+            ) -> Result<String, LookupError> {
+                self.0.fetch_https_json(url, payload_json)
+            }
+            fn fetch_https_form_json(
+                &self,
+                url: &Url,
+                form_body: &str,
+            ) -> Result<String, LookupError> {
+                self.0.fetch_https_form_json(url, form_body)
+            }
+        }
+
+        let mock = Arc::new(MockTransport::new());
+        let gw = FederatedGateway::hybrid_opt_in(
+            Box::new(SharedMock(Arc::clone(&mock))),
+            EgressLruCache::open_in_memory(32, 600).expect("cache"),
+            HostRateLimiter::new(20, Duration::from_secs(1)),
+            None,
+        );
+
+        let q = CompoundLookupQuery {
+            smiles: Some(r"F/C=C\C#N".to_owned()),
+            ..Default::default()
+        };
+        let mut resp = blank_compound_resp();
+        // Pre-populate local shard links to verify zero duplicate badges after federated merge.
+        resp.external_links.push(ExternalCompoundLink {
+            id_type: "PubChem CID".to_owned(),
+            identifier: "2244".to_owned(),
+            url: "https://pubchem.ncbi.nlm.nih.gov/compound/2244".to_owned(),
+        });
+        resp.external_links.push(ExternalCompoundLink {
+            id_type: "ChEMBL ID".to_owned(),
+            identifier: "CHEMBL25".to_owned(),
+            url: "https://www.ebi.ac.uk/chembl/compound_report_card/CHEMBL25/".to_owned(),
+        });
+
+        enrich_compound_with_federated(&gw, FederatedQueryMode::FederatedOpenAllowlist, &q, &mut resp);
+
+        let forms = mock.seen_form_bodies.lock().unwrap();
+        assert_eq!(forms.len(), 1, "SMILES must use POST form endpoint");
+        assert!(forms[0].0.ends_with("/compound/smiles/property/MolecularFormula,MolecularWeight,CanonicalSMILES,ConnectivitySMILES,InChIKey,IUPACName,Title/JSON"));
+        assert_eq!(forms[0].1, "smiles=F%2FC%3DC%5CC%23N");
+
+        let urls = mock.seen_urls.lock().unwrap();
+        let chembl_call = urls
+            .iter()
+            .find(|u| u.contains("www.ebi.ac.uk/chembl/api/data/molecule.json"))
+            .expect("ChEMBL URL called");
+        assert!(
+            chembl_call.contains("&only=molecule_chembl_id,pref_name,max_phase,molecule_structures__standard_inchi_key,molecule_structures__canonical_smiles,molecule_properties__full_molformula,molecule_properties__full_mwt"),
+            "ChEMBL query must include &only= field projection: {chembl_call}"
+        );
+
+        // Zero duplicate external links!
+        assert_eq!(
+            resp.external_links
+                .iter()
+                .filter(|l| l.id_type == "PubChem CID")
+                .count(),
+            1
+        );
+        assert_eq!(
+            resp.external_links
+                .iter()
+                .filter(|l| l.id_type == "ChEMBL ID")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn cas_rn_rejection_sets_live_queried_false_with_explanatory_note() {
+        let gw = FederatedGateway::hybrid_opt_in(
+            Box::new(MockTransport::new()),
+            EgressLruCache::open_in_memory(32, 600).expect("cache"),
+            HostRateLimiter::new(20, Duration::from_secs(1)),
+            None,
+        );
+        let q = CompoundLookupQuery {
+            name: Some("50-78-2".to_owned()),
+            ..Default::default()
+        };
+        let mut resp = blank_compound_resp();
+        enrich_compound_with_federated(&gw, FederatedQueryMode::FederatedOpenAllowlist, &q, &mut resp);
+
+        let audit = resp.federated_audit.expect("audit present");
+        assert!(!audit.live_queried);
+        assert!(audit.sources_queried.is_empty());
+        assert!(audit.notes.iter().any(|n| n.contains("CAS Registry Number")));
+    }
+
+    #[test]
+    fn reactions_federated_rejects_smiles_tokens_and_derives_terms_from_3part_rxn_on_zero_local_hits() {
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct SharedMock(Arc<MockTransport>);
+        impl FederatedTransport for SharedMock {
+            fn fetch_https_json(
+                &self,
+                url: &Url,
+                payload_json: Option<&str>,
+            ) -> Result<String, LookupError> {
+                self.0.fetch_https_json(url, payload_json)
+            }
+        }
+
+        let mock = Arc::new(MockTransport::new());
+        let gw = FederatedGateway::hybrid_opt_in(
+            Box::new(SharedMock(Arc::clone(&mock))),
+            EgressLruCache::open_in_memory(32, 600).expect("cache"),
+            HostRateLimiter::new(20, Duration::from_secs(1)),
+            None,
+        );
+
+        let mut resp = ReactionLookupResponse {
+            clusters: Vec::new(),
+            flask_prep_clusters: Vec::new(),
+            nanomole_hte_clusters: Vec::new(),
+            prophetic_quarantine: Vec::new(),
+            total_raw_matches: 0,
+            total_after_docdb_dedup: 0,
+            secondary_literature_strip: Vec::new(),
+            privacy_mode_used: LookupPrivacyMode::KAnonymityAndBlurred,
+            effective_privacy_mode: None,
+            federated_audit: None,
+        };
+
+        // Pass a 3-part reaction SMILES in `reaction_smiles` AND a hostile SMILES string in `transformation_class`.
+        let q = ReactionLookupQuery {
+            transformation_class: Some("Brc1ccccc1>[Pd]>c1ccccc1".to_owned()),
+            reaction_smiles: Some("Brc1ccc(F)cc1.OB(O)c1ccccc1>[Pd]>Fc1ccc(-c2ccccc2)cc1".to_owned()),
+            ..Default::default()
+        };
+
+        enrich_reactions_with_federated(&gw, FederatedQueryMode::KAnonymityAndBlurred, &q, &mut resp);
+
+        let audit = resp.federated_audit.expect("audit");
+        assert!(audit.live_queried);
+        assert!(!resp.secondary_literature_strip.is_empty());
+
+        let urls = mock.seen_urls.lock().unwrap();
+        assert!(!urls.is_empty());
+        for u in urls.iter() {
+            assert!(!u.contains("Brc1"), "raw SMILES must never be transmitted: {u}");
+            assert!(!u.contains("%3E"), "'>' must never be transmitted: {u}");
+            assert!(!u.contains("%5BPd%5D"), "bracket atom must never be transmitted: {u}");
+        }
+
+        // Also verify `contains_smiles_tokens` blocks bracket/ring SMILES but allows real reaction names.
+        assert!(contains_smiles_tokens("A>B>C"));
+        assert!(contains_smiles_tokens("[Pd] catalyst"));
+        assert!(contains_smiles_tokens("c1ccccc1"));
+        assert!(!contains_smiles_tokens("suzuki_miyaura"));
+        assert!(!contains_smiles_tokens("sn2_alkylation"));
+        assert!(!contains_smiles_tokens("sp2_sp3_cross_coupling"));
     }
 }

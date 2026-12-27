@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CANONICAL_STYLES, getStyleSpec, type StyleSheetId } from "../data/styles";
-import type { CopyProfileId, RuntimeCapabilities } from "../ipc/client";
+import { isDesktopNativeRuntime, type CopyProfileId, type RuntimeCapabilities } from "../ipc/client";
 import type { ResolvedTheme, ThemePreference } from "../theme";
 import {
   ExportIcon,
@@ -172,7 +172,11 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
       }
     };
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") setOpenMenu("none");
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenMenu("none");
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -215,11 +219,18 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
     ...(capabilities?.ai !== false ? ([["ai", "⌘5", "AI"]] as const) : []),
   ];
 
+  const showMacTrafficLightSpacer =
+    isDesktopNativeRuntime() &&
+    typeof navigator !== "undefined" &&
+    /MAC/i.test(navigator.platform);
+
   return (
     <header className="titlebar" data-tauri-drag-region onMouseDown={handleTitlebarMouseDown}>
       <div className="titlebar-left" data-tauri-drag-region>
         {/* Traffic light clearance for macOS TitleBarStyle::Overlay */}
-        <div className="traffic-light-spacer" data-tauri-drag-region />
+        {showMacTrafficLightSpacer && (
+          <div className="traffic-light-spacer" data-tauri-drag-region />
+        )}
         <button
           type="button"
           className={`chrome-icon-btn ${!homeOpen && !isDedicatedToolMode && showStudyTree ? "is-active" : ""}`}

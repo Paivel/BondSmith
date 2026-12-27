@@ -14,35 +14,30 @@ import {
   type DrawSelection,
   type DrawToolId,
 } from "./canvas/DrawCanvas";
-import {
-  SpectraCanvas,
-  type SpectraDeconvOverlay,
-  type SpectraImpurityMarker,
-  type SpectraState,
-  type ZoomInsetBox,
+import type {
+  SpectraDeconvOverlay,
+  SpectraImpurityMarker,
+  SpectraState,
+  ZoomInsetBox,
 } from "./canvas/SpectraCanvas";
-import {
-  Spectra2DCanvas,
-  CONTOUR_THRESHOLD_STEP,
-  type Contour2DFrame,
-  type CrossPeak2DItem,
-  type Nmr2DExperiment,
-  type Projection1DTrack,
-  type Spectra2DView,
+import type {
+  CrossPeak2DItem,
+  Nmr2DExperiment,
+  Projection1DTrack,
+  Spectra2DView,
 } from "./canvas/Spectra2DCanvas";
+import type { Contour2DFrame } from "./ipc/wire";
 import type {
   InjectedAiMessage,
   PendingAiPrompt,
 } from "./components/AiAssistantDrawer";
 import { buildStructureReviewPrompt } from "./components/aiPrompts";
-import { AssignWorkbench } from "./components/AssignWorkbench";
 import type {
   BatchNmrImportReceipt,
   BatchNmrImportRequest,
   BatchNmrSampleGroup,
   BatchStudyCompoundOption,
 } from "./components/BatchNmrModal";
-import { CommandPalette } from "./components/CommandPalette";
 import type {
   Atom3DDto,
   BoltzmannNoeDistanceDto,
@@ -60,21 +55,20 @@ import type { LatexExportKind } from "./components/ExportOptionsModal";
 import type { HelmBuilderInsertPayload } from "./components/HelmBuilderModal";
 import { MobileHostBar, type MobileShareFormat } from "./components/MobileHostBar";
 import type { QuickInsertSelection } from "./components/QuickInsertModal";
-import {
-  SpectraInspector,
-  type ApodizationWindowKind,
-  type BaselineMode,
-  type ContourPolarityMode,
-  type DeconvRequest,
-  type DeconvResultDto as InspectorDeconvResultDto,
-  type External1DProjectionOption,
-  type MultipletEditPatch,
-  type NmrNucleusId,
-  type Process2DParams,
-  type ProcessingParamsPatch,
-  type QnmrComputeRequest,
-  type QnmrResultDto as InspectorQnmrResultDto,
-  type TraceImpurityDto,
+import type {
+  ApodizationWindowKind,
+  BaselineMode,
+  ContourPolarityMode,
+  DeconvRequest,
+  DeconvResultDto as InspectorDeconvResultDto,
+  External1DProjectionOption,
+  MultipletEditPatch,
+  NmrNucleusId,
+  Process2DParams,
+  ProcessingParamsPatch,
+  QnmrComputeRequest,
+  QnmrResultDto as InspectorQnmrResultDto,
+  TraceImpurityDto,
 } from "./components/SpectraInspector";
 import type { SpectraOverlayItem } from "./components/SpectraStackBar";
 import { StatusBar } from "./components/StatusBar";
@@ -99,6 +93,8 @@ import { TitleBar, type AppMode } from "./components/TitleBar";
 import type { TlcPlateResult } from "./components/TlcPlateModal";
 import type { OpenLookupInitialContext } from "./components/OpenLookupDrawer";
 
+const CONTOUR_THRESHOLD_STEP = 1.25;
+
 const HOME_STARTUP_STORAGE_KEY = "bondsmith:show-home-on-startup:v1";
 function readShowHomeOnStartup(): boolean {
   if (typeof window === "undefined") return true;
@@ -118,7 +114,54 @@ function writeShowHomeOnStartup(show: boolean): void {
   }
 }
 
-// Lazy-loaded secondary modals (0 always-mounted hidden modals; split out of main bundle)
+const AUTO_CHECK_UPDATES_KEY = "bondsmith:autoCheckUpdates";
+const LAST_UPDATE_CHECK_AT_KEY = "bondsmith:lastUpdateCheckAt";
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+function readAutoCheckUpdates(): boolean {
+  try {
+    return window.localStorage.getItem(AUTO_CHECK_UPDATES_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+function shouldRunDailyAutoUpdateCheck(nowMs: number = Date.now()): boolean {
+  try {
+    const raw = window.localStorage.getItem(LAST_UPDATE_CHECK_AT_KEY);
+    if (!raw) return true;
+    const prev = Number(raw);
+    if (!Number.isFinite(prev) || prev <= 0) return true;
+    return nowMs - prev >= UPDATE_CHECK_INTERVAL_MS;
+  } catch {
+    return true;
+  }
+}
+function recordAutoUpdateCheck(nowMs: number = Date.now()): void {
+  try {
+    window.localStorage.setItem(LAST_UPDATE_CHECK_AT_KEY, String(nowMs));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+// Lazy-loaded heavy workspaces & secondary modals (keeps initial entry JS+CSS gzip well below budget)
+const SpectraCanvas = lazy(() =>
+  import("./canvas/SpectraCanvas").then((m) => ({ default: m.SpectraCanvas })),
+);
+const Spectra2DCanvas = lazy(() =>
+  import("./canvas/Spectra2DCanvas").then((m) => ({ default: m.Spectra2DCanvas })),
+);
+const SpectraInspector = lazy(() =>
+  import("./components/SpectraInspector").then((m) => ({ default: m.SpectraInspector })),
+);
+const AssignWorkbench = lazy(() =>
+  import("./components/AssignWorkbench").then((m) => ({ default: m.AssignWorkbench })),
+);
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal })),
+);
 const HomeView = lazy(() =>
   import("./components/HomeView").then((m) => ({ default: m.HomeView })),
 );
@@ -173,12 +216,6 @@ const LAB_EXAMPLE_TITLES: Readonly<Record<LabExampleId, string>> = {
 };
 import { Toasts, type ToastItem, type ToastKind } from "./components/Toasts";
 import {
-  UpdateModal,
-  readAutoCheckUpdates,
-  recordAutoUpdateCheck,
-  shouldRunDailyAutoUpdateCheck,
-} from "./components/UpdateModal";
-import {
   dispatchKeyEvent,
   isEditableElement,
   saveHoverKeysPreference,
@@ -223,6 +260,7 @@ import {
   execSpectroscopyCli,
   export2DFigure,
   exportChemicalFormatDialog,
+  exportChemicalPayloadBytes,
   exportChemfig,
   exportConformerXyz,
   exportNmreData,
@@ -353,6 +391,7 @@ import {
   type ExtractEicResultDto,
   type LabExampleId,
   type LitNmrOverlaySpecDto,
+  type LookupPrivacyModeDto,
   type ManualPeakDto,
   type MechanismArrowDto,
   type MultipletDto,
@@ -415,7 +454,7 @@ const SAMPLE_STRUCTURES: readonly SampleStructure[] = [
   { label: "Naphthalene", smiles: "c1ccc2ccccc2c1" },
 ];
 
-const APP_VERSION_FALLBACK = "1.3.0";
+const APP_VERSION_FALLBACK = "1.3.1";
 
 const INITIAL_SPECTRA_STATE: SpectraState = {
   ppmLeft: 12.2,
@@ -482,6 +521,7 @@ type PendingLeave = (
   /** Other pages of the web app; the engine and its study end with this one. */
   | { readonly kind: "hub" }
   | { readonly kind: "figsmith" }
+  | { readonly kind: "new_study" }
   | { readonly kind: "open_dialog" }
   | { readonly kind: "open_path"; readonly path: string }
   | { readonly kind: "open_example"; readonly id: LabExampleId }
@@ -1353,8 +1393,8 @@ export const App: React.FC = () => {
   const aiOpen = modals.ai;
   const [aiEverOpened, setAiEverOpened] = useState(false);
   useEffect(() => {
-    if (aiOpen) setAiEverOpened(true);
-  }, [aiOpen]);
+    if (aiOpen || activeMode === "ai") setAiEverOpened(true);
+  }, [aiOpen, activeMode]);
   const exportOpen = modals.export;
   const guideOpen = modals.guide;
   const updateOpen = modals.update;
@@ -1517,13 +1557,36 @@ export const App: React.FC = () => {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [paneLayout, setPaneLayout] = useState<PaneLayoutPrefs>(readPaneLayoutPrefs);
   const assign2DSplitRef = useRef<HTMLDivElement | null>(null);
-  const updatePaneLayout = useCallback((patch: Partial<PaneLayoutPrefs>) => {
-    setPaneLayout((prev) => {
-      const next = { ...prev, ...patch };
-      writePaneLayoutPrefs(next);
-      return next;
-    });
-  }, []);
+  const clampPaneWidths = useCallback(
+    (layout: PaneLayoutPrefs, winW: number): PaneLayoutPrefs => {
+      const minCanvasPx = 320;
+      const toolRailPx = 48;
+      const available = Math.max(400, winW - minCanvasPx - toolRailPx);
+      let treeWidth = Math.max(160, Math.min(460, Math.round(layout.treeWidth)));
+      let inspectorWidth = Math.max(240, Math.min(580, Math.round(layout.inspectorWidth)));
+      if (treeWidth + inspectorWidth > available) {
+        const overflow = treeWidth + inspectorWidth - available;
+        const inspCut = Math.min(overflow, Math.max(0, inspectorWidth - 240));
+        inspectorWidth -= inspCut;
+        const treeCut = Math.min(overflow - inspCut, Math.max(0, treeWidth - 160));
+        treeWidth -= treeCut;
+      }
+      const lookupDrawerWidth = Math.max(340, Math.min(680, Math.round(layout.lookupDrawerWidth)));
+      return { ...layout, treeWidth, inspectorWidth, lookupDrawerWidth };
+    },
+    [],
+  );
+  const updatePaneLayout = useCallback(
+    (patch: Partial<PaneLayoutPrefs>) => {
+      setPaneLayout((prev) => {
+        const winW = typeof window !== "undefined" ? window.innerWidth : 1440;
+        const next = clampPaneWidths({ ...prev, ...patch }, winW);
+        writePaneLayoutPrefs(next);
+        return next;
+      });
+    },
+    [clampPaneWidths],
+  );
   const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null);
   const [leaveBusy, setLeaveBusy] = useState<boolean>(false);
   const [pendingAiPrompt, setPendingAiPrompt] = useState<PendingAiPrompt | null>(null);
@@ -1581,9 +1644,13 @@ export const App: React.FC = () => {
   const [litNmrOverlay, setLitNmrOverlay] = useState<LitNmrOverlaySpecDto | null>(null);
   const [lookupOpen, setLookupOpen] = useState<boolean>(false);
   const [lookupContext, setLookupContext] = useState<OpenLookupInitialContext | null>(null);
-  const [lookupWidthPx, setLookupWidthPx] = useState<number>(440);
+  const [lookupPrivacyMode, setLookupPrivacyMode] = useState<LookupPrivacyModeDto>("strict_offline");
   const [showHomeOnStartup, setShowHomeOnStartup] = useState<boolean>(readShowHomeOnStartup);
   const [homeOpen, setHomeOpen] = useState<boolean>(() => !isPhoneMobile && readShowHomeOnStartup());
+  const homeOpenRef = useRef<boolean>(homeOpen);
+  homeOpenRef.current = homeOpen;
+  const activeExtendedToolRef = useRef<ExtendedChemistryTool | null>(activeExtendedTool);
+  activeExtendedToolRef.current = activeExtendedTool;
   const lookupSeqRef = useRef<number>(0);
   const [activeMzmlMeta, setActiveMzmlMeta] = useState<{
     readonly name: string;
@@ -1625,6 +1692,7 @@ export const App: React.FC = () => {
   const isotopeSeqRef = useRef<number>(0);
   const stoichSeqRef = useRef<number>(0);
   const stoichTimerRef = useRef<number | null>(null);
+  const skipNextAutoStoichRef = useRef<boolean>(false);
   const spectraLoadSeqRef = useRef<number>(0);
   const multipletsSeqRef = useRef<number>(0);
   const autoAssignSeqRef = useRef<number>(0);
@@ -1824,18 +1892,9 @@ export const App: React.FC = () => {
       prompt,
       focusProvidersIfUnready: true,
     });
-    setAiOpen(true);
-  }, []);
-
-  useEffect(() => {
-    const onGlobalHomeShortcut = (e: KeyboardEvent): void => {
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "h") {
-        e.preventDefault();
-        setHomeOpen((v) => !v);
-      }
-    };
-    window.addEventListener("keydown", onGlobalHomeShortcut);
-    return () => window.removeEventListener("keydown", onGlobalHomeShortcut);
+    if (activeModeRef.current !== "ai") {
+      setAiOpen(true);
+    }
   }, []);
 
   const handleToggleShowHomeOnStartup = useCallback((next: boolean) => {
@@ -1926,6 +1985,8 @@ export const App: React.FC = () => {
     setCaseVerifyOpen(false);
     setActiveMzmlPath(null);
     setActiveEicPlot(null);
+    setLitNmrOverlay(null);
+    setActiveMzmlMeta(null);
     loadedMzmlPathRef.current = null;
     conformerEnsembleSmilesRef.current = null;
     last2DViewportRef.current = null;
@@ -2051,7 +2112,7 @@ export const App: React.FC = () => {
       setRuntimeStatus(status);
       if (status.linux_guard.notice) setStatusMessage(status.linux_guard.notice);
     });
-    void listDevBmrbFixtures().then(setDevFixtures);
+    void listDevBmrbFixtures().then(setDevFixtures).catch(() => undefined);
     void refreshScene("acs_journal_14_4pt");
     void getStudyState().then((st) => {
       if (st) {
@@ -2360,12 +2421,43 @@ export const App: React.FC = () => {
   /** Resolves `false` when the engine refused the edit. */
   const runEdit = useCallback(
     (op: DrawOp): Promise<boolean> => {
-      const edit = applyEdit(op);
+      const prevBondIds =
+        (op.op === "bond_from_atom" || op.op === "bond_at_point") &&
+        (activeExtendedToolRef.current === "wavy" ||
+          activeExtendedToolRef.current === "front_undercut" ||
+          activeExtendedToolRef.current === "dative")
+          ? new Set((sceneJsonRef.current?.bonds ?? []).map((b) => b.id))
+          : null;
+      const extAtStart = activeExtendedToolRef.current;
+      const edit = applyEdit(op).then(async (ok) => {
+        if (
+          ok &&
+          prevBondIds &&
+          (extAtStart === "wavy" || extAtStart === "front_undercut" || extAtStart === "dative")
+        ) {
+          const addedBond = (sceneJsonRef.current?.bonds ?? []).find(
+            (b) => !prevBondIds.has(b.id),
+          );
+          if (addedBond) {
+            const styleAct =
+              extAtStart === "dative"
+                ? "bond.set_style.dashed"
+                : `bond.set_style.${extAtStart}`;
+            try {
+              const receipt = await applyDrawAction(styleAct, addedBond.id);
+              await afterEdit(receipt);
+            } catch {
+              // Non-fatal; bond was still created
+            }
+          }
+        }
+        return ok;
+      });
       pendingEditsRef.current.add(edit);
       void edit.finally(() => pendingEditsRef.current.delete(edit));
       return edit;
     },
-    [applyEdit],
+    [afterEdit, applyEdit],
   );
 
   const handleApplyLintFix = useCallback(
@@ -2715,6 +2807,10 @@ export const App: React.FC = () => {
     [applyStudy, settleDrafts, toast],
   );
 
+  const handleLoadMzmlPathRef = useRef<
+    ((mzmlPath: string) => Promise<MzmlRunSummaryDto | null>) | null
+  >(null);
+
   const openStudyFromDialog = useCallback(async () => {
     try {
       const outcome = await openStudyDialog();
@@ -2745,8 +2841,13 @@ export const App: React.FC = () => {
             setSpectraByCompound((prev) => ({ ...prev, [cid]: badges }));
             const lcmsEntry = list.find((s) => s.dimension === "lcms" && s.source_path);
             if (lcmsEntry?.source_path) {
-              setActiveMzmlPath(lcmsEntry.source_path);
-              loadedMzmlPathRef.current = lcmsEntry.source_path;
+              if (handleLoadMzmlPathRef.current) {
+                await handleLoadMzmlPathRef.current(lcmsEntry.source_path);
+              } else {
+                setActiveMzmlPath(lcmsEntry.source_path);
+                loadedMzmlPathRef.current = lcmsEntry.source_path;
+              }
+              setActiveMode("spectra");
             }
           } catch {
             // Non-fatal in minimal hosts
@@ -2853,7 +2954,11 @@ export const App: React.FC = () => {
   const proceedWithLeave = useCallback(
     async (leave: PendingLeave) => {
       setPendingLeave(null);
-      if (leave.kind === "open_dialog") {
+      if (leave.kind === "new_study") {
+        resetTransientWorkspaceForNewStudy();
+        setActiveMode("draw");
+        await clearCanvas();
+      } else if (leave.kind === "open_dialog") {
         await openStudyFromDialog();
       } else if (leave.kind === "open_path") {
         await openStudyFromPath(leave.path);
@@ -2875,7 +2980,15 @@ export const App: React.FC = () => {
         }
       }
     },
-    [openLabExampleNow, openStudyFromDialog, openStudyFromPath, sendToFigsmith, toast],
+    [
+      clearCanvas,
+      openLabExampleNow,
+      openStudyFromDialog,
+      openStudyFromPath,
+      resetTransientWorkspaceForNewStudy,
+      sendToFigsmith,
+      toast,
+    ],
   );
 
   /** Opening replaces every compound and the undo history, so ask first when work is unsaved. */
@@ -3059,19 +3172,22 @@ export const App: React.FC = () => {
     const timer = window.setTimeout(() => {
       isotopeSeqRef.current += 1;
       const isoSeq = isotopeSeqRef.current;
-      stoichSeqRef.current += 1;
-      const stoichSeq = stoichSeqRef.current;
+      const skipStoich = skipNextAutoStoichRef.current;
+      if (skipStoich) {
+        skipNextAutoStoichRef.current = false;
+      }
+      const stoichSeq = skipStoich ? -1 : ++stoichSeqRef.current;
       void Promise.all([
         structureToName().catch(() => null),
         computeMedchemDescriptors().catch(() => null),
         simulateIsotopePattern(isotopeAdductRef.current).catch(() => null),
-        computeReactionStoichiometry().catch(() => null),
+        skipStoich ? Promise.resolve(null) : computeReactionStoichiometry().catch(() => null),
       ]).then(([nameRes, descRes, isoRes, stoichRes]) => {
         if (cancelled) return;
         setStructureName(nameRes);
         setMedchemDescriptors(descRes);
         if (isoSeq === isotopeSeqRef.current) setIsotopePattern(isoRes);
-        if (stoichSeq === stoichSeqRef.current) setStoichTable(stoichRes);
+        if (!skipStoich && stoichSeq === stoichSeqRef.current) setStoichTable(stoichRes);
       });
     }, 180);
     return () => {
@@ -3255,7 +3371,22 @@ export const App: React.FC = () => {
       if (payload.solvent.trim()) {
         addItem("solv", "solvent", payload.solvent, 10.0, null);
       }
-      handleStoichChange(baseRows, stoichTable?.scale_mmol ?? 1.0, stoichTable?.isolated_mg ?? null);
+      if (stoichTimerRef.current !== null) {
+        window.clearTimeout(stoichTimerRef.current);
+        stoichTimerRef.current = null;
+      }
+      skipNextAutoStoichRef.current = true;
+      stoichSeqRef.current += 1;
+      const seq = stoichSeqRef.current;
+      const nextScale = stoichTable?.scale_mmol ?? 1.0;
+      const nextIsolated = stoichTable?.isolated_mg ?? null;
+      void computeReactionStoichiometry(baseRows, nextScale, nextIsolated)
+        .then((next) => {
+          if (seq === stoichSeqRef.current && next) {
+            setStoichTable(next);
+          }
+        })
+        .catch(() => undefined);
       setActiveMode("draw");
       setStoichModalOpen(true);
       const condSummary = [
@@ -3271,7 +3402,6 @@ export const App: React.FC = () => {
       );
     },
     [
-      handleStoichChange,
       properties.ciaaw_mw,
       properties.formula,
       properties.label,
@@ -3286,6 +3416,20 @@ export const App: React.FC = () => {
 
   const handleOverlayLitNmr = useCallback(
     (spec: LitNmrOverlaySpecDto) => {
+      const curSpec = spectraRef.current;
+      const normNuc = (n: string | null | undefined): string =>
+        (n ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (
+        curSpec.loadedFolder &&
+        normNuc(spec.nucleus) &&
+        normNuc(curSpec.nucleus) &&
+        normNuc(spec.nucleus) !== normNuc(curSpec.nucleus)
+      ) {
+        toast(
+          "info",
+          `Nucleus mismatch: overlaying ${spec.nucleus} reference shifts on an active ${curSpec.nucleus} spectrum`,
+        );
+      }
       setLitNmrOverlay(spec);
       patchStudy({ chromatogramOverlay: null });
       setIs2DView(false);
@@ -3294,12 +3438,14 @@ export const App: React.FC = () => {
         `Reference Lit Peak Overlay: ${spec.compound_name} (${spec.nucleus}, ${spec.solvent}, ${spec.frequency_mhz} MHz)`,
       );
     },
-    [patchStudy],
+    [patchStudy, toast],
   );
 
   const handleChiralCertifiedResult = useCallback(
     (res: ChiralCertifiedResultDto) => {
       if (!chromatogramOverlay) return;
+      const majorIsFirst = res.major_retention_min <= res.minor_retention_min;
+      const majorEnantiomer: 1 | 2 = majorIsFirst ? 1 : 2;
       patchStudy({
         chromatogramOverlay: {
           ...chromatogramOverlay,
@@ -3307,11 +3453,11 @@ export const App: React.FC = () => {
           chiralEe: {
             eePct: res.ee_percent,
             erText: `${res.er_major_percent.toFixed(1)} : ${res.er_minor_percent.toFixed(1)}`,
-            majorEnantiomer: 1,
-            e1RtMin: res.major_retention_min,
-            e2RtMin: res.minor_retention_min,
-            e1Pct: res.er_major_percent,
-            e2Pct: res.er_minor_percent,
+            majorEnantiomer,
+            e1RtMin: majorIsFirst ? res.major_retention_min : res.minor_retention_min,
+            e2RtMin: majorIsFirst ? res.minor_retention_min : res.major_retention_min,
+            e1Pct: majorIsFirst ? res.er_major_percent : res.er_minor_percent,
+            e2Pct: majorIsFirst ? res.er_minor_percent : res.er_major_percent,
             resolutionRs: res.resolution_rs,
             certified: res.certified,
             conventionBadge: res.convention_badge,
@@ -3543,6 +3689,7 @@ export const App: React.FC = () => {
       setBaselineMode(nextKnots.length > 0 && !loaded.arpls_enabled ? "spline_knots" : "auto");
       setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
       if (markDirty) setDirty(true);
+      setHomeOpen(false);
       setActiveMode("spectra");
       void refreshMultipletsAndLinks();
     },
@@ -5663,11 +5810,39 @@ export const App: React.FC = () => {
         }
       }
       const artifacts = [...(res.bundled_artifacts ?? [])];
+      if (
+        !outputPath &&
+        req.includeExperimentalDocx &&
+        !artifacts.some((a) => a.toLowerCase().endsWith(".docx"))
+      ) {
+        onProgress?.(68, "Exporting Experimental .docx...");
+        try {
+          const docx = await exportSiDocx({
+            manuscript_title: req.manuscriptTitle,
+            authors: req.authors,
+            journal_style: req.journalStyle,
+            compound_ids: req.compoundIds,
+            include_hrms_table: req.includeHrmsTable,
+          });
+          if (docx.ok !== false && docx.bytes_base64 && !isOsiMobileHost()) {
+            const docxName = defaultName.replace(/\.pdf$/i, "_Experimental.docx");
+            await downloadOrShareBase64File(
+              docxName,
+              docx.bytes_base64,
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            );
+            artifacts.push(docxName);
+          }
+        } catch {
+          // Non-fatal companion export
+        }
+      }
       if (!outputPath && req.includeNmredataSdf && !artifacts.some((a) => a.toLowerCase().endsWith(".sdf"))) {
         onProgress?.(76, "Exporting multi-compound NMReData v2.0 archive...");
         try {
           const nmre = await exportNmreData({
             compound_id: req.compoundIds[0] ?? null,
+            compound_ids: req.compoundIds,
             solvent: spectraRef.current.solventName || "CDCl3",
             include_2d: is2DViewRef.current || spectrum2DRef.current !== null,
           });
@@ -5714,6 +5889,7 @@ export const App: React.FC = () => {
           const html = generateAirgappedNmrHtml({
             title: req.manuscriptTitle || "BondSmith Collaborator Viewer",
             authors: req.authors,
+            bondsmithVersion: appVersion,
             compounds: (study?.compounds ?? [])
               .filter((c) => req.compoundIds.includes(c.id))
               .map((c, idx) => {
@@ -5781,7 +5957,7 @@ export const App: React.FC = () => {
       toast(receipt.ok ? "ok" : "error", receipt.summary);
       return receipt;
     },
-    [experimentalHrmsByCompound, properties.codata_exact_mass, properties.smiles, study?.compounds, toast],
+    [appVersion, experimentalHrmsByCompound, properties.codata_exact_mass, properties.smiles, study?.compounds, toast],
   );
 
   const handleExportSiDocxFromModal = useCallback(
@@ -5905,16 +6081,31 @@ export const App: React.FC = () => {
       } catch {
         // Non-fatal
       }
-      onProgress?.(45, "Exporting multi-compound NMReData .sdf...");
+      onProgress?.(45, "Exporting multi-compound NMReData .sdf & legacy .cdx...");
       try {
         const nmre = await exportNmreData({
           compound_id: req.compoundIds[0] ?? null,
+          compound_ids: req.compoundIds,
           solvent: spectraRef.current.solventName || "CDCl3",
           include_2d: is2DViewRef.current || spectrum2DRef.current !== null,
         });
         if (nmre.sdf_text) {
           await downloadOrShareTextFile(`${slug}.nmredata.sdf`, nmre.sdf_text, "chemical/x-mdl-sdfile");
           artifacts.push(`${slug}.nmredata.sdf`);
+        }
+      } catch {
+        // Non-fatal
+      }
+      let activeCdxBase64: string | null = null;
+      try {
+        const cdxPayload = await exportChemicalPayloadBytes("cdx");
+        if (cdxPayload?.bytes_base64) {
+          activeCdxBase64 = cdxPayload.bytes_base64;
+          if (!isOsiMobileHost()) {
+            const cdxName = `${slug}.cdx`;
+            await downloadOrShareBase64File(cdxName, cdxPayload.bytes_base64, "chemical/x-cdx");
+            artifacts.push(cdxName);
+          }
         }
       } catch {
         // Non-fatal
@@ -5947,6 +6138,7 @@ export const App: React.FC = () => {
       const html = generateAirgappedNmrHtml({
         title: req.manuscriptTitle || "BondSmith Collaborator Bundle",
         authors: req.authors,
+        bondsmithVersion: appVersion,
         compounds: (study?.compounds ?? [])
           .filter((c) => req.compoundIds.includes(c.id))
           .map((c, idx) => {
@@ -5958,9 +6150,10 @@ export const App: React.FC = () => {
               name: c.label,
               formula: c.formula,
               smiles: isCur ? properties.smiles : c.smiles ?? "",
-              exactMass: isCur ? properties.codata_exact_mass : null,
+              exactMass: isCur ? properties.codata_exact_mass : computeExactMassFromFormula(c.formula),
               hrmsFoundMz: hrmsRec?.foundMz ?? null,
               hrmsDeltaPpm: hrmsRec?.deltaPpm ?? null,
+              cdxBase64: isCur ? activeCdxBase64 : null,
               experimentalText: isCur && expText ? expText : `${c.label} (${c.formula})`,
               spectra1D: isCur && spectraRef.current.loadedFolder
                 ? [
@@ -6006,7 +6199,7 @@ export const App: React.FC = () => {
       toast("ok", receipt.summary);
       return receipt;
     },
-    [experimentalHrmsByCompound, properties.codata_exact_mass, properties.smiles, study?.compounds, toast],
+    [appVersion, experimentalHrmsByCompound, properties.codata_exact_mass, properties.smiles, study?.compounds, toast],
   );
 
   const handleUpdateCompoundHrms = useCallback(
@@ -6015,12 +6208,26 @@ export const App: React.FC = () => {
         setExperimentalHrms(compoundId, null);
         return;
       }
+      const target = study?.compounds.find((c) => c.id === compoundId);
       const isCur = study?.active_id === compoundId || properties.compound_id === compoundId;
-      const calcdMz = isCur && properties.esi_m_plus_h > 0
-        ? properties.esi_m_plus_h
-        : isCur && properties.codata_exact_mass > 0
-          ? properties.codata_exact_mass + 1.007276
-          : foundMz;
+      const targetExactMass =
+        isCur && properties.codata_exact_mass > 0
+          ? properties.codata_exact_mass
+          : computeExactMassFromFormula(target?.formula);
+      const calcdMz =
+        isCur && properties.esi_m_plus_h > 0
+          ? properties.esi_m_plus_h
+          : targetExactMass !== null && targetExactMass > 0
+            ? targetExactMass + 1.007276466621
+            : null;
+      if (calcdMz === null || !Number.isFinite(calcdMz) || calcdMz <= 0) {
+        setExperimentalHrms(compoundId, null);
+        toast(
+          "info",
+          `Cannot verify HRMS for ${target?.label ?? compoundId}: exact mass / molecular formula unavailable`,
+        );
+        return;
+      }
       const rec = buildExperimentalHrmsRecord({
         foundMz,
         calcdMz,
@@ -6029,13 +6236,22 @@ export const App: React.FC = () => {
       });
       setExperimentalHrms(compoundId, rec);
     },
-    [properties.codata_exact_mass, properties.compound_id, properties.esi_m_plus_h, setExperimentalHrms, study?.active_id],
+    [
+      properties.codata_exact_mass,
+      properties.compound_id,
+      properties.esi_m_plus_h,
+      setExperimentalHrms,
+      study?.active_id,
+      study?.compounds,
+      toast,
+    ],
   );
 
   const handleBatchScanFolder = useCallback(
     async (folderPath: string): Promise<readonly BatchNmrSampleGroup[]> => {
       const res = await batchProcessNmrFolder({
         root_folder: folderPath,
+        dry_run: true,
         auto_phase_and_baseline: true,
         auto_reference_solvent: true,
         screen_fulmer_impurities: true,
@@ -6091,38 +6307,56 @@ export const App: React.FC = () => {
           samples: req.samples,
         };
       } else {
+        const enabledExperimentIds = req.samples.flatMap((s) =>
+          s.experiments.filter((e) => e.enabled !== false).map((e) => e.id),
+        );
+        const compoundAssignments: Record<string, string> = {};
+        for (const s of req.samples) {
+          if (s.matchedCompoundId) {
+            compoundAssignments[s.id] = s.matchedCompoundId;
+          }
+        }
         res = await batchProcessNmrFolder({
           root_folder: req.rootFolder,
+          dry_run: false,
           auto_phase_and_baseline: req.options.autoPhaseAndBaseline,
           auto_reference_solvent: req.options.autoReferenceSolvent,
           screen_fulmer_impurities: req.options.screenFulmerImpurities,
           auto_link_2d_correlations: req.options.autoLink2DCorrelations,
           sample_ids: req.samples.map((s) => s.id),
+          experiment_ids: enabledExperimentIds,
+          compound_assignments:
+            Object.keys(compoundAssignments).length > 0 ? compoundAssignments : null,
         });
       }
-      onProgress?.(90, "Updating study spectra badges...");
-      const nextByCompound: Record<string, CompoundSpectrumBadge[]> = {};
-      for (const grp of res.samples ?? req.samples) {
-        const cid = grp.matchedCompoundId || study?.active_id;
-        if (!cid) continue;
-        const badges = nextByCompound[cid] ?? [];
-        for (const exp of grp.experiments) {
-          if (exp.enabled === false) continue;
-          badges.push({
-            id: exp.id,
-            kind: exp.kind,
-            label: exp.kind,
-            title: `${grp.sampleCode} ${exp.kind} (exp ${exp.expno})`,
-            solvent: grp.solvent,
-            frequencyMhz: grp.frequencyMhz,
-          });
+      if (!req.isDemo) {
+        onProgress?.(90, "Updating study spectra badges...");
+        const nextByCompound: Record<string, CompoundSpectrumBadge[]> = {};
+        for (const grp of res.samples ?? req.samples) {
+          const cid =
+            grp.matchedCompoundId && grp.matchedCompoundId !== "__create_new__"
+              ? grp.matchedCompoundId
+              : study?.active_id;
+          if (!cid) continue;
+          const badges = nextByCompound[cid] ?? [];
+          for (const exp of grp.experiments) {
+            if (exp.enabled === false) continue;
+            badges.push({
+              id: exp.id,
+              kind: exp.kind,
+              label: exp.kind,
+              title: `${grp.sampleCode} ${exp.kind} (exp ${exp.expno})`,
+              solvent: grp.solvent,
+              frequencyMhz: grp.frequencyMhz,
+            });
+          }
+          nextByCompound[cid] = badges;
         }
-        nextByCompound[cid] = badges;
+        if (Object.keys(nextByCompound).length > 0) {
+          setSpectraByCompound((prev) => ({ ...prev, ...nextByCompound }));
+        }
+        void refreshCompoundSpectraFor();
       }
-      if (Object.keys(nextByCompound).length > 0) {
-        setSpectraByCompound((prev) => ({ ...prev, ...nextByCompound }));
-      }
-      void refreshCompoundSpectraFor();
       onProgress?.(100, "Complete");
       const receipt: BatchNmrImportReceipt = {
         ok: res.ok !== false,
@@ -6257,7 +6491,9 @@ export const App: React.FC = () => {
         content: summaryMd,
         meta: `CASE Referee · ${report.active_modalities.join(", ") || "Multi-modal"}`,
       });
-      setAiOpen(true);
+      if (activeModeRef.current !== "ai") {
+        setAiOpen(true);
+      }
       toast(
         "ok",
         `CASE Winner: ${report.winner_label} (${top ? `${(top.posterior_probability * 100).toFixed(0)}% posterior, score ${top.overall_score.toFixed(2)}` : `margin ${report.confidence_margin.toFixed(2)}`})`,
@@ -6316,54 +6552,70 @@ export const App: React.FC = () => {
           }
         }
 
-        // Surface TIC/UV-DAD/chiral-%ee overlay when available
-        const rawRun = run as unknown as {
-          readonly uv_dad_traces?: readonly {
-            readonly label?: string;
-            readonly wavelength_nm?: number;
-            readonly rt_min: readonly number[];
-            readonly intensities: readonly number[];
-          }[];
-          readonly chiral_ee?: {
-            readonly major_rt_min: number;
-            readonly minor_rt_min: number;
-            readonly ee_pct: number;
-            readonly er_label?: string;
-          } | null;
-        };
-        const uvTrace = rawRun.uv_dad_traces?.[0];
-        const chiralEeSummary = rawRun.chiral_ee
-          ? {
-              eePct: rawRun.chiral_ee.ee_pct,
-              erText: rawRun.chiral_ee.er_label ?? `${rawRun.chiral_ee.ee_pct.toFixed(1)}% ee`,
-              majorEnantiomer: 1 as const,
-              e1RtMin: rawRun.chiral_ee.major_rt_min,
-              e2RtMin: rawRun.chiral_ee.minor_rt_min,
-              e1Pct: 50 + rawRun.chiral_ee.ee_pct / 2,
-              e2Pct: 50 - rawRun.chiral_ee.ee_pct / 2,
-            }
+        // Surface TIC/UV-DAD overlay (only switch to chiral_mirror when run.chiral_summary is genuinely present)
+        const uvTrace = run.uv_dad_traces?.[0];
+        const chiralSrc = run.chiral_summary ?? null;
+        const chiralEeSummary = chiralSrc
+          ? (() => {
+              const majorEnantiomer: 1 | 2 =
+                chiralSrc.major_enantiomer === 2 ||
+                (chiralSrc.major_enantiomer !== 1 &&
+                  chiralSrc.major_rt_min > chiralSrc.minor_rt_min)
+                  ? 2
+                  : 1;
+              const majPct = Number.isFinite(chiralSrc.major_area_pct)
+                ? chiralSrc.major_area_pct
+                : 50 + chiralSrc.ee_pct / 2;
+              const minPct = Number.isFinite(chiralSrc.minor_area_pct)
+                ? chiralSrc.minor_area_pct
+                : 50 - chiralSrc.ee_pct / 2;
+              return {
+                eePct: chiralSrc.ee_pct,
+                erText: chiralSrc.er_label || `${chiralSrc.ee_pct.toFixed(1)}% ee`,
+                majorEnantiomer,
+                e1RtMin: majorEnantiomer === 1 ? chiralSrc.major_rt_min : chiralSrc.minor_rt_min,
+                e2RtMin: majorEnantiomer === 1 ? chiralSrc.minor_rt_min : chiralSrc.major_rt_min,
+                e1Pct: majorEnantiomer === 1 ? majPct : minPct,
+                e2Pct: majorEnantiomer === 1 ? minPct : majPct,
+              };
+            })()
           : null;
-        if (uvTrace && uvTrace.rt_min.length > 1) {
+        if (
+          uvTrace &&
+          Array.isArray(uvTrace.rt_min) &&
+          Array.isArray(uvTrace.absorbance_mau) &&
+          uvTrace.rt_min.length > 1 &&
+          uvTrace.absorbance_mau.length > 1
+        ) {
+          const uvLabel =
+            uvTrace.wavelength_nm != null
+              ? `UV-DAD ${uvTrace.wavelength_nm} nm`
+              : uvTrace.id || "UV-DAD";
           patchStudy({
             chromatogramOverlay: {
               mode: chiralEeSummary ? "chiral_mirror" : "standard",
-              title: uvTrace.label || `UV-DAD ${uvTrace.wavelength_nm ?? 254} nm`,
+              title: uvLabel,
               xUnit: "min",
               traces: [
                 {
-                  id: "uv_dad_primary",
-                  label: uvTrace.label || `UV ${uvTrace.wavelength_nm ?? 254} nm`,
+                  id: uvTrace.id || "uv_dad_primary",
+                  label: uvLabel,
                   detector: "UV-DAD",
-                  wavelengthNm: uvTrace.wavelength_nm,
+                  wavelengthNm: uvTrace.wavelength_nm ?? undefined,
                   rtMin: uvTrace.rt_min,
-                  intensities: uvTrace.intensities,
+                  intensities: uvTrace.absorbance_mau,
                   visible: true,
                 },
               ],
               chiralEe: chiralEeSummary,
             },
           });
-        } else if (run.tic && run.tic.rt_min.length > 1) {
+        } else if (
+          run.tic &&
+          Array.isArray(run.tic.rt_min) &&
+          Array.isArray(run.tic.intensities) &&
+          run.tic.rt_min.length > 1
+        ) {
           patchStudy({
             chromatogramOverlay: {
               mode: chiralEeSummary ? "chiral_mirror" : "standard",
@@ -6384,10 +6636,11 @@ export const App: React.FC = () => {
           });
         }
 
+        setHomeOpen(false);
         toast("ok", `Loaded .mzML run ${run.name} (${run.spectrum_count} scans, ${run.polarity})`);
         setActiveMzmlMeta({
           name: run.name,
-          pdaAvailable: Boolean(run.pda_available || (run.uv_dad_traces && run.uv_dad_traces.length > 0)),
+          pdaAvailable: Boolean(run.pda_available),
         });
         setStatusMessage(`Active .mzML: ${run.name} (${run.ms1_count} MS1 / ${run.ms2_count} MS2)`);
         return run;
@@ -6424,6 +6677,8 @@ export const App: React.FC = () => {
       toast("error", `Failed to open .mzML: ${errorText(err)}`);
     }
   }, [capabilities.mzml, handleLoadMzmlPath, toast]);
+
+  handleLoadMzmlPathRef.current = handleLoadMzmlPath;
 
   const handleGenerateDftDeck = useCallback(
     async (req: DftGiaoDeckRequest) => {
@@ -6916,6 +7171,58 @@ export const App: React.FC = () => {
     [toast],
   );
 
+const MONOISOTOPIC_MASS: Readonly<Record<string, number>> = {
+  H: 1.00782503223,
+  D: 2.01410177812,
+  T: 3.0160492779,
+  B: 11.00930536,
+  C: 12.0,
+  N: 14.00307400443,
+  O: 15.99491461957,
+  F: 18.99840316273,
+  Na: 22.989769282,
+  Mg: 23.985041697,
+  Al: 26.98153853,
+  Si: 27.97692653465,
+  P: 30.97376199842,
+  S: 31.9720711744,
+  Cl: 34.968852682,
+  K: 38.9637064864,
+  Ca: 39.962590863,
+  Fe: 55.9349375,
+  Cu: 62.9295975,
+  Zn: 63.9291422,
+  Se: 79.9165213,
+  Br: 78.9183376,
+  Pd: 105.9034804,
+  Sn: 119.9022016,
+  I: 126.9044719,
+  Pt: 194.9647911,
+  Au: 196.9665687,
+};
+
+function computeExactMassFromFormula(formula: string | null | undefined): number | null {
+  if (!formula) return null;
+  const clean = formula.replace(/[₀₁₂₃₄₅₆₇₈₉]/g, (ch) =>
+    String("₀₁₂₃₄₅₆₇₈₉".indexOf(ch)),
+  ).trim();
+  if (!clean) return null;
+  const tokenRe = /([A-Z][a-z]?)(\d*)/g;
+  let total = 0;
+  let matchedLen = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(clean)) !== null) {
+    const sym = m[1]!;
+    const mass = MONOISOTOPIC_MASS[sym];
+    if (mass === undefined) return null;
+    const count = m[2] ? Number(m[2]) : 1;
+    if (!Number.isFinite(count) || count <= 0) return null;
+    total += mass * count;
+    matchedLen += m[0].length;
+  }
+  return matchedLen === clean.length && total > 0 ? total : null;
+}
+
   const siCompounds = useMemo<readonly SiCompoundEntry[]>(() => {
     const list = study?.compounds ?? [];
     return list.map((c, idx) => {
@@ -6926,18 +7233,22 @@ export const App: React.FC = () => {
         .map((s) => s.label ?? s.kind);
       const isCurrent = c.active;
       const hrmsRec = experimentalHrmsByCompound[c.id] ?? null;
+      const compExactMass =
+        isCurrent && properties.codata_exact_mass > 0
+          ? properties.codata_exact_mass
+          : computeExactMassFromFormula(c.formula);
       const calcdMh =
         isCurrent && properties.esi_m_plus_h > 0
           ? properties.esi_m_plus_h
-          : isCurrent && properties.codata_exact_mass > 0
-            ? properties.codata_exact_mass + 1.007276
+          : compExactMass !== null && compExactMass > 0
+            ? compExactMass + 1.007276466621
             : null;
       return {
         id: c.id,
         code: `${idx + 1}`,
         name: c.label,
         formula: c.formula,
-        exactMass: isCurrent ? properties.codata_exact_mass : null,
+        exactMass: compExactMass,
         smiles: isCurrent ? properties.smiles : c.smiles ?? undefined,
         completeness: {
           has1H: kinds.some((k) => k === "1H") || (isCurrent && Boolean(spectra.loadedFolder) && isProtonSpectrum(spectra.nucleus)),
@@ -7164,14 +7475,20 @@ export const App: React.FC = () => {
     (multipletId: string, ppmHigh: number, ppmLow: number) => {
       void (async () => {
         try {
-          await spectraDeleteMultiplet(multipletId);
-          await handleAddIntegralRegion(ppmHigh, ppmLow);
+          const list = await editMultiplet({
+            id: multipletId,
+            ppm_high: ppmHigh,
+            ppm_low: ppmLow,
+          });
+          setMultiplets(list);
+          setDirty(true);
+          invalidateAutoAssign();
         } catch (err) {
           toast("error", `Failed to update integral bounds: ${errorText(err)}`);
         }
       })();
     },
-    [handleAddIntegralRegion, toast],
+    [invalidateAutoAssign, toast],
   );
 
   const handleUpdateIntegralBias = useCallback(
@@ -7366,6 +7683,9 @@ export const App: React.FC = () => {
           return;
         case "ui.command_palette":
           setPaletteOpen((v) => !v);
+          return;
+        case "ui.toggle_home":
+          setHomeOpen((v) => !v);
           return;
         case "ui.quick_insert":
           setQuickInsertOpen(true);
@@ -7751,6 +8071,7 @@ export const App: React.FC = () => {
     },
     [
       activeMode,
+      capabilities,
       clearCanvas,
       copySelectionToCanvas,
       duplicateSelection,
@@ -7764,6 +8085,7 @@ export const App: React.FC = () => {
       handleOpenConformer3D,
       handleOpenInFigsmith,
       handleOpenMultiVendorSpectrum,
+      handleOpenMzmlPicker,
       handleRunAutoAssign,
       handleSave,
       handleSmartPaste,
@@ -7782,9 +8104,12 @@ export const App: React.FC = () => {
       handleExportLatex,
       handleExportNmreData,
       handleOpenCaseReferee,
+      homeOpen,
+      openLookupWithMode,
       openUpdates,
       runAction,
       selectTool,
+      study,
       toast,
     ],
   );
@@ -7828,6 +8153,20 @@ export const App: React.FC = () => {
       if (isOpenLookupShortcut && !inField) {
         e.preventDefault();
         openLookupWithMode("reactions");
+        return;
+      }
+
+      // While HomeView overlays the workspace, allow only Global bindings and never fire hidden canvas shortcuts.
+      if (homeOpenRef.current) {
+        const homeMatch = dispatchKeyEvent(e, {
+          mode: activeMode,
+          hoveredKind: "none",
+          hoverKeysEnabled: false,
+        });
+        if (homeMatch && homeMatch.scope === "Global") {
+          e.preventDefault();
+          void executeAction(homeMatch.action);
+        }
         return;
       }
 
@@ -8004,12 +8343,15 @@ export const App: React.FC = () => {
     }
     switch (id) {
       case "view.mode_draw":
+        setHomeOpen(false);
         setActiveMode("draw");
         break;
       case "view.mode_spectra":
+        setHomeOpen(false);
         setActiveMode("spectra");
         break;
       case "view.mode_assign":
+        setHomeOpen(false);
         setActiveMode("assign");
         break;
       case "view.print_preview":
@@ -8080,9 +8422,8 @@ export const App: React.FC = () => {
         void handleCopyProfile("inchikey_text");
         break;
       case "file.new":
-        resetTransientWorkspaceForNewStudy();
-        setActiveMode("draw");
-        void clearCanvas();
+        setHomeOpen(false);
+        void requestOpen({ kind: "new_study" });
         break;
       case "file.new_compound":
         handleNewCompound();
@@ -8094,6 +8435,7 @@ export const App: React.FC = () => {
         void handleSave(true);
         break;
       case "file.open":
+        setHomeOpen(false);
         void handleOpen();
         break;
       case "file.export_pdf":
@@ -8106,9 +8448,11 @@ export const App: React.FC = () => {
         void handleExport("png");
         break;
       case "file.import_bruker":
+        setHomeOpen(false);
         void handlePickBruker(true);
         break;
       case "file.import_bruker_file":
+        setHomeOpen(false);
         void handlePickBruker(false);
         break;
       default:
@@ -8130,8 +8474,10 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const liveEventRef = useRef<(kind: "updates" | "ai" | "scene") => void>(() => undefined);
-  liveEventRef.current = (kind): void => {
+  const liveEventRef = useRef<
+    (kind: "updates" | "ai" | "scene", payload?: { readonly source?: string } | null) => void
+  >(() => undefined);
+  liveEventRef.current = (kind, payload): void => {
     if (kind === "updates") {
       openUpdates();
     } else if (kind === "ai") {
@@ -8147,6 +8493,12 @@ export const App: React.FC = () => {
         setAiOpen((v) => !v);
       }
     } else {
+      if (payload?.source === "ai_assistant") {
+        // Keep AI Copilot tab mounted mid-turn; silently refresh the backing scene.
+        drawRef.current?.clearSelection();
+        void syncAfterChange();
+        return;
+      }
       setActiveMode("draw");
       drawRef.current?.clearSelection();
       void syncAfterChange().then(() => {
@@ -8161,7 +8513,9 @@ export const App: React.FC = () => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const subscribe = (event: string, kind: "updates" | "ai" | "scene"): void => {
-      void listen(event, () => liveEventRef.current(kind))
+      void listen<{ readonly source?: string } | null>(event, (ev) =>
+        liveEventRef.current(kind, ev.payload),
+      )
         .then((fn) => {
           if (disposed) fn();
           else unlisteners.push(fn);
@@ -8181,6 +8535,7 @@ export const App: React.FC = () => {
   const dropRef = useRef<(paths: readonly string[]) => void>(() => undefined);
   dropRef.current = (paths: readonly string[]): void => {
     if (paths.length === 0) return;
+    setHomeOpen(false);
     if (leaveBusyRef.current) {
       toast("info", "Finish saving before opening another file.");
       return;
@@ -8629,10 +8984,27 @@ export const App: React.FC = () => {
   const effectiveShowInspector = !isDedicatedToolMode && (isCompactMobile ? mobileInspectorOpen : showInspector);
   const mobileScrimVisible = isCompactMobile && (mobileToolsOpen || mobileInspectorOpen);
 
+  const handleOpenSmilesOnDraw = useCallback(
+    (smiles: string, label?: string) => {
+      setHomeOpen(false);
+      setLookupOpen(false);
+      setActiveMode("draw");
+      void handleSubmitSmiles(smiles, false);
+      if (label) {
+        setStatusMessage(`Inserted ${label} onto Draw canvas`);
+      }
+    },
+    [handleSubmitSmiles, setActiveMode, setStatusMessage],
+  );
+
+  const clampedLayout = useMemo(
+    () => clampPaneWidths(paneLayout, viewportWidth),
+    [clampPaneWidths, paneLayout, viewportWidth],
+  );
   const shellLayoutStyle = !isCompactMobile
     ? ({
-        "--tree-w": `${paneLayout.treeWidth}px`,
-        "--inspector-w": `${paneLayout.inspectorWidth}px`,
+        "--tree-w": `${clampedLayout.treeWidth}px`,
+        "--inspector-w": `${clampedLayout.inspectorWidth}px`,
       } as React.CSSProperties)
     : undefined;
 
@@ -8648,6 +9020,7 @@ export const App: React.FC = () => {
           toolsOpen={isCompactMobile ? mobileToolsOpen : showStudyTree}
           inspectorOpen={isCompactMobile ? mobileInspectorOpen : showInspector}
           onChangeMode={(m) => {
+            setHomeOpen(false);
             setActiveMode(m);
             if (isCompactMobile) {
               setMobileToolsOpen(false);
@@ -8755,6 +9128,7 @@ export const App: React.FC = () => {
               rdkitAvailable={capabilities.rdkit}
               capabilities={capabilities}
               showHomeOnStartup={showHomeOnStartup}
+              blockingModalOpen={anyBlockingModalOpen}
               exampleLoadingId={exampleLoadingId}
               onToggleShowHomeOnStartup={handleToggleShowHomeOnStartup}
               onResumeWorkspace={() => setHomeOpen(false)}
@@ -9025,6 +9399,7 @@ export const App: React.FC = () => {
                 arrowKind={arrowKind}
                 shapeTool={shapeTool}
                 stampKind={stampKind}
+                activeExtendedTool={activeExtendedTool}
                 sceneJson={sceneJson}
                 printPreviewLock={printPreviewLock}
                 spacePanHeld={spacePanHeld}
@@ -9164,6 +9539,7 @@ export const App: React.FC = () => {
                 )}
               </div>
 
+              <Suspense fallback={null}>
               {is2DView ? (
                 <Spectra2DCanvas
                   datasetId={spectrum2D?.id ?? "spec2d_preview"}
@@ -9258,6 +9634,7 @@ export const App: React.FC = () => {
                   onClearLitNmrOverlay={() => setLitNmrOverlay(null)}
                 />
               )}
+              </Suspense>
               {!is2DView && activeEicPlot && (
                 <EicChromatogramPanel
                   plot={activeEicPlot}
@@ -9406,6 +9783,7 @@ export const App: React.FC = () => {
                         2D {spectrum2D?.experiment ?? "HSQC"} · Click a cross-peak to draw correlation arcs
                       </span>
                     </div>
+                    <Suspense fallback={null}>
                     <Spectra2DCanvas
                       datasetId={spectrum2D?.id ?? "spec2d_preview"}
                       experiment={spectrum2D?.experiment ?? "HSQC"}
@@ -9444,6 +9822,7 @@ export const App: React.FC = () => {
                       onPickCrossPeak={handlePickManualCrossPeak2D}
                       onHoverCrossPeak={setHoveredCrossPeak2DId}
                     />
+                    </Suspense>
                   </div>
                 </div>
               </div>
@@ -9517,6 +9896,7 @@ export const App: React.FC = () => {
                     )}
                   </div>
                 )}
+                <Suspense fallback={null}>
                 <AssignWorkbench
                   scene={scene}
                   sceneJson={sceneJson}
@@ -9535,6 +9915,8 @@ export const App: React.FC = () => {
                   onCopyExperimental={handleCopyExperimentalClick}
                   onSwitchToDraw={() => setActiveMode("draw")}
                   onSwitchToSpectra={() => setActiveMode("spectra")}
+                  onPickBrukerFolder={handlePickBrukerFolder}
+                  onPickBrukerFile={handlePickBrukerFile}
                   predictedShifts={predictedShifts}
                   autoAssignSuggestions={autoAssignSuggestions}
                   showPredictedOverlay={showPredictedShifts}
@@ -9550,6 +9932,7 @@ export const App: React.FC = () => {
                       : undefined
                   }
                 />
+                </Suspense>
               </>
             )
           )}
@@ -9569,37 +9952,59 @@ export const App: React.FC = () => {
                   activeInchiKey={properties.inchi_key}
                   activeNucleus={spectra.nucleus}
                   activeSolvent={spectra.solventName}
+                  privacyMode={lookupPrivacyMode}
+                  onChangePrivacyMode={setLookupPrivacyMode}
                   onSendToStoichiometry={handleSendPrecedentToStoichiometry}
                   onOverlayLitNmr={handleOverlayLitNmr}
+                  onOpenSmilesOnDraw={handleOpenSmilesOnDraw}
                   onToast={toast}
                 />
               </Suspense>
             </div>
           )}
 
-          {activeMode === "ai" && (
-            <div className="bs-dedicated-workspace bs-workspace-ai">
+          {(activeMode === "ai" || aiOpen || aiEverOpened) && (
+            <div
+              className={activeMode === "ai" ? "bs-dedicated-workspace bs-workspace-ai" : undefined}
+              style={activeMode === "ai" ? undefined : { display: "contents" }}
+            >
               <Suspense fallback={null}>
                 <AiAssistantDrawer
-                  open
-                  embeddedWorkspace
-                  onClose={() => setActiveMode("draw")}
-                  onViewDrawCanvas={() => {
-                    setActiveMode("draw");
-                    window.requestAnimationFrame(() => drawRef.current?.fitCamera());
-                  }}
+                  open={activeMode === "ai" ? !homeOpen : aiOpen && !homeOpen}
+                  embeddedWorkspace={activeMode === "ai"}
+                  onClose={activeMode === "ai" ? () => setActiveMode("draw") : () => setAiOpen(false)}
+                  onViewDrawCanvas={
+                    activeMode === "ai"
+                      ? () => {
+                          setActiveMode("draw");
+                          window.requestAnimationFrame(() => drawRef.current?.fitCamera());
+                        }
+                      : undefined
+                  }
                   blockingModalOpen={anyBlockingModalOpen}
                   activeCompoundId={study?.active_id ?? null}
                   appVersion={appVersion}
                   updateAvailable={!mobileHost && updateInfo?.update_available === true}
-                  onSceneChanged={async () => {
-                    drawRef.current?.clearSelection();
-                    await syncAfterChange();
-                    toast("ok", "Updated Draw canvas · click View on Draw Canvas (⌘1)");
-                  }}
+                  onSceneChanged={
+                    activeMode === "ai"
+                      ? async () => {
+                          drawRef.current?.clearSelection();
+                          await syncAfterChange();
+                          toast("ok", "Updated Draw canvas · click View on Draw Canvas (⌘1)");
+                        }
+                      : async () => {
+                          setActiveMode("draw");
+                          drawRef.current?.clearSelection();
+                          await syncAfterChange();
+                          window.requestAnimationFrame(() => drawRef.current?.fitCamera());
+                        }
+                  }
                   onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
                   onOpenUpdates={openUpdates}
                   onToast={toast}
+                  widthPx={!isCompactMobile ? paneLayout.aiDrawerWidth : undefined}
+                  onResizeWidth={(aiDrawerWidth) => updatePaneLayout({ aiDrawerWidth })}
+                  resizable={!isCompactMobile}
                   pendingAiPrompt={pendingAiPrompt}
                   onConsumePendingAiPrompt={(id) =>
                     setPendingAiPrompt((cur) => (cur && cur.id === id ? null : cur))
@@ -9611,18 +10016,30 @@ export const App: React.FC = () => {
                     cipLabels: properties.cip_labels,
                     warnings: activeWarnings,
                   }}
-                  onJumpToAtom={(atomId) => {
-                    setActiveMode("draw");
-                    handleJumpToAtom(atomId);
-                  }}
-                  onJumpToPpm={(ppm) => {
-                    setActiveMode("spectra");
-                    handleJumpToPpm(ppm);
-                  }}
-                  onJumpToCorrelation={(corr) => {
-                    setActiveMode("assign");
-                    handleJumpToCorrelation(corr);
-                  }}
+                  onJumpToAtom={
+                    activeMode === "ai"
+                      ? (atomId) => {
+                          setActiveMode("draw");
+                          handleJumpToAtom(atomId);
+                        }
+                      : handleJumpToAtom
+                  }
+                  onJumpToPpm={
+                    activeMode === "ai"
+                      ? (ppm) => {
+                          setActiveMode("spectra");
+                          handleJumpToPpm(ppm);
+                        }
+                      : handleJumpToPpm
+                  }
+                  onJumpToCorrelation={
+                    activeMode === "ai"
+                      ? (corr) => {
+                          setActiveMode("assign");
+                          handleJumpToCorrelation(corr);
+                        }
+                      : handleJumpToCorrelation
+                  }
                   onOpenCaseReferee={() => void handleOpenCaseReferee()}
                   injectedAssistantMessage={injectedAiMessage}
                   onConsumeInjectedMessage={(id) =>
@@ -9723,6 +10140,7 @@ export const App: React.FC = () => {
                 </button>
               </div>
             )}
+            <Suspense fallback={null}>
             <SpectraInspector
               state={spectra}
               multiplets={multiplets}
@@ -9827,6 +10245,7 @@ export const App: React.FC = () => {
               pdaAvailable={Boolean(activeMzmlMeta?.pdaAvailable)}
               onChiralCertifiedResult={handleChiralCertifiedResult}
             />
+            </Suspense>
           </div>
         )}
       </main>
@@ -9996,12 +10415,16 @@ export const App: React.FC = () => {
         rightOffset={aiOpen ? 416 : 16}
       />
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        onExecute={(action) => void executeAction(action, getEphemeralSnapshot().hoveredHit?.id)}
-        capabilities={capabilities}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            onExecute={(action) => void executeAction(action, getEphemeralSnapshot().hoveredHit?.id)}
+            capabilities={capabilities}
+          />
+        </Suspense>
+      )}
 
       {quickInsertOpen && (
         <Suspense fallback={null}>
@@ -10123,6 +10546,7 @@ export const App: React.FC = () => {
             onPickFolder={capabilities.nativeFs ? pickBatchFolderPath : undefined}
             onScanFolder={capabilities.nativeFs ? handleBatchScanFolder : undefined}
             onImportBatch={handleBatchImport}
+            onToast={toast}
           />
         </Suspense>
       )}
@@ -10238,6 +10662,8 @@ export const App: React.FC = () => {
                 "returning to the hub"
               ) : pendingLeave.kind === "figsmith" ? (
                 "opening FigSmith"
+              ) : pendingLeave.kind === "new_study" ? (
+                "starting a new study"
               ) : pendingLeave.kind === "open_path" ? (
                 <>
                   opening <strong>{fileNameOf(pendingLeave.path)}</strong>
@@ -10275,7 +10701,13 @@ export const App: React.FC = () => {
                 aria-disabled={leaveBusy}
                 onClick={() => void handleDiscardAndLeave()}
               >
-                {pendingLeave.kind === "close" ? "Discard & Quit" : leavesApp ? "Discard & Leave" : "Discard & Open"}
+                {pendingLeave.kind === "close"
+                  ? "Discard & Quit"
+                  : pendingLeave.kind === "new_study"
+                    ? "Discard & New"
+                    : leavesApp
+                      ? "Discard & Leave"
+                      : "Discard & Open"}
               </button>
               <button
                 type="button"
@@ -10288,9 +10720,11 @@ export const App: React.FC = () => {
                   ? "Saving…"
                   : pendingLeave.kind === "close"
                     ? "Save & Close"
-                    : leavesApp
-                      ? "Save & Leave"
-                      : "Save & Open"}
+                    : pendingLeave.kind === "new_study"
+                      ? "Save & New"
+                      : leavesApp
+                        ? "Save & Leave"
+                        : "Save & Open"}
               </button>
             </div>
           </div>
@@ -10309,75 +10743,30 @@ export const App: React.FC = () => {
             activeInchiKey={properties.inchi_key}
             activeNucleus={spectra.nucleus}
             activeSolvent={spectra.solventName}
+            privacyMode={lookupPrivacyMode}
+            onChangePrivacyMode={setLookupPrivacyMode}
             onSendToStoichiometry={handleSendPrecedentToStoichiometry}
             onOverlayLitNmr={handleOverlayLitNmr}
+            onOpenSmilesOnDraw={handleOpenSmilesOnDraw}
             onToast={toast}
-            widthPx={!isCompactMobile ? lookupWidthPx : undefined}
-            onResizeWidth={setLookupWidthPx}
+            widthPx={!isCompactMobile ? clampedLayout.lookupDrawerWidth : undefined}
+            onResizeWidth={(lookupDrawerWidth) => updatePaneLayout({ lookupDrawerWidth })}
             resizable={!isCompactMobile}
           />
         </Suspense>
       )}
 
-      {(aiOpen || aiEverOpened) && activeMode !== "ai" && (
+      {!mobileHost && updateOpen && (
         <Suspense fallback={null}>
-          <AiAssistantDrawer
-            open={aiOpen}
-            onClose={() => setAiOpen(false)}
-            blockingModalOpen={anyBlockingModalOpen}
-            activeCompoundId={study?.active_id ?? null}
-            appVersion={appVersion}
-            updateAvailable={!mobileHost && updateInfo?.update_available === true}
-            onSceneChanged={async () => {
-              setActiveMode("draw");
-              drawRef.current?.clearSelection();
-              await syncAfterChange();
-              window.requestAnimationFrame(() => drawRef.current?.fitCamera());
-            }}
-            onUndoAiEdit={() => runAction("history.undo", undefined, "Undid AI edit")}
-            onOpenUpdates={openUpdates}
+          <UpdateModal
+            open={updateOpen}
+            onClose={() => setUpdateOpen(false)}
+            currentVersion={appVersion}
+            info={updateInfo}
+            onInfo={setUpdateInfo}
             onToast={toast}
-            widthPx={!isCompactMobile ? paneLayout.aiDrawerWidth : undefined}
-            onResizeWidth={(aiDrawerWidth) => updatePaneLayout({ aiDrawerWidth })}
-            resizable={!isCompactMobile}
-            pendingAiPrompt={pendingAiPrompt}
-            onConsumePendingAiPrompt={(id) =>
-              setPendingAiPrompt((cur) => (cur && cur.id === id ? null : cur))
-            }
-            structureContext={{
-              label: properties.label,
-              smiles: properties.smiles,
-              formula: properties.formula,
-              cipLabels: properties.cip_labels,
-              warnings: activeWarnings,
-            }}
-            onJumpToAtom={handleJumpToAtom}
-            onJumpToPpm={handleJumpToPpm}
-            onJumpToCorrelation={handleJumpToCorrelation}
-            onOpenCaseReferee={() => void handleOpenCaseReferee()}
-            injectedAssistantMessage={injectedAiMessage}
-            onConsumeInjectedMessage={(id) =>
-              setInjectedAiMessage((cur) => (cur && cur.id === id ? null : cur))
-            }
-            studyKey={
-              study?.document_path
-                ? `path:${study.document_path}`
-                : `session:${unsavedStudySessionId}`
-            }
-            studyResetSeq={studyResetSeq}
           />
         </Suspense>
-      )}
-
-      {!mobileHost && (
-        <UpdateModal
-          open={updateOpen}
-          onClose={() => setUpdateOpen(false)}
-          currentVersion={appVersion}
-          info={updateInfo}
-          onInfo={setUpdateInfo}
-          onToast={toast}
-        />
       )}
     </div>
   );

@@ -399,31 +399,93 @@ pub fn clipboard_copy(
     })
 }
 
-#[tauri::command]
+/// Validates a desktop `document_save` destination path (rejecting traversal, ADS colons,
+/// invalid extensions, symlinks, and file/directory type mismatches).
+pub(crate) fn validate_desktop_document_save_path(raw: &str) -> Result<PathBuf, String> {
+    let target =
+        crate::v05_dto::validate_output_file_path(raw, &["chemz", "chem", "bchem"], "chemz")?;
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("chemz" | "bchem") => {
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to overwrite symbolic link `{}`",
+                        target.display()
+                    ));
+                }
+                if meta.file_type().is_dir() {
+                    return Err(format!(
+                        "document save destination `{}` is a directory (expected a `.{}` file)",
+                        target.display(),
+                        ext.as_deref().unwrap_or("chemz")
+                    ));
+                }
+            }
+        }
+        Some("chem") => {
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to overwrite symbolic link `{}`",
+                        target.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "document save destination `{}` is not a directory (expected a `.chem` package directory)",
+                        target.display()
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unsupported document save extension for `{}` (expected `.chemz`, `.chem`, or `.bchem`)",
+                target.display()
+            ));
+        }
+    }
+    Ok(target)
+}
+
+pub(crate) fn normalize_structure_export_format(format: &str) -> Result<&'static str, String> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "pdf" | "pdf14" => Ok("pdf"),
+        "svg" => Ok("svg"),
+        "png" | "png600" => Ok("png"),
+        _ => Err(format!("unsupported export format `{format}`")),
+    }
+}
+
+#[tauri::command(async)]
 pub fn document_save(
     path: String,
     state: State<'_, DesktopState>,
 ) -> Result<ActionReceipt, String> {
+    let target = validate_desktop_document_save_path(&path)?;
     let mut engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    let target = resolve_doc_path(&path);
     engine.save_document(&target)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn document_open(
     path: String,
     state: State<'_, DesktopState>,
     v05: State<'_, crate::v05_commands::V05SessionState>,
 ) -> Result<CompoundPropertiesDto, String> {
+    let target = resolve_doc_path(&path)?;
     let props = {
         let mut engine = state
             .engine
             .lock()
             .map_err(|_| "engine lock poisoned".to_owned())?;
-        let target = resolve_doc_path(&path);
         engine.open_document(&target)?
     };
     v05.clear_study_session();
@@ -516,7 +578,7 @@ pub fn draw_import_file(
     replace: bool,
     state: State<'_, DesktopState>,
 ) -> Result<EditReceipt, String> {
-    let target = resolve_doc_path(&path);
+    let target = resolve_doc_path(&path)?;
     let mut engine = state
         .engine
         .lock()
@@ -536,11 +598,7 @@ pub fn export_structure_with_options(
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<ActionReceipt, String> {
-    let normalized_format = match format.trim().to_ascii_lowercase().as_str() {
-        "pdf" | "pdf14" => "pdf".to_owned(),
-        "png" | "png600" => "png".to_owned(),
-        other => other.to_owned(),
-    };
+    let ext = normalize_structure_export_format(&format)?;
     {
         let engine = state
             .engine
@@ -551,13 +609,8 @@ pub fn export_structure_with_options(
         }
     }
     let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => resolve_doc_path(raw),
+        Some(raw) => crate::v05_dto::validate_output_file_path(raw, &[ext], ext)?,
         None => {
-            let ext = match normalized_format.as_str() {
-                "pdf" => "pdf",
-                "png" => "png",
-                _ => "svg",
-            };
             let title = format!("Export Structure as {}", ext.to_ascii_uppercase());
             let default_name = format!("bondsmith-structure.{ext}");
             let ext_owned = ext.to_owned();
@@ -572,11 +625,20 @@ pub fn export_structure_with_options(
             })
             .map_err(|e| format!("main-thread export dialog failed: {e}"))?;
             match rx.recv().map_err(|_| "export dialog channel closed".to_owned())? {
-                Some(mut p) => {
-                    if p.extension().is_none() {
-                        p.set_extension(ext);
+                Some(p) => {
+                    if p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                        == Some(ext)
+                    {
+                        p
+                    } else {
+                        let mut os = p.into_os_string();
+                        os.push(".");
+                        os.push(ext);
+                        PathBuf::from(os)
                     }
-                    p
                 }
                 None => {
                     return Ok(ActionReceipt {
@@ -592,13 +654,7 @@ pub fn export_structure_with_options(
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    engine.export_structure_with_options(
-        &normalized_format,
-        &target,
-        transparent_bg,
-        outline_text,
-        dpi,
-    )
+    engine.export_structure_with_options(ext, &target, transparent_bg, outline_text, dpi)
 }
 
 /// Exports a semantic grouped editable-text transparent SVG and opens it in FigSmith.
@@ -616,7 +672,7 @@ pub fn list_dev_bmrb_fixtures() -> Vec<DevBmrbFixture> {
     EngineCore::list_dev_bmrb_fixtures()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_bruker_1d(
     folder_path: String,
     mark_dirty: Option<bool>,
@@ -782,12 +838,15 @@ pub fn spectra_export_figure(
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<ActionReceipt, String> {
-    let fmt = format.trim().to_ascii_lowercase();
-    if !matches!(fmt.as_str(), "svg" | "pdf") {
-        return Err(format!(
-            "unsupported spectrum figure format `{format}` (expected \"svg\" or \"pdf\")"
-        ));
-    }
+    let ext = match format.trim().to_ascii_lowercase().as_str() {
+        "svg" => "svg",
+        "pdf" => "pdf",
+        _ => {
+            return Err(format!(
+                "unsupported spectrum figure format `{format}` (expected \"svg\" or \"pdf\")"
+            ));
+        }
+    };
     {
         let engine = state
             .engine
@@ -798,9 +857,8 @@ pub fn spectra_export_figure(
         }
     }
     let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => resolve_doc_path(raw),
+        Some(raw) => crate::v05_dto::validate_output_file_path(raw, &[ext], ext)?,
         None => {
-            let ext = if fmt == "pdf" { "pdf" } else { "svg" };
             let title = format!("Export 1D NMR Spectrum as {}", ext.to_ascii_uppercase());
             let default_name = format!("bondsmith-spectrum.{ext}");
             let ext_owned = ext.to_owned();
@@ -815,11 +873,20 @@ pub fn spectra_export_figure(
             })
             .map_err(|e| format!("main-thread spectrum export dialog failed: {e}"))?;
             match rx.recv().map_err(|_| "spectrum export dialog channel closed".to_owned())? {
-                Some(mut p) => {
-                    if p.extension().is_none() {
-                        p.set_extension(ext);
+                Some(p) => {
+                    if p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                        == Some(ext)
+                    {
+                        p
+                    } else {
+                        let mut os = p.into_os_string();
+                        os.push(".");
+                        os.push(ext);
+                        PathBuf::from(os)
                     }
-                    p
                 }
                 None => {
                     return Ok(ActionReceipt {
@@ -881,7 +948,7 @@ pub fn assign_delete_link(
     engine.delete_assignment_link(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn spectra_auto_phase(state: State<'_, DesktopState>) -> Result<AutoPhaseDto, String> {
     let mut engine = state
         .engine
@@ -913,17 +980,19 @@ pub fn drag_phase_frame(
 
 /// Relative study names resolve into a discoverable `~/Documents/BondSmith/` folder
 /// (falls back to the OS temp dir only when no home directory is known).
-pub fn resolve_doc_path(raw: &str) -> PathBuf {
-    let p = PathBuf::from(raw.trim());
+/// Rejects `..` path traversal, NUL/control bytes, and NTFS alternate data streams via
+/// [`bondsmith_engine::v05_dto::validate_path_syntax`].
+pub fn resolve_doc_path(raw: &str) -> Result<PathBuf, String> {
+    let p = bondsmith_engine::v05_dto::validate_path_syntax(raw)?;
     if p.is_absolute() {
-        return p;
+        return Ok(p);
     }
     let base = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| PathBuf::from(h).join("Documents").join("BondSmith"))
         .unwrap_or_else(|| std::env::temp_dir().join("bondsmith-studies"));
     let _ = std::fs::create_dir_all(&base);
-    base.join(p)
+    Ok(base.join(p))
 }
 
 /// Lightweight fallback 1H preview envelope when no Bruker 1D folder has been dropped yet.
@@ -1954,6 +2023,7 @@ mod v05_wiring_tests {
         }
         for new_cmd in [
             "dialogs::spectra_pick_2d_dialog",
+            "dialogs::spectra_pick_mzml_dialog",
             "dialogs::spectra_pick_batch_folder_dialog",
             "dialogs::export_pick_save_path_dialog",
             "commands::write_autosave_snapshot",
@@ -2158,5 +2228,123 @@ mod v05_wiring_tests {
         assert!(g.latest_conformer_key.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_doc_path_rejects_traversal_control_bytes_and_ntfs_ads() {
+        assert!(resolve_doc_path("").is_err());
+        assert!(resolve_doc_path("../escape.chemz").is_err());
+        assert!(resolve_doc_path("/tmp/safe/../escape.chemz").is_err());
+        assert!(resolve_doc_path("bad\0name.chemz").is_err());
+        assert!(resolve_doc_path("bad\nname.chemz").is_err());
+        assert!(resolve_doc_path("study.chemz:ads").is_err());
+
+        let rel = resolve_doc_path("my-study.chemz").expect("clean relative path");
+        assert!(rel.ends_with("my-study.chemz"));
+        let abs = resolve_doc_path("/tmp/bondsmith/clean.chemz").expect("clean absolute path");
+        assert_eq!(abs, PathBuf::from("/tmp/bondsmith/clean.chemz"));
+    }
+
+    #[test]
+    fn bh6_p0_1_desktop_document_save_and_export_path_validation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-bh6-p0-1-{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Directory with `.chemz`/`.bchem` extension must be rejected; regular file with `.chem` must be rejected.
+        let dir_as_chemz = tmp.join("trap.chemz");
+        let dir_as_bchem = tmp.join("trap.bchem");
+        let file_as_chem = tmp.join("trap.chem");
+        std::fs::create_dir_all(&dir_as_chemz).unwrap();
+        std::fs::create_dir_all(&dir_as_bchem).unwrap();
+        std::fs::write(&file_as_chem, b"not-a-dir").unwrap();
+
+        assert!(validate_desktop_document_save_path(&dir_as_chemz.to_string_lossy()).is_err());
+        assert!(validate_desktop_document_save_path(&dir_as_bchem.to_string_lossy()).is_err());
+        assert!(validate_desktop_document_save_path(&file_as_chem.to_string_lossy()).is_err());
+
+        // Traversal, ADS colons, and disallowed extensions must be rejected.
+        for bad in [
+            "../escape.chemz",
+            "study.txt",
+            "study.chemz:evil",
+            "",
+            "   ",
+        ] {
+            assert!(
+                validate_desktop_document_save_path(bad).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+
+        // Legitimate relative and temp `.chemz`/`.bchem`/`.chem` paths succeed.
+        let rel = validate_desktop_document_save_path("my_study")
+            .expect("relative study defaults to .chemz");
+        assert_eq!(rel.extension().and_then(|e| e.to_str()), Some("chemz"));
+        let ok_chemz =
+            validate_desktop_document_save_path(&tmp.join("ok.chemz").to_string_lossy())
+                .expect("temp .chemz");
+        assert_eq!(ok_chemz, tmp.join("ok.chemz"));
+        let ok_chem_dir = tmp.join("existing_pkg.chem");
+        std::fs::create_dir_all(&ok_chem_dir).unwrap();
+        assert_eq!(
+            validate_desktop_document_save_path(&ok_chem_dir.to_string_lossy()).unwrap(),
+            ok_chem_dir
+        );
+
+        // Structure export format validation rejects unsupported formats before any dialog.
+        assert_eq!(normalize_structure_export_format("pdf").unwrap(), "pdf");
+        assert_eq!(normalize_structure_export_format("pdf14").unwrap(), "pdf");
+        assert_eq!(normalize_structure_export_format("svg").unwrap(), "svg");
+        assert_eq!(normalize_structure_export_format("png600").unwrap(), "png");
+        assert!(normalize_structure_export_format("gif").is_err());
+        assert!(normalize_structure_export_format("").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bh6_p1_7_heavy_desktop_commands_use_async_worker_pool() {
+        let cmd_src = include_str!("commands.rs");
+        for fn_name in [
+            "pub fn document_save(",
+            "pub fn document_open(",
+            "pub fn open_bruker_1d(",
+            "pub fn spectra_auto_phase(",
+        ] {
+            let pos = cmd_src.find(fn_name).expect(fn_name);
+            let before = &cmd_src[pos.saturating_sub(64)..pos];
+            assert!(
+                before.contains("#[tauri::command(async)]"),
+                "{fn_name} must be #[tauri::command(async)]"
+            );
+        }
+        let v05_src = include_str!("v05_commands.rs");
+        for fn_name in [
+            "pub fn nmr_auto_assign_2d(",
+            "pub fn chem_export_nmredata(",
+            "pub fn chem_import_nmredata(",
+        ] {
+            let pos = v05_src.find(fn_name).expect(fn_name);
+            let before = &v05_src[pos.saturating_sub(64)..pos];
+            assert!(
+                before.contains("#[tauri::command(async)]"),
+                "{fn_name} must be #[tauri::command(async)]"
+            );
+        }
+        let ai_src = include_str!("ai_bridge.rs");
+        for fn_name in [
+            "pub fn mcp_get_hub_info(",
+            "pub fn mcp_install_client_config(",
+        ] {
+            let pos = ai_src.find(fn_name).expect(fn_name);
+            let before = &ai_src[pos.saturating_sub(64)..pos];
+            assert!(
+                before.contains("#[tauri::command(async)]"),
+                "{fn_name} must be #[tauri::command(async)]"
+            );
+        }
     }
 }

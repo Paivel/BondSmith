@@ -1,3 +1,7 @@
+// Fail-closed float tolerance checks intentionally negate partial-order comparisons (`!(err < tol)`)
+// so `NaN` is always treated as a failure rather than silently passing.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
 //! # verify-oracle
 //!
 //! Unified multi-oracle verification harness and performance gate runner for BondSmith
@@ -89,6 +93,13 @@ pub struct VerificationSummary {
     pub suites: Vec<SuiteReport>,
 }
 
+/// Update a running max-error accumulator while propagating `NaN` (unlike `f64::max`).
+pub(crate) fn update_max_err(max: &mut f64, err: f64) {
+    if err.is_nan() || err > *max {
+        *max = err;
+    }
+}
+
 /// Resolve workspace root (`BondSmith/`) from `CARGO_MANIFEST_DIR`.
 #[must_use]
 pub fn workspace_root() -> PathBuf {
@@ -119,4 +130,22 @@ pub fn run_all_suites(repo_root: &Path, include_live_python: bool) -> Result<Ver
     let total_assertions = suites.iter().map(|s| s.assertions).sum();
     let all_passed = suites.iter().all(|s| s.passed);
     Ok(VerificationSummary { all_passed, total_assertions, suites })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_max_err;
+
+    #[test]
+    fn bh2_p1_5_update_max_err_propagates_and_preserves_nan() {
+        let mut m = 0.0_f64;
+        update_max_err(&mut m, 0.25);
+        assert_eq!(m, 0.25);
+        update_max_err(&mut m, 0.10);
+        assert_eq!(m, 0.25);
+        update_max_err(&mut m, f64::NAN);
+        assert!(m.is_nan(), "NaN must overwrite finite max");
+        update_max_err(&mut m, 100.0);
+        assert!(m.is_nan(), "NaN max must remain sticky across subsequent finite updates");
+    }
 }

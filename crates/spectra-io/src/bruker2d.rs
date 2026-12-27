@@ -20,7 +20,8 @@ use serde::Serialize;
 
 use crate::bruker::{
     AcquisitionParams, ByteOrder, MAX_BRUKER_PARAM_BYTES, ProcessingParams, SampleType,
-    find_dir_case_insensitive, find_file_case_insensitive, path_is_dir, read_file_bounded,
+    find_dir_case_insensitive, find_entry_for_open_case_insensitive, find_file_case_insensitive,
+    path_is_dir, read_file_bounded, reject_dir_symlink,
 };
 use crate::error::SpectraIoError;
 use crate::jcamp::{ParamSet, ParamValue};
@@ -268,6 +269,13 @@ impl IndirectAcquisitionParams {
     /// `1..=`[`MAX_DIM_POINTS`], or when a frequency or width is negative, non-finite, or can
     /// be neither read nor derived.
     pub fn from_params(p: &ParamSet) -> Result<Self, SpectraIoError> {
+        Self::from_params_inner(p, true)
+    }
+
+    fn from_params_inner(
+        p: &ParamSet,
+        require_positive_nus_amount: bool,
+    ) -> Result<Self, SpectraIoError> {
         const FILE: &str = "acqu2s";
         let td = p
             .get_i64("TD")
@@ -320,7 +328,8 @@ impl IndirectAcquisitionParams {
         }
         let fn_type = parse_fn_type(p, FILE)?;
         let is_nus_fn = fn_type == Some(2);
-        let nus_amount_pct = parse_nus_amount(p, FILE, is_nus_fn)?;
+        let nus_amount_pct =
+            parse_nus_amount(p, FILE, require_positive_nus_amount && is_nus_fn)?;
         let in0_s = parse_first_nonneg_seconds(p, FILE, "IN", "IN0")?;
         let d0_s = parse_first_nonneg_seconds(p, FILE, "D", "D0")?;
         let initial_delay_half_dwell = detect_half_dwell_initial_delay(in0_s, d0_s, sw_hz);
@@ -506,6 +515,7 @@ impl Bruker2D {
     /// [`MAX_BRUKER_2D_BYTES`], or a folder with neither usable `ser` nor `2rr`.
     pub fn read_with_procno(dir: impl AsRef<Path>, procno: u32) -> Result<Self, SpectraIoError> {
         let dir = dir.as_ref().to_path_buf();
+        reject_dir_symlink(&dir)?;
         let acqus_raw = read_params(&dir, "acqus")?;
         validate_optional_finite(&acqus_raw, "acqus", "GRPDLY")?;
         validate_optional_finite(&acqus_raw, "acqus", "TE")?;
@@ -517,7 +527,7 @@ impl Bruker2D {
             return Err(SpectraIoError::missing("acqus", "BF1"));
         }
         let acqu2s_raw = read_params(&dir, "acqu2s")?;
-        let mut acqu2s = IndirectAcquisitionParams::from_params(&acqu2s_raw)?;
+        let mut acqu2s = IndirectAcquisitionParams::from_params_inner(&acqu2s_raw, false)?;
 
         // Merge `$FnTYPE`, `$NusAMOUNT`, `$IN[0]`, and `$D[0]` across `acqu2s` and `acqus`
         // (TopSpin frequently stores `FnTYPE`, `IN`, and `D` in `acqus`).
@@ -532,9 +542,19 @@ impl Bruker2D {
                 .or(acqu2s.fn_type)
         };
         let is_nus_fn = merged_fn_type == Some(2);
-        let acqu2s_nus_amt = parse_nus_amount(&acqu2s_raw, "acqu2s", is_nus_fn)?;
-        let acqus_nus_amt = parse_nus_amount(&acqus_raw, "acqus", is_nus_fn)?;
+        let acqu2s_nus_amt = parse_nus_amount(&acqu2s_raw, "acqu2s", false)?;
+        let acqus_nus_amt = parse_nus_amount(&acqus_raw, "acqus", false)?;
         let merged_nus_amount_pct = acqu2s_nus_amt.or(acqus_nus_amt);
+        if is_nus_fn && merged_nus_amount_pct.is_none() {
+            let has_nus_key =
+                |p: &ParamSet| p.get("NusAMOUNT").is_some() || p.get("NUSAMOUNT").is_some();
+            if has_nus_key(&acqu2s_raw) {
+                return Err(SpectraIoError::missing("acqu2s", "NusAMOUNT"));
+            }
+            if has_nus_key(&acqus_raw) {
+                return Err(SpectraIoError::missing("acqus", "NusAMOUNT"));
+            }
+        }
 
         let acqus_in0 = parse_first_nonneg_seconds(&acqus_raw, "acqus", "IN", "IN0")?;
         let merged_in0_s = acqu2s.in0_s.or(acqus_in0);
@@ -566,7 +586,7 @@ impl Bruker2D {
             (stored, _) => stored,
         };
 
-        let nuslist_path = find_file_case_insensitive(&dir, "nuslist");
+        let nuslist_path = find_entry_for_open_case_insensitive(&dir, "nuslist");
         let nus_schedule = if is_nus_fn || nuslist_path.is_some() {
             if let Some(ref path) = nuslist_path {
                 let bytes = read_file_bounded(path, MAX_BRUKER_PARAM_BYTES)?;
@@ -624,7 +644,7 @@ impl Bruker2D {
             None => acqu2s.td,
         };
 
-        let ser = match find_file_case_insensitive(&dir, "ser") {
+        let ser = match find_entry_for_open_case_insensitive(&dir, "ser") {
             Some(path) => read_ser(&path, &acqus, expected_ser_rows, fn_mode, &mut warnings)?,
             None => None,
         };
@@ -738,7 +758,8 @@ impl Bruker2D {
 /// file or a processed `pdata/<n>/2rr`.
 #[must_use]
 pub fn is_2d_experiment_dir(dir: &Path) -> bool {
-    find_file_case_insensitive(dir, "acqus").is_some()
+    reject_dir_symlink(dir).is_ok()
+        && find_file_case_insensitive(dir, "acqus").is_some()
         && find_file_case_insensitive(dir, "acqu2s").is_some()
         && (find_file_case_insensitive(dir, "ser").is_some()
             || resolve_procno_dir(dir, 1, &["2rr"]).is_some())
@@ -781,6 +802,10 @@ impl Pdata2D {
         else {
             return Ok(None);
         };
+        if let Some(pdata_root) = pdir.parent() {
+            reject_dir_symlink(pdata_root)?;
+        }
+        reject_dir_symlink(&pdir)?;
         let procs_raw = read_params(&pdir, "procs")?;
         let proc2s_raw = read_params(&pdir, "proc2s")?;
         let procs = ProcessingParams::from_params(&procs_raw)?;
@@ -804,7 +829,7 @@ impl Pdata2D {
             return Err(SpectraIoError::missing("proc2s", "SW_p"));
         }
 
-        let (matrix, matrix_error) = match find_file_case_insensitive(&pdir, "2rr") {
+        let (matrix, matrix_error) = match find_entry_for_open_case_insensitive(&pdir, "2rr") {
             Some(path) => {
                 let mut tile_warnings = Vec::new();
                 let load_planes = || -> Result<Matrix2rr, SpectraIoError> {
@@ -814,15 +839,15 @@ impl Pdata2D {
                         &mut tile_warnings,
                     )?;
                     let data = read_2d_plane(&path, "2rr", &layout)?;
-                    let ri = match find_file_case_insensitive(&pdir, "2ri") {
+                    let ri = match find_entry_for_open_case_insensitive(&pdir, "2ri") {
                         Some(p) => Some(read_2d_plane(&p, "2ri", &layout)?),
                         None => None,
                     };
-                    let ir = match find_file_case_insensitive(&pdir, "2ir") {
+                    let ir = match find_entry_for_open_case_insensitive(&pdir, "2ir") {
                         Some(p) => Some(read_2d_plane(&p, "2ir", &layout)?),
                         None => None,
                     };
-                    let ii = match find_file_case_insensitive(&pdir, "2ii") {
+                    let ii = match find_entry_for_open_case_insensitive(&pdir, "2ii") {
                         Some(p) => Some(read_2d_plane(&p, "2ii", &layout)?),
                         None => None,
                     };
@@ -859,16 +884,19 @@ fn resolve_procno_dir(
     preferred: u32,
     required: &[&str],
 ) -> Option<(u32, PathBuf)> {
+    reject_dir_symlink(exp_dir).ok()?;
     let root = find_dir_case_insensitive(exp_dir, "pdata")?;
+    reject_dir_symlink(&root).ok()?;
     fs::read_dir(root)
         .ok()?
         .filter_map(Result::ok)
         .filter_map(|e| Some((e.file_name().to_str()?.parse::<u32>().ok()?, e.path())))
         .filter(|(_, p)| {
-            path_is_dir(p)
+            reject_dir_symlink(p).is_ok()
+                && path_is_dir(p)
                 && required
                     .iter()
-                    .all(|name| find_file_case_insensitive(p, name).is_some())
+                    .all(|name| find_entry_for_open_case_insensitive(p, name).is_some())
         })
         .min_by(|(a, pa), (b, pb)| {
             (*a != preferred, a, pa).cmp(&(*b != preferred, b, pb))
@@ -876,7 +904,8 @@ fn resolve_procno_dir(
 }
 
 fn read_params(dir: &Path, name: &str) -> Result<ParamSet, SpectraIoError> {
-    let path = find_file_case_insensitive(dir, name).unwrap_or_else(|| dir.join(name));
+    let path =
+        find_entry_for_open_case_insensitive(dir, name).unwrap_or_else(|| dir.join(name));
     let bytes = read_file_bounded(&path, MAX_BRUKER_PARAM_BYTES)?;
     // Parameter files are ASCII/Latin-1; decode losslessly byte-per-char.
     let text: String = bytes.iter().map(|&b| char::from(b)).collect();

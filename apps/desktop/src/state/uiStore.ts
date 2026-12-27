@@ -166,11 +166,15 @@ export function uiReducer(state: UiState, action: UiAction): UiState {
         ...state,
         activeExtendedTool: action.tool,
         activeTool:
-          action.tool === "polymer_bracket"
+          action.tool === "polymer_bracket" || action.tool === "transition_state_bracket"
             ? "shape"
             : action.tool !== null
               ? "bond"
               : state.activeTool,
+        shapeTool:
+          action.tool === "polymer_bracket" || action.tool === "transition_state_bracket"
+            ? "arc_bracket"
+            : state.shapeTool,
       };
     case "push_cli_history": {
       const clean = action.command.trim();

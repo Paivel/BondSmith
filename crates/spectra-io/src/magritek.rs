@@ -22,8 +22,8 @@ use num_complex::Complex64;
 use serde::Serialize;
 
 use crate::bruker::{
-    ByteOrder, SampleType, decode_samples, find_file_case_insensitive, path_is_dir, path_is_file,
-    read_file_bounded, sha256_hex,
+    ByteOrder, SampleType, decode_samples, find_entry_for_open_case_insensitive, path_is_dir,
+    read_file_bounded, reject_dir_symlink, sha256_hex,
 };
 use crate::error::SpectraIoError;
 use crate::jcamp::JcampSpectrum1D;
@@ -297,6 +297,7 @@ impl Magritek1D {
     /// spectral width, or a folder without data.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, SpectraIoError> {
         let path = path.as_ref();
+        reject_dir_symlink(path)?;
         if path_is_dir(path) {
             return Self::read_dir(path, path);
         }
@@ -325,8 +326,9 @@ impl Magritek1D {
     }
 
     fn read_dir(path: &Path, dir: &Path) -> Result<Self, SpectraIoError> {
+        reject_dir_symlink(dir)?;
         let first_of = |names: [&str; 2]| {
-            names.into_iter().find_map(|name| find_file_case_insensitive(dir, name))
+            names.into_iter().find_map(|name| find_entry_for_open_case_insensitive(dir, name))
         };
         let fid = first_of(["data.1d", "fid.1d"]);
         let spectrum = first_of(["spectrum_processed.1d", "spectrum.1d"]);
@@ -524,7 +526,9 @@ fn descending(
 }
 
 fn read_params(dir: &Path) -> Result<Option<MagritekParams>, SpectraIoError> {
-    let Some(path) = find_file_case_insensitive(dir, "acqu.par") else { return Ok(None) };
+    let Some(path) = find_entry_for_open_case_insensitive(dir, "acqu.par") else {
+        return Ok(None);
+    };
     let bytes = read_file_bounded(&path, MAX_MAGRITEK_PAR_BYTES)?;
     let text = match String::from_utf8(bytes) {
         Ok(s) => s,
@@ -541,7 +545,7 @@ fn require_params(dir: &Path) -> Result<MagritekParams, SpectraIoError> {
 
 /// `nmr_fid.dx` if present, otherwise the first `.dx` / `.jdx` file by name.
 fn find_jcamp(dir: &Path) -> Option<PathBuf> {
-    if let Some(p) = find_file_case_insensitive(dir, "nmr_fid.dx") {
+    if let Some(p) = find_entry_for_open_case_insensitive(dir, "nmr_fid.dx") {
         return Some(p);
     }
     let mut found: Vec<PathBuf> = fs::read_dir(dir)
@@ -553,7 +557,16 @@ fn find_jcamp(dir: &Path) -> Option<PathBuf> {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("dx") || e.eq_ignore_ascii_case("jdx"))
         })
-        .filter(|p| path_is_file(p))
+        .filter(|p| {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                crate::bruker::path_is_file(p)
+            }
+        })
         .collect();
     found.sort();
     found.into_iter().next()

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import type { ExportFormat, ExportOptionsRequest } from "../ipc/client";
 
 export type ChemicalExportFormat =
@@ -515,6 +516,8 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
   const chemTimerRef = useRef<number | null>(null);
   const archiveTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalFocusTrap(open, dialogRef);
 
   const clearFeedbackTimers = (): void => {
     if (chemTimerRef.current !== null) {
@@ -704,6 +707,7 @@ export const ExportOptionsModal: React.FC<ExportOptionsModalProps> = ({
     <div className="palette-backdrop export-backdrop" onClick={onClose}>
       <style>{SCOPED_STYLES}</style>
       <div
+        ref={dialogRef}
         className="export-dialog bs-exp-dialog"
         role="dialog"
         aria-modal="true"
