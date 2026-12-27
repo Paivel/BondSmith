@@ -44,7 +44,16 @@ HTML_REL_STYLESHEET_RE = re.compile(r'\brel\s*=\s*["\']stylesheet["\']', re.IGNO
 HTML_HREF_RE = re.compile(r'\bhref\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
 
 # Size budgets (explicit SI vs binary units per expansion specification).
-INSTALLER_BUDGET_BYTES = 28 * 1_000_000       # <= 28 MB
+# Per-format installer budgets reflect bundled RDKit (libchem_rdkit), SQLite,
+# native Mach-O/PE bondsmith-mcp, and (for Linux AppImage) GTK/WebKit2GTK libs.
+INSTALLER_BUDGET_BYTES = 55 * 1_000_000       # fallback <= 55 MB
+INSTALLER_BUDGET_BY_EXT: dict[str, int] = {
+    ".dmg": 55 * 1_000_000,                   # <= 55 MB (macOS arm64/x64)
+    ".exe": 35 * 1_000_000,                   # <= 35 MB (Windows NSIS)
+    ".msi": 50 * 1_000_000,                   # <= 50 MB (Windows MSI)
+    ".deb": 40 * 1_000_000,                   # <= 40 MB (Linux .deb)
+    ".appimage": 125 * 1_000_000,             # <= 125 MB (self-contained Linux AppImage)
+}
 FULL_WASM_BUDGET_BYTES = 6 * 1024 * 1024      # <= 6 MiB
 VIEWER_WASM_BUDGET_BYTES = 2 * 1024 * 1024    # <= 2 MiB
 GZIP_JSCSS_BUDGET_BYTES = 350 * 1_000         # <= 350 KB gzip
@@ -191,11 +200,12 @@ def collect_artifact_budgets(
             if path.suffix.lower() in INSTALLER_EXTS and path.resolve() not in seen_installers:
                 seen_installers.add(path.resolve())
                 size = path.stat().st_size
+                budget = INSTALLER_BUDGET_BY_EXT.get(path.suffix.lower(), INSTALLER_BUDGET_BYTES)
                 installers.append({
                     "file": path.relative_to(repo_root).as_posix() if path.is_relative_to(repo_root) else str(path),
                     "bytes": size,
-                    "budget_bytes": INSTALLER_BUDGET_BYTES,
-                    "pass": size <= INSTALLER_BUDGET_BYTES,
+                    "budget_bytes": budget,
+                    "pass": size <= budget,
                 })
 
     # 2. WASM binaries
@@ -333,7 +343,10 @@ def main(argv: list[str] | None = None) -> int:
 
     for item in budget_report["installers"]:
         if not item["pass"]:
-            failures.append(f"Installer exceeds 28 MB budget: {item['file']} ({fmt_si_mb(item['bytes'])})")
+            failures.append(
+                f"Installer exceeds {fmt_si_mb(item['budget_bytes'])} budget: "
+                f"{item['file']} ({fmt_si_mb(item['bytes'])})"
+            )
     for item in budget_report["wasm"]:
         if not item["pass"]:
             limit = "2 MiB" if item["kind"] == "viewer" else "6 MiB"
@@ -405,11 +418,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # 4. Size budgets
     print()
-    print("[INFO] Size budgets: Installer <= 28 MB | Full WASM <= 6 MiB | Viewer WASM <= 2 MiB | Gzip JS+CSS <= 350 KB")
+    print("[INFO] Size budgets: Installer (.exe<=35MB, .deb<=40MB, .msi<=50MB, .dmg<=55MB, .AppImage<=125MB) | Full WASM <= 6 MiB | Viewer WASM <= 2 MiB | Gzip JS+CSS <= 350 KB")
     if budget_report["installers"]:
         for item in budget_report["installers"]:
             status = "PASS" if item["pass"] else "FAIL"
-            print(f"  [{status}] Installer: {item['file']} = {fmt_si_mb(item['bytes'])} (budget <= 28.00 MB)")
+            print(f"  [{status}] Installer: {item['file']} = {fmt_si_mb(item['bytes'])} (budget <= {fmt_si_mb(item['budget_bytes'])})")
     else:
         print("  [SKIP] Installers: none built in workspace")
 
