@@ -39,6 +39,8 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-document-is-dirty`
 - `allow-document-mark-clean`
 - `allow-study-state`
+- `allow-study-new-empty`
+- `allow-study-save-compound`
 - `allow-study-open-path`
 - `allow-study-export-bytes`
 - `allow-study-open-lab-example`
@@ -66,6 +68,10 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-classify-multiplet-from-peaks`
 - `allow-spectra-get-study-1d-traces`
 - `allow-spectra-copy-to-compound`
+- `allow-spectra-pick-peaks-in-region`
+- `allow-spectra-set-linear-prediction`
+- `allow-spectra-scan-nmr-path`
+- `allow-spectra-open-detected-nmr`
 - `allow-spectra-draft-experimental`
 - `allow-spectra-export-figure`
 - `allow-spectra-set-view-state`
@@ -79,6 +85,7 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-nmr-deconvolve-region`
 - `allow-nmr-load-2d-spectrum`
 - `allow-nmr-process-2d-spectrum`
+- `allow-nmr-set-2d-linear-prediction`
 - `allow-nmr-render-2d-frame-nmr2`
 - `allow-nmr-pick-2d-peaks`
 - `allow-nmr-clear-2d-peaks`
@@ -2505,6 +2512,32 @@ Denies the nmr_render_2d_frame_nmr2 command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-nmr-set-2d-linear-prediction`
+
+</td>
+<td>
+
+Enables the nmr_set_2d_linear_prediction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-set-2d-linear-prediction`
+
+</td>
+<td>
+
+Denies the nmr_set_2d_linear_prediction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-open-bruker-1d`
 
 </td>
@@ -3025,6 +3058,110 @@ Denies the spectra_load_overlay_path command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-spectra-open-detected-nmr`
+
+</td>
+<td>
+
+Enables the spectra_open_detected_nmr command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-open-detected-nmr`
+
+</td>
+<td>
+
+Denies the spectra_open_detected_nmr command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-pick-peaks-in-region`
+
+</td>
+<td>
+
+Enables the spectra_pick_peaks_in_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-pick-peaks-in-region`
+
+</td>
+<td>
+
+Denies the spectra_pick_peaks_in_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-scan-nmr-path`
+
+</td>
+<td>
+
+Enables the spectra_scan_nmr_path command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-scan-nmr-path`
+
+</td>
+<td>
+
+Denies the spectra_scan_nmr_path command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-set-linear-prediction`
+
+</td>
+<td>
+
+Enables the spectra_set_linear_prediction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-set-linear-prediction`
+
+</td>
+<td>
+
+Denies the spectra_set_linear_prediction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-spectra-set-view-state`
 
 </td>
@@ -3129,6 +3266,32 @@ Denies the study_export_bytes command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-study-new-empty`
+
+</td>
+<td>
+
+Enables the study_new_empty command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-new-empty`
+
+</td>
+<td>
+
+Denies the study_new_empty command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-study-open-lab-example`
 
 </td>
@@ -3226,6 +3389,32 @@ Enables the study_run_pre_submission_audit command without any pre-configured sc
 <td>
 
 Denies the study_run_pre_submission_audit command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-save-compound`
+
+</td>
+<td>
+
+Enables the study_save_compound command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-save-compound`
+
+</td>
+<td>
+
+Denies the study_save_compound command without any pre-configured scope.
 
 </td>
 </tr>

@@ -52,7 +52,7 @@ describe("nmrHtmlExporter & external URL safety", () => {
 
     const html = exporter.generateAirgappedNmrHtml({
       title: `Title ${xssPayload}`,
-      bondsmithVersion: "1.3.2",
+      bondsmithVersion: "1.3.3",
       compounds: [
         {
           id: "c_xss",

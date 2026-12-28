@@ -555,7 +555,7 @@ interface ExtendedSpectraState extends SpectraState {
   readonly lpBackwardPoints?: number;
 }
 
-const APP_VERSION_FALLBACK = "1.3.2";
+const APP_VERSION_FALLBACK = "1.3.3";
 
 const INITIAL_SPECTRA_STATE: ExtendedSpectraState = {
   ppmLeft: 12.2,
