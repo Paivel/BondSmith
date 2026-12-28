@@ -1394,7 +1394,7 @@ fn chemfig_options_and_omissions() {
 
 #[test]
 fn every_bundled_style_sets_its_own_line_weights() {
-    let styles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../styles");
+    let styles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/styles");
     let mut settings = BTreeSet::new();
     for entry in std::fs::read_dir(styles).expect("styles directory") {
         let path = entry.expect("entry").path();

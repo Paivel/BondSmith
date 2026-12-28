@@ -29,7 +29,7 @@ use chem_rdkit_bridge::RdkitBridge;
 
 fn acs_style() -> JournalStyle {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let styles = load_styles_dir(&root.join("styles")).expect("load styles");
+    let styles = load_styles_dir(&root.join("config/styles")).expect("load styles");
     styles["acs_journal_14_4pt"].clone()
 }
 

@@ -2347,23 +2347,23 @@ pub fn export_chemfig(scene: &SceneGraph, opts: &ChemfigOptions) -> String {
 const BUNDLED_STYLES: [(&str, &str); 5] = [
     (
         "acs_journal_14_4pt",
-        include_str!("../../../styles/acs_journal_14_4pt.toml"),
+        include_str!("../../../config/styles/acs_journal_14_4pt.toml"),
     ),
     (
         "nature_research",
-        include_str!("../../../styles/nature_research.toml"),
+        include_str!("../../../config/styles/nature_research.toml"),
     ),
     (
         "rsc_journal_12_2pt",
-        include_str!("../../../styles/rsc_journal_12_2pt.toml"),
+        include_str!("../../../config/styles/rsc_journal_12_2pt.toml"),
     ),
     (
         "slide_16_9_hd",
-        include_str!("../../../styles/slide_16_9_hd.toml"),
+        include_str!("../../../config/styles/slide_16_9_hd.toml"),
     ),
     (
         "wiley_angewandte",
-        include_str!("../../../styles/wiley_angewandte.toml"),
+        include_str!("../../../config/styles/wiley_angewandte.toml"),
     ),
 ];
 

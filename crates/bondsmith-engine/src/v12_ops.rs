@@ -1927,9 +1927,9 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap();
-        let classic = chem_model::Keymap::load_from_path(&root.join("keymaps/classic_organic.toml"))
+        let classic = chem_model::Keymap::load_from_path(&root.join("config/keymaps/classic_organic.toml"))
             .expect("classic_organic.toml must parse with zero self-collisions");
-        let spectra = chem_model::Keymap::load_from_path(&root.join("keymaps/spectroscopy.toml"))
+        let spectra = chem_model::Keymap::load_from_path(&root.join("config/keymaps/spectroscopy.toml"))
             .expect("spectroscopy.toml must parse");
         chem_model::validate_keymap_set(&[classic, spectra])
             .expect("classic_organic + spectroscopy must have zero collisions");

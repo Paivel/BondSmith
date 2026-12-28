@@ -65,7 +65,7 @@ mod tests {
 
     fn acs_style() -> JournalStyle {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let styles = load_styles_dir(&root.join("styles")).expect("load styles");
+        let styles = load_styles_dir(&root.join("config/styles")).expect("load styles");
         styles["acs_journal_14_4pt"].clone()
     }
 
@@ -265,7 +265,7 @@ mod scheme_tests {
 
     fn acs_style() -> JournalStyle {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        load_styles_dir(&root.join("styles")).expect("styles")["acs_journal_14_4pt"].clone()
+        load_styles_dir(&root.join("config/styles")).expect("styles")["acs_journal_14_4pt"].clone()
     }
 
     fn arrow(id: u64, kind: ArrowKind, x0: f64, x1: f64, y: f64) -> SchemeArrow {

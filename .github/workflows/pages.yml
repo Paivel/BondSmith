@@ -22,7 +22,7 @@ on:
       - 'crates/chem-*/**'
       - 'crates/nmr-dsp/**'
       - 'crates/spectra-io/**'
-      - 'styles/**'
+      - 'config/styles/**'
       - 'assets/fonts/**'
       # Sample spectra embedded in the engine.
       - 'tests/oracle/fixtures/bmrb/**'
@@ -60,7 +60,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: apps/desktop/dist-ios
-          key: bondsmith-wasm-dist-${{ hashFiles('apps/desktop/src/**', 'apps/desktop/scripts/**', 'apps/desktop/package.json', 'apps/desktop/index.html', 'apps/desktop/tsconfig.json', 'apps/desktop/vite.config.ts', 'crates/bondsmith-engine/**', 'crates/bondsmith-wasm/**', 'crates/bondsmith-memfs/**', 'crates/chem-*/**', 'crates/nmr-dsp/**', 'crates/spectra-io/**', 'styles/**', 'assets/fonts/**', 'tests/oracle/fixtures/bmrb/**', 'Cargo.toml', 'Cargo.lock', 'crates/bondsmith-wasm/Cargo.lock', 'package.json', 'pnpm-workspace.yaml') }}
+          key: bondsmith-wasm-dist-${{ hashFiles('apps/desktop/src/**', 'apps/desktop/scripts/**', 'apps/desktop/package.json', 'apps/desktop/index.html', 'apps/desktop/tsconfig.json', 'apps/desktop/vite.config.ts', 'crates/bondsmith-engine/**', 'crates/bondsmith-wasm/**', 'crates/bondsmith-memfs/**', 'crates/chem-*/**', 'crates/nmr-dsp/**', 'crates/spectra-io/**', 'config/styles/**', 'assets/fonts/**', 'tests/oracle/fixtures/bmrb/**', 'Cargo.toml', 'Cargo.lock', 'crates/bondsmith-wasm/Cargo.lock', 'package.json', 'pnpm-workspace.yaml') }}
 
       - name: Setup pnpm
         if: steps.wasm-dist-cache.outputs.cache-hit != 'true'

@@ -8,7 +8,7 @@ This document records the asset audit of `docs/site/guide/assets/paclitaxel-stud
 |---|---|---|---|---|
 | `docs/site/guide/assets/paclitaxel-studio.png` | `1920 × 1080`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** — pure-Rust `chem-layout` + `chem-render` (`0` bond/label overlaps, RTL `HO` with `≥ 5.0 pt` clearance) | **UPDATED (`v1.2`)** — `"From Bruker folder to JACS SI in 90 seconds."` / `v1.2` footer | Synced byte-for-byte to `apps/desktop/public/guide/assets/paclitaxel-studio.png` via `./scripts/sync-guide.sh`. |
 | `docs/site/og-card.png` | `1200 × 630`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** (`HO` flipped RTL with clean gap) | **UPDATED (`v1.2`)** — zero price-anchoring copy | Static social card referenced by `<meta property="og:image">` across `docs/site/`. |
-| `assets/bondsmith-commercial-poster.png` | `1920 × 1080`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** (`HO` flipped RTL with clean gap) | **UPDATED (`v1.2`)** — zero price-anchoring copy | Referenced by `README.md` (`prefers-reduced-motion`). |
+| `assets/media/bondsmith-commercial-poster.png` | `1920 × 1080`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** (`HO` flipped RTL with clean gap) | **UPDATED (`v1.2`)** — zero price-anchoring copy | Referenced by `README.md` (`prefers-reduced-motion`). |
 
 ### Why `docs/site/guide/assets/paclitaxel-studio.png` Was Not Edited Directly in Wave 3
 1. It is a pre-rendered static raster PNG with no vector/script source under `docs/`.
@@ -46,7 +46,7 @@ When regenerating the showcase posters on a desktop/CI host with the updated `ch
 3. **Export raster outputs at exact target dimensions:**
    - `docs/site/guide/assets/paclitaxel-studio.png` (`1920 × 1080`, PNG)
    - `docs/site/og-card.png` (`1200 × 630`, PNG)
-   - `assets/bondsmith-commercial-poster.png` (`1920 × 1080`, PNG)
+   - `assets/media/bondsmith-commercial-poster.png` (`1920 × 1080`, PNG)
 4. **Sync web and desktop Guide Book copies and verify CI parity:**
 
 ```bash

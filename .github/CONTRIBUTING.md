@@ -16,7 +16,7 @@ By making a contribution to this project, I certify that:
 
 (b) The contribution is based upon previous work that, to the best of my
     knowledge, is covered under an appropriate permissive open-source license
-    compatible with MIT (see deny.toml) and I have the right under that
+    compatible with MIT (see config/deny.toml) and I have the right under that
     license to submit that work with modifications; or
 
 (c) The contribution was provided directly to me by some other person who
@@ -39,8 +39,8 @@ By making a contribution to this project, I certify that:
 
 Every pull request is automatically gated by CI (`.github/workflows/ci.yml`):
 
-1. **Strict Permissive Licenses Only (`deny.toml`):**
-   - `cargo deny check licenses advisories bans` must pass with **0 errors**.
+1. **Strict Permissive Licenses Only (`config/deny.toml`):**
+   - `cargo deny --config config/deny.toml check licenses advisories bans sources` must pass with **0 errors**.
    - Allowed core licenses: `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `BSL-1.0`, `Unicode-3.0`, `OFL-1.1`.
    - Zero `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL`, `ODbL`, `LPPL`, or proprietary dependencies are permitted in the core workspace.
 2. **Zero Competitor Trademarks or Assets in Code, Presets & UI:**
@@ -51,13 +51,13 @@ Every pull request is automatically gated by CI (`.github/workflows/ci.yml`):
    - Only metric-exact permissive fonts (`Arimo`, `Liberation Sans`, `STIX Two`, `Inter`, `JetBrains Mono`, all `OFL-1.1`) are bundled in `assets/fonts/`.
    - Core datasets and test fixtures must be strictly CC0 / Public Domain / CC-BY / MIT — never ODbL or academic-EULA-tainted artifacts.
 4. **Canonical Styles & Collision-Free Keymaps:**
-   - All journal style constants live in `styles/*.toml` (citing official publisher author guidelines).
-   - All keyboard bindings live in `keymaps/*.toml` and must pass `cargo test -p chem-model` with zero intra-scope or global shortcut collisions.
+   - All journal style constants live in `config/styles/*.toml` (citing official publisher author guidelines).
+   - All keyboard bindings live in `config/keymaps/*.toml` and must pass `cargo test -p chem-model` with zero intra-scope or global shortcut collisions.
 
 ## 3. Local Verification Before Opening a PR
 
 ```bash
 cargo check --workspace
 cargo test -p chem-model
-cargo deny check licenses advisories bans
+cargo deny --config config/deny.toml check licenses advisories bans sources
 ```

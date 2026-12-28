@@ -33,7 +33,7 @@ const NEGATIVE: u32 = 0xB91C_1CFF;
 
 fn style(id: &str) -> JournalStyle {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    load_styles_dir(&root.join("styles")).expect("load styles")[id].clone()
+    load_styles_dir(&root.join("config/styles")).expect("load styles")[id].clone()
 }
 
 /// 4-Substituted acetophenone; `sub` is the para substituent label.

@@ -2770,7 +2770,7 @@ mod tests {
             chem_model::BondOrder::Single,
         ));
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let style = chem_model::load_styles_dir(&root.join("styles"))
+        let style = chem_model::load_styles_dir(&root.join("config/styles"))
             .expect("load styles")["acs_journal_14_4pt"]
             .clone();
         let mut fonts = FontRegistry::new();

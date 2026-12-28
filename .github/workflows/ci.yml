@@ -46,7 +46,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ -z "$CHANGED" ] || echo "$CHANGED" | grep -qE '^(FALLBACK_RUN_ALL|Cargo\.(toml|lock)|deny\.toml|crates/|apps/desktop/src-tauri/|apps/desktop/src/ipc/client\.ts|styles/|keymaps/|assets/fonts/|tests/|\.github/workflows/ci\.yml)'; then
+          if [ -z "$CHANGED" ] || echo "$CHANGED" | grep -qE '^(FALLBACK_RUN_ALL|Cargo\.(toml|lock)|config/|crates/|apps/desktop/src-tauri/|apps/desktop/src/ipc/client\.ts|assets/fonts/|tests/|\.github/workflows/ci\.yml)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -300,10 +300,10 @@ jobs:
 
       - name: Run cargo-deny checks across all 4 manifests
         run: |
-          cargo deny check licenses advisories bans sources
+          cargo deny --config config/deny.toml check licenses advisories bans sources
           cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --config apps/desktop/src-tauri/deny.toml check licenses advisories bans sources
           cargo deny --manifest-path crates/tauri-plugin-bondsmith/Cargo.toml --config crates/tauri-plugin-bondsmith/deny.toml check licenses advisories bans sources
-          cargo deny --manifest-path crates/bondsmith-wasm/Cargo.toml --config deny.toml check licenses advisories bans sources
+          cargo deny --manifest-path crates/bondsmith-wasm/Cargo.toml --config config/deny.toml check licenses advisories bans sources
 
   desktop-frontend-build:
     name: Desktop Frontend Build & Expansion Guardrails
@@ -351,7 +351,7 @@ jobs:
         run: |
           set -euo pipefail
           TARGETS=()
-          for path in crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps README.md docs/site; do
+          for path in crates config Cargo.toml package.json pnpm-workspace.yaml apps README.md docs/site; do
             if [ -e "$path" ]; then
               TARGETS+=("$path")
             fi

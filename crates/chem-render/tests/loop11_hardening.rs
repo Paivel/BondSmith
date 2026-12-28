@@ -60,7 +60,7 @@ fn pdf_1_4_renders_display_vector_paths_curved_arrows_badges_and_callouts() {
     });
 
     let mut fonts = FontRegistry::embedded_only();
-    let styles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../styles");
+    let styles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/styles");
     let styles = chem_model::load_styles_dir(&styles_dir).expect("load canonical styles");
     let style = &styles["acs_journal_14_4pt"];
     let compiled = compile_scene(&scene, style, &mut fonts, LayoutOptions::default())

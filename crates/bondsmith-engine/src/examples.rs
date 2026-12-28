@@ -70,7 +70,7 @@ pub fn list_lab_example_ids() -> &'static [&'static str] {
 /// Returns the canonical ACS Journal 14.4 pt [`JournalStyle`] without touching disk.
 #[must_use]
 pub fn acs_14_4pt_style() -> JournalStyle {
-    const ACS_TOML: &str = include_str!("../../../styles/acs_journal_14_4pt.toml");
+    const ACS_TOML: &str = include_str!("../../../config/styles/acs_journal_14_4pt.toml");
     JournalStyle::from_toml_str("acs_journal_14_4pt.toml", ACS_TOML)
         .expect("embedded acs_journal_14_4pt.toml must always parse and validate")
 }

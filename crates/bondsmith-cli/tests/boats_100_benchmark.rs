@@ -314,7 +314,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn acs_style() -> JournalStyle {
-    let styles = load_styles_dir(&workspace_root().join("styles")).expect("load styles");
+    let styles = load_styles_dir(&workspace_root().join("config/styles")).expect("load styles");
     styles["acs_journal_14_4pt"].clone()
 }
 

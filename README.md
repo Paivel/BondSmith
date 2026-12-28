@@ -1,20 +1,20 @@
 <div align="center">
-  <img src="assets/bondsmith-icon.svg" alt="BondSmith" width="88" height="88" />
+  <img src="assets/media/bondsmith-icon.svg" alt="BondSmith" width="88" height="88" />
   <h1>BondSmith</h1>
   <p><strong>Chemical drawing, 1D/2D NMR, offline precedent lookup, and live AI in one open-source desktop app.</strong><br/>
   Start from the Home Task Hub across five dedicated workspaces — Draw, Spectra, Assign, Open Lookup, and AI — and export publication-ready Supporting Information. Works offline on macOS, Windows, Linux, and WebAssembly.</p>
 
   <p>
-    <a href="https://jameshyojaelee.github.io/BondSmith/app/"><img src="assets/btn-web.svg" alt="Launch Web App" height="46" /></a>&nbsp;
-    <a href="https://jameshyojaelee.github.io/BondSmith/download/#macos"><img src="assets/btn-macos.svg" alt="Download for macOS" height="46" /></a>&nbsp;
-    <a href="https://jameshyojaelee.github.io/BondSmith/download/#windows"><img src="assets/btn-windows.svg" alt="Download for Windows" height="46" /></a>&nbsp;
-    <a href="https://jameshyojaelee.github.io/BondSmith/download/#linux"><img src="assets/btn-linux.svg" alt="Download for Linux" height="46" /></a>&nbsp;
-    <a href="#build-from-source"><img src="assets/btn-source.svg" alt="Build from Source" height="46" /></a>
+    <a href="https://jameshyojaelee.github.io/BondSmith/app/"><img src="assets/badges/btn-web.svg" alt="Launch Web App" height="46" /></a>&nbsp;
+    <a href="https://jameshyojaelee.github.io/BondSmith/download/#macos"><img src="assets/badges/btn-macos.svg" alt="Download for macOS" height="46" /></a>&nbsp;
+    <a href="https://jameshyojaelee.github.io/BondSmith/download/#windows"><img src="assets/badges/btn-windows.svg" alt="Download for Windows" height="46" /></a>&nbsp;
+    <a href="https://jameshyojaelee.github.io/BondSmith/download/#linux"><img src="assets/badges/btn-linux.svg" alt="Download for Linux" height="46" /></a>&nbsp;
+    <a href="#build-from-source"><img src="assets/badges/btn-source.svg" alt="Build from Source" height="46" /></a>
   </p>
 
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="assets/bondsmith-commercial-poster.png" />
-    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.3.2 demo: Home Task Hub, ACS/RSC/Nature chemical drawing, 648,553-record offline Open Lookup, 1D/2D NMR, live-thinking AI copilot, and 90-second JACS Supporting Information" width="100%" />
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/media/bondsmith-commercial-poster.png" />
+    <img src="assets/media/bondsmith-commercial.webp" alt="BondSmith v1.3.2 demo: Home Task Hub, ACS/RSC/Nature chemical drawing, 648,553-record offline Open Lookup, 1D/2D NMR, live-thinking AI copilot, and 90-second JACS Supporting Information" width="100%" />
   </picture>
 
   <p>
@@ -66,7 +66,7 @@ SVG, PDF, and PNG figures carry an embedded copy of the drawing, so BondSmith ca
 All 6,589 PubChem test molecules pass the structure checks and lay out with no overlapping ink. For NMR, 45 public Bruker 1D datasets from BMRB match `nmrglue` and the TopSpin-processed spectra. A separate set of 500 difficult synthetic FIDs has one failure.
 
 <p align="center">
-  <img src="assets/verification-benchmarks.png" alt="BondSmith validation benchmarks: 6,589 PubChem structure checks, 45 BMRB Bruker 1D NMR datasets, and layout/DSP latency" width="100%" />
+  <img src="assets/media/verification-benchmarks.png" alt="BondSmith validation benchmarks: 6,589 PubChem structure checks, 45 BMRB Bruker 1D NMR datasets, and layout/DSP latency" width="100%" />
 </p>
 
 ## AI and automation
@@ -115,6 +115,6 @@ Special thanks to [@Paivel](https://github.com/Paivel) (Pavel Sakharov) for thor
 
 ## License
 
-[MIT](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a patch.
+[MIT](LICENSE). See [CONTRIBUTING.md](.github/CONTRIBUTING.md) before sending a patch.
 
 <sub>TopSpin® is a trademark of Bruker BioSpin. BondSmith is an independent project and is not affiliated with, endorsed by, or sponsored by any commercial chemistry drawing, analytical instrument, or spectroscopy software vendor.</sub>

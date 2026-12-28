@@ -316,7 +316,7 @@ fn main() {
         corpus_path.display()
     );
 
-    let styles = load_styles_dir(&root.join("styles")).expect("load all 5 canonical styles");
+    let styles = load_styles_dir(&root.join("config/styles")).expect("load all 5 canonical styles");
     assert_eq!(styles.len(), 5, "expected 5 canonical journal styles");
     let acs_style = styles["acs_journal_14_4pt"].clone();
     let style_list: Vec<(String, JournalStyle)> = styles

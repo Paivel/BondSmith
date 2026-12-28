@@ -381,7 +381,7 @@ pub fn run_v7_layout_render(repo_root: &Path) -> Result<SuiteReport, OracleError
     }
 
     // 2. Load and validate all 5 canonical `styles/*.toml`.
-    let styles = load_styles_dir(&repo_root.join("styles"))
+    let styles = load_styles_dir(&repo_root.join("config/styles"))
         .map_err(|e| OracleError::Schema(format!("load styles/*.toml failed: {e}")))?;
     if styles.len() != EXPECTED_STYLES.len() {
         failures.push(format!(
@@ -563,7 +563,7 @@ pub fn export_acs_molecule_pngs(repo_root: &Path, out_dir: &Path) -> Result<(), 
         path: out_dir.to_path_buf(),
         source: e,
     })?;
-    let styles = load_styles_dir(&repo_root.join("styles"))
+    let styles = load_styles_dir(&repo_root.join("config/styles"))
         .map_err(|e| OracleError::Schema(format!("load styles/*.toml failed: {e}")))?;
     let acs_style = styles
         .get("acs_journal_14_4pt")

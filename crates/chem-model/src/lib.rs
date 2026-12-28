@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn canonical_styles_parse_and_match_publisher_specs() {
-        let styles = load_styles_dir(&workspace_root().join("styles"))
+        let styles = load_styles_dir(&workspace_root().join("config/styles"))
             .expect("all 5 canonical style TOMLs must load and validate");
         assert_eq!(styles.len(), 5, "expected exactly 5 canonical style sheets");
 
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn canonical_keymaps_parse_with_zero_collisions() {
-        let keymaps = load_keymaps_dir(&workspace_root().join("keymaps"))
+        let keymaps = load_keymaps_dir(&workspace_root().join("config/keymaps"))
             .expect("all canonical keymaps must load with zero intra-scope or Global collisions");
         assert_eq!(
             keymaps.len(),

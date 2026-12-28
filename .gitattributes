@@ -2,6 +2,6 @@
 tests/oracle/fixtures/** -text
 tests/oracle/golden/** -text
 assets/fonts/** binary
-styles/*.toml text eol=lf
-keymaps/*.toml text eol=lf
+config/styles/*.toml text eol=lf
+config/keymaps/*.toml text eol=lf
 native/rdkit-bridge/scripts/*.sh text eol=lf

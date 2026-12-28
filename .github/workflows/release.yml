@@ -38,7 +38,7 @@ jobs:
           PATTERN="$(printf '(\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|\\b%s%s\\b|%s%s|%s%s)' \
             Chem Draw M nova Mest ReNova G SD qG SD Sci Finder Rea xys Marvin Sketch 'ACS Doc' 'ument 1996' 'TeX Gy' 're Heros')"
           printf '%s%s\n' Chem Draw | grep -qEI -i "$PATTERN"
-          if grep -rnEI -i "$PATTERN" crates styles keymaps Cargo.toml package.json pnpm-workspace.yaml apps README.md docs/site; then
+          if grep -rnEI -i "$PATTERN" crates config Cargo.toml package.json pnpm-workspace.yaml apps README.md docs/site; then
             echo "::error::Clean-room IP gate failed."
             exit 1
           fi
@@ -328,7 +328,7 @@ jobs:
           RES_ROOT="apps/desktop/src-tauri/release-res"
           rm -rf "$RES_ROOT"
           mkdir -p "$RES_ROOT/styles" "$RES_ROOT/assets/fonts" "$RES_ROOT/assets/licenses" "$RES_ROOT/samples/bmrb"
-          cp styles/*.toml "$RES_ROOT/styles/"
+          cp config/styles/*.toml "$RES_ROOT/styles/"
           cp -R assets/fonts/* "$RES_ROOT/assets/fonts/"
           cp LICENSE "$RES_ROOT/assets/licenses/LICENSE-BondSmith.txt"
           if [ -d /tmp/rdkit-dl/share/licenses ]; then

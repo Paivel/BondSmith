@@ -1800,23 +1800,23 @@ pub fn load_embedded_canonical_styles() -> BTreeMap<String, JournalStyle> {
     let embedded: [(&str, &str); 5] = [
         (
             "acs_journal_14_4pt.toml",
-            include_str!("../../../styles/acs_journal_14_4pt.toml"),
+            include_str!("../../../config/styles/acs_journal_14_4pt.toml"),
         ),
         (
             "rsc_journal_12_2pt.toml",
-            include_str!("../../../styles/rsc_journal_12_2pt.toml"),
+            include_str!("../../../config/styles/rsc_journal_12_2pt.toml"),
         ),
         (
             "wiley_angewandte.toml",
-            include_str!("../../../styles/wiley_angewandte.toml"),
+            include_str!("../../../config/styles/wiley_angewandte.toml"),
         ),
         (
             "nature_research.toml",
-            include_str!("../../../styles/nature_research.toml"),
+            include_str!("../../../config/styles/nature_research.toml"),
         ),
         (
             "slide_16_9_hd.toml",
-            include_str!("../../../styles/slide_16_9_hd.toml"),
+            include_str!("../../../config/styles/slide_16_9_hd.toml"),
         ),
     ];
     let mut map = BTreeMap::new();

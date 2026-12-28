@@ -926,7 +926,7 @@ fn main() {
     fs::create_dir_all(&out_dir).expect("create output dir");
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let styles = load_styles_dir(&root.join("styles")).expect("load styles");
+    let styles = load_styles_dir(&root.join("config/styles")).expect("load styles");
     let style = styles["acs_journal_14_4pt"].clone();
     let bridge = RdkitBridge::discover().expect("RDKit bridge (set BONDSMITH_RDKIT_LIB)");
     let mut fonts = FontRegistry::new();

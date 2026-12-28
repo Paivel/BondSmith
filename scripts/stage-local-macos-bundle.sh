@@ -106,7 +106,7 @@ chmod 0755 "$APP_PATH/Contents/MacOS/bondsmith-mcp"
 RES_DIR="$APP_PATH/Contents/Resources"
 rm -rf "$RES_DIR/styles" "$RES_DIR/assets" "$RES_DIR/samples"
 mkdir -p "$RES_DIR/styles" "$RES_DIR/assets/fonts" "$RES_DIR/assets/licenses" "$RES_DIR/samples/bmrb"
-cp "${REPO_ROOT}"/styles/*.toml "$RES_DIR/styles/"
+cp "${REPO_ROOT}"/config/styles/*.toml "$RES_DIR/styles/"
 cp -R "${REPO_ROOT}"/assets/fonts/. "$RES_DIR/assets/fonts/"
 cp "${REPO_ROOT}/LICENSE" "$RES_DIR/assets/licenses/LICENSE-BondSmith.txt"
 if [ -d "${REPO_ROOT}/native/rdkit-bridge/build/dist/share/licenses" ]; then

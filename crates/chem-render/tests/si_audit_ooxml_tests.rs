@@ -47,7 +47,7 @@ use uuid::Uuid;
 
 fn acs_style() -> JournalStyle {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    load_styles_dir(&root.join("styles")).expect("load styles")["acs_journal_14_4pt"].clone()
+    load_styles_dir(&root.join("config/styles")).expect("load styles")["acs_journal_14_4pt"].clone()
 }
 
 fn build_assigned_aryl_scene(substituent: &str, with_assignments: bool) -> SceneGraph {

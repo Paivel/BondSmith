@@ -46,7 +46,7 @@ function newestSource(dir) {
 
 // The engine for browsers. Rebuilt only when the Rust sources are newer.
 const wasmFile = path.join(desktopDir, "src", "wasm", "bondsmith_wasm_bg.wasm");
-const rustSources = ["crates", "styles", "apps/desktop/src-tauri/src"].map((d) => path.join(repoRoot, d));
+const rustSources = ["crates", "config/styles", "apps/desktop/src-tauri/src"].map((d) => path.join(repoRoot, d));
 if (!fs.existsSync(wasmFile) || fs.statSync(wasmFile).mtimeMs < Math.max(...rustSources.map(newestSource))) {
   console.log("[build:ios-module] Building the WebAssembly engine...");
   run(process.execPath, [path.join(__dirname, "build-wasm.mjs")]);

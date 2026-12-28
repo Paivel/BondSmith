@@ -1394,13 +1394,13 @@ pub fn discover_repo_root() -> Option<PathBuf> {
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ancestor in manifest_dir.ancestors() {
-        if ancestor.join("styles").is_dir() {
+        if ancestor.join("config/styles").is_dir() {
             return Some(ancestor.to_path_buf());
         }
     }
     let cwd = std::env::current_dir().ok()?;
     for ancestor in cwd.ancestors() {
-        if ancestor.join("styles").is_dir() && ancestor.join("assets/fonts").is_dir() {
+        if ancestor.join("config/styles").is_dir() && ancestor.join("assets/fonts").is_dir() {
             return Some(ancestor.to_path_buf());
         }
     }
@@ -1446,32 +1446,32 @@ pub fn load_canonical_styles() -> BTreeMap<String, JournalStyle> {
         return styles;
     }
     if let Some(root) = discover_repo_root()
-        && let Ok(styles) = load_styles_dir(&root.join("styles"))
+        && let Ok(styles) = load_styles_dir(&root.join("config/styles"))
         && !styles.is_empty()
     {
         return styles;
     }
-    // Embedded fallback matching styles/*.toml if launched from an arbitrary bundle directory
+    // Embedded fallback matching config/styles/*.toml if launched from an arbitrary bundle directory
     let embedded: [(&str, &str); 5] = [
         (
             "acs_journal_14_4pt.toml",
-            include_str!("../../../styles/acs_journal_14_4pt.toml"),
+            include_str!("../../../config/styles/acs_journal_14_4pt.toml"),
         ),
         (
             "rsc_journal_12_2pt.toml",
-            include_str!("../../../styles/rsc_journal_12_2pt.toml"),
+            include_str!("../../../config/styles/rsc_journal_12_2pt.toml"),
         ),
         (
             "wiley_angewandte.toml",
-            include_str!("../../../styles/wiley_angewandte.toml"),
+            include_str!("../../../config/styles/wiley_angewandte.toml"),
         ),
         (
             "nature_research.toml",
-            include_str!("../../../styles/nature_research.toml"),
+            include_str!("../../../config/styles/nature_research.toml"),
         ),
         (
             "slide_16_9_hd.toml",
-            include_str!("../../../styles/slide_16_9_hd.toml"),
+            include_str!("../../../config/styles/slide_16_9_hd.toml"),
         ),
     ];
     let mut map = BTreeMap::new();
