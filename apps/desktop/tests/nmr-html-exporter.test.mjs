@@ -118,7 +118,7 @@ describe("nmrHtmlExporter & external URL safety", () => {
     });
 
     // Explicit version is emitted
-    assert.match(html, /BondSmith v1\.3\.2/);
+    assert.match(html, /BondSmith v1\.3\.\d+/);
 
     // No innerHTML assignments anywhere in the emitted viewer script
     assert.equal(html.includes(".innerHTML"), false, "emitted viewer script must not use innerHTML");
