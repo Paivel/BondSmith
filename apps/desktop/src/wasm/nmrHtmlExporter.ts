@@ -180,7 +180,7 @@ function encodeSvgDataUri(rawSvg: string | null | undefined): string | null {
 export function generateAirgappedNmrHtml(bundle: AirgappedStudyBundle): string {
   const title = bundle.title.trim() || "BondSmith Collaborator NMR Viewer";
   const generatedAt = bundle.generatedAtIso || new Date().toISOString();
-  const version = bundle.bondsmithVersion || "1.3.1";
+  const version = bundle.bondsmithVersion || "1.3.2";
 
   const sanitizedBundle: AirgappedStudyBundle = {
     ...bundle,

@@ -412,7 +412,11 @@ export interface SpectraLoadedDto {
   readonly name: string;
   readonly nucleus: string;
   readonly spectrometer_mhz: number;
-  readonly pulprog: string;
+  readonly title?: string | null;
+  readonly pulprog?: string | null;
+  readonly d1_s?: number | null;
+  readonly aq_s?: number | null;
+  readonly ns?: number | null;
   readonly solvent: string;
   readonly raw_sha256: string;
   readonly digmod: number;
@@ -1354,7 +1358,7 @@ export async function getRuntimeStatus(): Promise<RuntimeStatus> {
   }
   return {
     app_name: "BondSmith",
-    version: "1.3.1",
+    version: "1.3.2",
     promotion_status: "non_mac_os",
     low_power_mode: false,
     rdkit_ready: false,
@@ -1993,6 +1997,21 @@ export interface StudyState {
   readonly dirty?: boolean;
 }
 
+export type StudyStateDto = StudyState;
+
+export interface Study1DTraceDto {
+  readonly id: string;
+  readonly compound_id: string;
+  readonly compound_label: string;
+  readonly label: string;
+  readonly nucleus: string;
+  readonly sf_mhz: number;
+  readonly solvent: string;
+  readonly is_active: boolean;
+  readonly ppm_points: readonly number[];
+  readonly intensities: readonly number[];
+}
+
 export interface DialogOutcome<T> {
   readonly cancelled: boolean;
   readonly result: T | null;
@@ -2240,6 +2259,34 @@ export async function pickBrukerDialog(folder: boolean): Promise<DialogOutcome<B
 }
 
 export const pickBrukerFolder = pickBrukerDialog;
+
+/** Multi-select 1D NMR archive/file picker (.zip, .jdx, .fid, .csv, etc.). */
+export async function pickBrukerFilesDialog(): Promise<readonly string[]> {
+  if (isDesktopNativeRuntime()) {
+    const res = await desktopOnlyInvoke<string[] | null>(
+      "spectra_pick_files_dialog",
+      undefined,
+      "Multi-file 1D NMR import",
+    );
+    return Array.isArray(res) ? res : [];
+  }
+  if (isOsiMobileHost()) {
+    const picked = await osiPlatform.pickFiles(
+      ["zip", "jdx", "dx", "jcamp", "jdf", "fid", "csv", "tsv"],
+      true,
+    );
+    return (picked ?? []).map((f) => f.path).filter(Boolean);
+  }
+  if (isWasmRuntime() || typeof document !== "undefined") {
+    const files = await pickBrowserFiles({
+      accept: ".zip,.jdx,.dx,.jcamp,.jdf,.csv,.tsv,.txt,.fid",
+      multiple: true,
+    });
+    if (files.length === 0) return [];
+    return await registerDroppedFiles(files);
+  }
+  return [];
+}
 
 /** Smart import of a dropped Finder path (expno, fid, pdata/1/1r, parent folder, .zip). */
 export async function importBrukerPath(path: string): Promise<BrukerImport> {
@@ -2563,8 +2610,11 @@ export interface MultipletDto {
   readonly normalized_h?: number | null;
   readonly n_h?: number | null;
   readonly lines_hz?: readonly number[];
+  readonly lines_ppm?: readonly number[];
   readonly multiplicity: string;
   readonly j_hz: readonly number[];
+  readonly bias?: number;
+  readonly slope?: number;
 }
 
 export function multipletDisplayLabel(m: Pick<MultipletDto, "id" | "label">): string {
@@ -2988,6 +3038,57 @@ export async function spectraCalibrateIntegral(
     return studioInvoke<MultipletDto[]>("spectra_calibrate_integral", { id, referenceH });
   }
   throw new Error(`Integral calibration ${DESKTOP_ONLY}`);
+}
+
+export async function spectraUpdateIntegralBias(req: {
+  readonly id: string;
+  readonly bias: number;
+  readonly slope: number;
+}): Promise<readonly MultipletDto[]> {
+  return pureRustInvoke<MultipletDto[]>(
+    "spectra_update_integral_bias",
+    { id: req.id, bias: req.bias, slope: req.slope },
+    () => [],
+  );
+}
+
+export async function spectraClassifyMultipletFromPeaks(req: {
+  readonly multiplet_id: string;
+  readonly peak_ppms: readonly number[];
+}): Promise<readonly MultipletDto[]> {
+  return pureRustInvoke<MultipletDto[]>(
+    "spectra_classify_multiplet_from_peaks",
+    { multipletId: req.multiplet_id, peakPpms: [...req.peak_ppms] },
+    () => [],
+  );
+}
+
+export async function spectraGetStudy1DTraces(
+  maxPoints = 2048,
+): Promise<readonly Study1DTraceDto[]> {
+  return pureRustInvoke<Study1DTraceDto[]>(
+    "spectra_get_study_1d_traces",
+    { maxPoints },
+    () => [],
+  );
+}
+
+export async function spectraCopyToCompound(req: {
+  readonly spectrum_id: string;
+  readonly target_compound_id: string;
+}): Promise<StudyStateDto> {
+  return pureRustInvoke<StudyStateDto>(
+    "spectra_copy_to_compound",
+    {
+      spectrumId: req.spectrum_id,
+      targetCompoundId: req.target_compound_id,
+    },
+    async () => {
+      const st = await getStudyState();
+      if (!st) throw new Error(`Copy spectrum to compound ${DESKTOP_ONLY}`);
+      return st;
+    },
+  );
 }
 
 export async function spectraDraftExperimental(
@@ -4338,6 +4439,8 @@ export interface Spectrum2DLoadedDto {
   readonly elapsed_ms: number;
 }
 
+export type Spectrum2DSummaryDto = Spectrum2DLoadedDto;
+
 export interface Render2DFrameRequest {
   readonly spectrum_id?: string | null;
   readonly experiment?: Nmr2DExperiment;
@@ -4738,6 +4841,33 @@ export async function pick2DSpectrumPath(folder = true): Promise<string | null> 
   return folder ? "preview/ibuprofen_HSQC" : "preview/ibuprofen_HSQC.ft2";
 }
 
+export async function pick2DFileDialog(): Promise<string | null> {
+  if (isDesktopNativeRuntime()) {
+    return desktopOnlyInvoke<string | null>(
+      "spectra_pick_2d_file_dialog",
+      undefined,
+      "2D NMR archive import",
+    );
+  }
+  if (isOsiMobileHost()) {
+    const picked = await osiPlatform.pickFiles(
+      ["zip", "ft2", "ft1", "dat", "ser", "2rr", "jdx", "dx"],
+      false,
+    );
+    return picked?.[0]?.path ?? null;
+  }
+  if (isWasmRuntime() || typeof document !== "undefined") {
+    const files = await pickBrowserFiles({
+      accept: ".zip,.ft2,.ft1,.dat,.ser,.2rr,.jdx,.dx",
+      multiple: false,
+    });
+    if (files.length === 0) return null;
+    const [registeredPath] = await registerDroppedFiles([files[0]!]);
+    return registeredPath ?? null;
+  }
+  return "preview/ibuprofen_HSQC.ft2";
+}
+
 export async function pickMzmlPath(): Promise<string | null> {
   if (isDesktopNativeRuntime()) {
     return desktopOnlyInvoke<string | null>("spectra_pick_mzml_dialog", {}, "LC-MS import");
@@ -4788,7 +4918,10 @@ export async function pickSavePathDialog(
   );
 }
 
-export async function load2DSpectrum(path: string): Promise<Spectrum2DLoadedDto> {
+export async function load2DSpectrum(
+  path: string,
+  skipAutoPick?: boolean,
+): Promise<Spectrum2DLoadedDto> {
   const buildFallback = (): Spectrum2DLoadedDto => {
     const upper = path.toUpperCase();
     const experiment: Nmr2DExperiment = upper.includes("HMBC")
@@ -4840,7 +4973,20 @@ export async function load2DSpectrum(path: string): Promise<Spectrum2DLoadedDto>
       elapsed_ms: 1.8,
     };
   };
-  return pureRustInvoke<Spectrum2DLoadedDto>("nmr_load_2d_spectrum", { path }, buildFallback);
+  const args: Record<string, unknown> =
+    skipAutoPick === undefined ? { path } : { path, skipAutoPick };
+  return pureRustInvoke<Spectrum2DLoadedDto>("nmr_load_2d_spectrum", args, buildFallback);
+}
+
+export async function nmrClear2DPeaks(): Promise<Spectrum2DSummaryDto> {
+  return pureRustInvoke<Spectrum2DSummaryDto>(
+    "nmr_clear_2d_peaks",
+    undefined,
+    async () => {
+      const base = await load2DSpectrum("preview/ibuprofen_HSQC", true);
+      return { ...base, cross_peaks: [] };
+    },
+  );
 }
 
 export async function process2DSpectrum(
@@ -5458,6 +5604,8 @@ export async function fitPseudo2D(
     };
   });
 }
+
+export const nmrFitPseudo2d = fitPseudo2D;
 
 export async function batchProcessNmrFolder(
   req: BatchProcessNmrFolderRequest,

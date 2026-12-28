@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-get-study-1d-traces"
+description = "Enables the spectra_get_study_1d_traces command without any pre-configured scope."
+commands.allow = ["spectra_get_study_1d_traces"]
+
+[[permission]]
+identifier = "deny-spectra-get-study-1d-traces"
+description = "Denies the spectra_get_study_1d_traces command without any pre-configured scope."
+commands.deny = ["spectra_get_study_1d_traces"]

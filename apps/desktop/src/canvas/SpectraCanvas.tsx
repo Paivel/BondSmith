@@ -32,6 +32,140 @@ export interface SpectraOverlayTrace {
   readonly ppmPoints: readonly number[];
   readonly intensities: readonly number[];
   readonly offsetY?: number;
+  readonly ppmOffset?: number;
+  readonly scaleY?: number;
+}
+
+export type OverlayTrace = SpectraOverlayTrace;
+
+export interface SpectraAcqMeta {
+  readonly title?: string | null;
+  readonly pulprog?: string | null;
+  readonly d1_s?: number | null;
+  readonly aq_s?: number | null;
+  readonly ns?: number | null;
+}
+
+export type SpectraBaselineDisplayMode = "auto" | "fixed";
+export type SpectraPeakLabelMode = "center" | "all_peaks";
+export type SpectraPeakLabelDecimals = 1 | 2 | 3 | 4;
+
+export interface SpectraDisplayPrefs {
+  readonly showIntegralBands: boolean;
+  readonly showIntegralCurves: boolean;
+  /** Empty string uses the active theme's default trace color. */
+  readonly traceColor: string;
+  readonly traceLineWidth: number;
+  readonly baselineMode: SpectraBaselineDisplayMode;
+  readonly baselineOffsetPct: number;
+  readonly deptBaselineOffsetPct: number;
+  readonly peakLabelMode: SpectraPeakLabelMode;
+  /** `null` uses nucleus default (2 for 1H, 1 for 13C/other). */
+  readonly peakLabelDecimals: SpectraPeakLabelDecimals | null;
+}
+
+const SPECTRA_DISPLAY_PREFS_KEY = "bondsmith.spectra.displayPrefs.v1";
+
+const DEFAULT_SPECTRA_DISPLAY_PREFS: SpectraDisplayPrefs = {
+  showIntegralBands: true,
+  showIntegralCurves: true,
+  traceColor: "",
+  traceLineWidth: 1.25,
+  baselineMode: "auto",
+  baselineOffsetPct: 12,
+  deptBaselineOffsetPct: 50,
+  peakLabelMode: "center",
+  peakLabelDecimals: null,
+};
+
+const TRACE_COLOR_SWATCHES: readonly { readonly value: string; readonly label: string }[] = [
+  { value: "", label: "Theme default" },
+  { value: "#e2e8f0", label: "Slate Light" },
+  { value: "#38bdf8", label: "Sky Blue" },
+  { value: "#22c55e", label: "Emerald" },
+  { value: "#f59e0b", label: "Amber" },
+  { value: "#f43f5e", label: "Rose" },
+  { value: "#a78bfa", label: "Violet" },
+  { value: "#0f172a", label: "Ink Slate" },
+];
+
+function isDeptSpectrum(nucleus: string, pulprog: string): boolean {
+  const n = (nucleus || "").toUpperCase();
+  const p = (pulprog || "").toUpperCase();
+  return n.includes("DEPT") || p.includes("DEPT");
+}
+
+function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
+  try {
+    const raw = window.localStorage.getItem(SPECTRA_DISPLAY_PREFS_KEY);
+    if (!raw) return DEFAULT_SPECTRA_DISPLAY_PREFS;
+    const parsed = JSON.parse(raw) as Partial<SpectraDisplayPrefs> | null;
+    if (!parsed || typeof parsed !== "object") return DEFAULT_SPECTRA_DISPLAY_PREFS;
+    const lw = Number(parsed.traceLineWidth);
+    const offset = Number(parsed.baselineOffsetPct);
+    const deptOffset = Number(parsed.deptBaselineOffsetPct);
+    const dec = parsed.peakLabelDecimals;
+    return {
+      showIntegralBands:
+        typeof parsed.showIntegralBands === "boolean"
+          ? parsed.showIntegralBands
+          : DEFAULT_SPECTRA_DISPLAY_PREFS.showIntegralBands,
+      showIntegralCurves:
+        typeof parsed.showIntegralCurves === "boolean"
+          ? parsed.showIntegralCurves
+          : DEFAULT_SPECTRA_DISPLAY_PREFS.showIntegralCurves,
+      traceColor: typeof parsed.traceColor === "string" ? parsed.traceColor : "",
+      traceLineWidth: Number.isFinite(lw) ? Math.max(0.75, Math.min(3.0, lw)) : 1.25,
+      baselineMode: parsed.baselineMode === "fixed" ? "fixed" : "auto",
+      baselineOffsetPct: Number.isFinite(offset) ? Math.max(0, Math.min(90, offset)) : 12,
+      deptBaselineOffsetPct: Number.isFinite(deptOffset) ? Math.max(0, Math.min(90, deptOffset)) : 50,
+      peakLabelMode: parsed.peakLabelMode === "all_peaks" ? "all_peaks" : "center",
+      peakLabelDecimals:
+        dec === 1 || dec === 2 || dec === 3 || dec === 4 ? dec : null,
+    };
+  } catch {
+    return DEFAULT_SPECTRA_DISPLAY_PREFS;
+  }
+}
+
+function saveSpectraDisplayPrefs(prefs: SpectraDisplayPrefs): void {
+  try {
+    window.localStorage.setItem(SPECTRA_DISPLAY_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Non-fatal storage error
+  }
+}
+
+function extractMultipletLinePpms(
+  m: MultipletDto,
+  sfMhz: number,
+  manualPeaksInRegion: readonly ManualPeakDto[],
+): number[] {
+  const out: number[] = [];
+  const maybeLinesPpm = (m as MultipletDto & { readonly lines_ppm?: readonly number[] }).lines_ppm;
+  if (Array.isArray(maybeLinesPpm) && maybeLinesPpm.length > 0) {
+    for (const p of maybeLinesPpm) {
+      if (Number.isFinite(p)) out.push(p);
+    }
+  } else if (Array.isArray(m.lines_hz) && m.lines_hz.length > 0 && Number.isFinite(sfMhz) && sfMhz > 0) {
+    for (const hz of m.lines_hz) {
+      if (Number.isFinite(hz)) out.push(hz / sfMhz);
+    }
+  }
+  for (const pk of manualPeaksInRegion) {
+    if (Number.isFinite(pk.ppm)) out.push(pk.ppm);
+  }
+  if (out.length === 0 && Number.isFinite(m.ppm_center)) {
+    out.push(m.ppm_center);
+  }
+  out.sort((a, b) => b - a);
+  const deduped: number[] = [];
+  for (const p of out) {
+    if (deduped.length === 0 || Math.abs(deduped[deduped.length - 1]! - p) > 5e-4) {
+      deduped.push(p);
+    }
+  }
+  return deduped;
 }
 
 export interface PredictedShiftMarker {
@@ -189,7 +323,13 @@ export interface SpectraCanvasProps {
   readonly onFullSpectrum: () => void;
   readonly onPickBrukerFolder: () => void;
   readonly onPickBrukerFile: () => void;
+  /** Optional multi-file / multi-ZIP picker callback (falls back to `onPickBrukerFile`). */
+  readonly onPickBrukerFiles?: () => void;
   readonly onOpenMultiVendorFile?: () => void;
+  /** Optional acquisition metadata shown in the compact top strip whenever a spectrum is loaded. */
+  readonly acqMeta?: SpectraAcqMeta | null;
+  /** Optional callback to open Experimental Text Preview & Copy (`⇧E`). */
+  readonly onPreviewExperimental?: () => void;
   readonly onTelemetry?: (telemetry: SchedulerTelemetry) => void;
   readonly onRustFrameTiming?: (ipcMs: number, byteLength: number) => void;
   readonly onCursorPpm?: (ppm: number | null) => void;
@@ -224,12 +364,16 @@ export interface SpectraCanvasProps {
   readonly onPivotPpmChange?: (ppm: number) => void;
   /** Manual peak pick & delete mode (click snaps to local extremum; Shift+click or right-click deletes). */
   readonly manualPeakMode?: boolean;
+  /** Optional toggle callback for the toolbar Manual Peak (`K`) button. */
+  readonly onToggleManualPeakMode?: (active: boolean) => void;
   /** Manually picked peaks rendered as ticks on the spectrum and hit-testable for deletion. */
   readonly manualPeaks?: readonly ManualPeakDto[];
   /** Fires with the snapped local-extremum ppm when adding a manual peak. */
   readonly onAddManualPeak?: (ppm: number) => void;
   /** Fires with the target peak/multiplet id when deleting a peak marker. */
   readonly onDeleteManualPeak?: (peakId: string) => void;
+  /** Fires when manual peaks are placed/edited inside an existing integral region to reclassify multiplicity & J. */
+  readonly onClassifyMultipletFromPeaks?: (multipletId: string, peakPpms: readonly number[]) => void;
   /** Optional spline baseline knot positions in ppm. */
   readonly baselineKnotsPpm?: readonly number[];
   /** Enables dragging, inserting, and deleting spline baseline diamond anchors. */
@@ -866,7 +1010,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onFullSpectrum,
   onPickBrukerFolder,
   onPickBrukerFile,
+  onPickBrukerFiles,
   onOpenMultiVendorFile,
+  acqMeta = null,
+  onPreviewExperimental,
   onTelemetry,
   onRustFrameTiming,
   onCursorPpm,
@@ -888,9 +1035,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   pivotPickMode = false,
   onPivotPpmChange,
   manualPeakMode = false,
+  onToggleManualPeakMode,
   manualPeaks,
   onAddManualPeak,
   onDeleteManualPeak,
+  onClassifyMultipletFromPeaks,
   baselineKnotsPpm,
   baselineSplineMode = false,
   onBaselineKnotsChange,
@@ -1017,8 +1166,28 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   highlightedAtomIdRef.current = highlightedAtomId;
   const pivotPickModeRef = useRef<boolean>(pivotPickMode);
   pivotPickModeRef.current = pivotPickMode;
-  const manualPeakModeRef = useRef<boolean>(manualPeakMode);
-  manualPeakModeRef.current = manualPeakMode;
+  const [localManualPeakMode, setLocalManualPeakMode] = useState<boolean>(false);
+  const effectiveManualPeakMode = onToggleManualPeakMode ? manualPeakMode : (manualPeakMode || localManualPeakMode);
+  const manualPeakModeRef = useRef<boolean>(effectiveManualPeakMode);
+  manualPeakModeRef.current = effectiveManualPeakMode;
+  const [displayPrefs, setDisplayPrefs] = useState<SpectraDisplayPrefs>(readSpectraDisplayPrefs);
+  const displayPrefsRef = useRef<SpectraDisplayPrefs>(displayPrefs);
+  displayPrefsRef.current = displayPrefs;
+  const [displayPopoverOpen, setDisplayPopoverOpen] = useState<boolean>(false);
+  const [dismissedImportCard, setDismissedImportCard] = useState<boolean>(false);
+  const hasLoadedSpectrum = Boolean(
+    (state.loadedFolder && state.loadedFolder.trim().length > 0) ||
+      (state.rawSha256 && state.rawSha256.trim().length > 0),
+  );
+  const prevHasLoadedSpectrumRef = useRef<boolean>(hasLoadedSpectrum);
+  const updateDisplayPrefs = (patch: Partial<SpectraDisplayPrefs>): void => {
+    setDisplayPrefs((prev) => {
+      const next: SpectraDisplayPrefs = { ...prev, ...patch };
+      displayPrefsRef.current = next;
+      saveSpectraDisplayPrefs(next);
+      return next;
+    });
+  };
   const manualPeaksRef = useRef<readonly ManualPeakDto[] | undefined>(manualPeaks);
   manualPeaksRef.current = manualPeaks;
   const baselineKnotsPpmRef = useRef<readonly number[] | undefined>(baselineKnotsPpm);
@@ -1119,6 +1288,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onPivotPpmChange,
     onAddManualPeak,
     onDeleteManualPeak,
+    onClassifyMultipletFromPeaks,
     onBaselineKnotsChange,
     onUpdateIntegralBounds,
     onUpdateIntegralBias,
@@ -1144,6 +1314,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onPivotPpmChange,
     onAddManualPeak,
     onDeleteManualPeak,
+    onClassifyMultipletFromPeaks,
     onBaselineKnotsChange,
     onUpdateIntegralBounds,
     onUpdateIntegralBias,
@@ -1241,14 +1412,51 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     }
     layer0DirtyRef.current = true;
     schedulerRef.current?.markDirty();
-  }, [state.activeHud, state.loadedFolder, state.digmod, state.autoPhaseMethod, assignMode]);
+  }, [state.activeHud, state.loadedFolder, state.rawSha256, state.digmod, state.autoPhaseMethod, acqMeta, assignMode]);
+
+  useEffect(() => {
+    if (prevHasLoadedSpectrumRef.current && !hasLoadedSpectrum) {
+      setDismissedImportCard(false);
+    }
+    prevHasLoadedSpectrumRef.current = hasLoadedSpectrum;
+  }, [hasLoadedSpectrum]);
 
   useEffect(() => {
     if (assignMode) {
       setRefPopover(null);
       setCalPopover(null);
+      setDisplayPopoverOpen(false);
     }
   }, [assignMode]);
+
+  useEffect(() => {
+    if (
+      !onToggleManualPeakMode &&
+      localManualPeakMode &&
+      (state.boxZoomActive || state.integrateActive || state.manualRefActive || state.activeHud !== "none")
+    ) {
+      setLocalManualPeakMode(false);
+    }
+  }, [
+    onToggleManualPeakMode,
+    localManualPeakMode,
+    state.boxZoomActive,
+    state.integrateActive,
+    state.manualRefActive,
+    state.activeHud,
+  ]);
+
+  useEffect(() => {
+    if (!displayPopoverOpen && !localManualPeakMode) return;
+    const onEsc = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        if (displayPopoverOpen) setDisplayPopoverOpen(false);
+        if (!onToggleManualPeakMode && localManualPeakMode) setLocalManualPeakMode(false);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [displayPopoverOpen, localManualPeakMode, onToggleManualPeakMode]);
 
   useEffect(() => {
     layer0DirtyRef.current = true;
@@ -1261,9 +1469,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     state.integrateActive,
     state.activeHud,
     state.nucleus,
+    state.pulprog,
     state.loadedFolder,
+    state.rawSha256,
     printPreviewLock,
     theme,
+    displayPrefs,
     multiplets,
     manualPeaks,
     armedMultipletId,
@@ -1293,7 +1504,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   }, [
     highlightedAtomId,
     pivotPickMode,
-    manualPeakMode,
+    effectiveManualPeakMode,
     baselineKnotsPpm,
     baselineSplineMode,
     state.pivotPpm,
@@ -1370,18 +1581,26 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const len = Math.min(trace.ppmPoints.length, trace.intensities.length);
       if (len === 0) return;
       const span = Math.max(MIN_BOX_ZOOM_SPAN_PPM, ppmL - ppmR);
+      const ppmOffset =
+        trace.ppmOffset !== undefined && Number.isFinite(trace.ppmOffset) ? trace.ppmOffset : 0;
+      const scaleY =
+        trace.scaleY !== undefined && Number.isFinite(trace.scaleY)
+          ? Math.max(0, trace.scaleY)
+          : 1;
       const stats = computeTraceAmplitudeStats(trace.intensities);
-      const yPxPerUnit = yRangePx / stats.maxAbs;
+      const yPxPerUnit = (yRangePx * scaleY) / stats.maxAbs;
 
+      const searchPpmL = ppmL - ppmOffset;
+      const searchPpmR = ppmR - ppmOffset;
       const order = detectMonotonicOrder(trace.ppmPoints, len);
       let startIdx = 0;
       let endIdx = len - 1;
       if (order === "desc") {
-        const range = binarySearchDescendingRange(trace.ppmPoints, len, ppmL, ppmR);
+        const range = binarySearchDescendingRange(trace.ppmPoints, len, searchPpmL, searchPpmR);
         startIdx = range.start;
         endIdx = range.end;
       } else if (order === "asc") {
-        const range = binarySearchAscendingRange(trace.ppmPoints, len, ppmL, ppmR);
+        const range = binarySearchAscendingRange(trace.ppmPoints, len, searchPpmL, searchPpmR);
         startIdx = range.start;
         endIdx = range.end;
       }
@@ -1406,9 +1625,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         bucketHas.fill(0, 0, nCols);
 
         for (let i = startIdx; i <= endIdx; i++) {
-          const ppm = trace.ppmPoints[i]!;
+          const rawPpm = trace.ppmPoints[i]!;
           const val = trace.intensities[i]!;
-          if (!Number.isFinite(ppm) || !Number.isFinite(val)) continue;
+          if (!Number.isFinite(rawPpm) || !Number.isFinite(val)) continue;
+          const ppm = rawPpm + ppmOffset;
           const col = Math.floor(((ppmL - ppm) / span) * nCols);
           if (col < 0 || col >= nCols) continue;
           if (bucketHas[col] === 0) {
@@ -1439,12 +1659,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       } else {
         let started = false;
         for (let i = startIdx; i <= endIdx; i++) {
-          const ppm = trace.ppmPoints[i]!;
+          const rawPpm = trace.ppmPoints[i]!;
           const val = trace.intensities[i]!;
-          if (!Number.isFinite(ppm) || !Number.isFinite(val)) {
+          if (!Number.isFinite(rawPpm) || !Number.isFinite(val)) {
             started = false;
             continue;
           }
+          const ppm = rawPpm + ppmOffset;
           const x = PAD_LEFT + ((ppmL - ppm) / span) * plotW;
           const y = baseY - val * yPxPerUnit;
           if (!started) {
@@ -1468,6 +1689,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       yRangePx: number,
       isPrint: boolean,
       traceColor: string,
+      traceLineWidth: number,
     ): void => {
       const bins = env.minMaxBins;
       const n = env.numBins;
@@ -1476,7 +1698,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const yPxPerUnit = yRangePx / maxAbs;
 
       ctx.strokeStyle = isPrint ? "#000000" : traceColor;
-      ctx.lineWidth = isPrint ? 0.9 : 1.15;
+      ctx.lineWidth = isPrint ? Math.min(1.0, traceLineWidth) : traceLineWidth;
       ctx.lineJoin = "bevel";
       ctx.beginPath();
 
@@ -1688,6 +1910,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const isOverlay = mode === "overlay" && visibleOverlays.length > 0;
 
       const mults = multipletsRef.current;
+      const prefs = displayPrefsRef.current;
+      const isDept = isDeptSpectrum(s.nucleus, s.pulprog);
+      const effectiveBaselineOffsetPct = isDept ? prefs.deptBaselineOffsetPct : prefs.baselineOffsetPct;
       const laneCount = isStacked ? Math.max(1, (showPrimary ? 1 : 0) + visibleOverlays.length) : 1;
       const spacingNorm = Math.max(0, Math.min(100, stackSpacingPctRef.current)) / 100;
       const lanesTop = isStacked ? padTop + (mults.length > 0 && !isPrint ? 28 : 6) : padTop;
@@ -1698,10 +1923,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         : expPlotH;
       const activeBaselineY = isStacked
         ? expPlotBottom - laneH * (hasNegativePeaks ? 0.44 : 0.14)
-        : padTop + expPlotH * (hasNegativePeaks ? 0.56 : 0.84);
+        : prefs.baselineMode === "fixed"
+          ? expPlotBottom - (effectiveBaselineOffsetPct / 100) * expPlotH
+          : padTop + expPlotH * (hasNegativePeaks ? 0.56 : 0.84);
       const primaryActiveYRange = isStacked
         ? laneH * (hasNegativePeaks ? 0.40 : 0.78) * s.yScale
-        : expPlotH * (hasNegativePeaks ? 0.42 : 0.72) * s.yScale;
+        : expPlotH * (hasNegativePeaks || isDept ? 0.42 : 0.72) * s.yScale;
+      const resolvedPrimaryTraceColor = isPrint ? "#000000" : prefs.traceColor || pal.trace;
+      const resolvedPrimaryLineWidth = prefs.traceLineWidth;
       plotMetricsRef.current = {
         padTop,
         expPlotBottom,
@@ -2115,6 +2344,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       // Draw multiplet bands, peak ticks, brackets & true numerical cumulative integral curves
       const isProton = isProtonSpectrum(s.nucleus);
+      const effectivePeakDecimals: SpectraPeakLabelDecimals =
+        prefs.peakLabelDecimals ?? (isProton ? 2 : 1);
+      const renderedManualPeakIds = new Set<string>();
       const boxes: IntegralBadgeBox[] = [];
       const regionHits: IntegralRegionHit[] = [];
       const peakHits: PeakMarkerHit[] = [];
@@ -2137,34 +2369,25 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           .filter((item) => item.xMax >= PAD_LEFT && item.xMin <= cssW - PAD_RIGHT)
           .sort((a, b) => a.xMid - b.xMid);
 
-        const topRowEndX = [-Infinity, -Infinity, -Infinity];
+        const topRowEndX =
+          prefs.peakLabelMode === "all_peaks"
+            ? [-Infinity, -Infinity, -Infinity, -Infinity, -Infinity]
+            : [-Infinity, -Infinity, -Infinity];
         const badgeRowEndX = [-Infinity, -Infinity];
         const minLabelGap = 4;
 
-        for (const { m, effHigh, effLow, xMin, xMax, xMid } of visible) {
-          const isArmed = armedId === m.id;
-          const isHl = hlSet?.has(m.id) ?? false;
-          const isAssigned = assignedSet?.has(m.id) ?? false;
-          const bandW = Math.max(6, xMax - xMin);
-          const displayLabel = multipletDisplayLabel(m);
-          const rawNormH = multipletNormalizedH(m);
-          const biasState =
-            localIntegralBiasesRef.current.get(m.id) ??
-            integralBiasesRef.current?.[m.id] ?? { bias: 0, slope: 0 };
-
-          // Translucent vertical multiplet band
-          ctx.fillStyle = isArmed || isHl
-            ? pal.selectionSoft
-            : isAssigned
-              ? "rgba(16, 185, 129, 0.14)"
-              : pal.selectionFaint;
-          ctx.fillRect(xMin, padTop, bandW, expPlotH);
-
-          // Greedy horizontal de-overlapping for top δ shift labels (up to 3 staggered rows)
-          const ppmText = `${m.ppm_center.toFixed(2)}`;
+        const placeTopShiftLabel = (
+          targetId: string,
+          peakPpm: number,
+          anchorX: number,
+          tickColor: string,
+          boldLine: boolean,
+        ): void => {
+          if (anchorX < PAD_LEFT || anchorX > cssW - PAD_RIGHT) return;
+          const ppmText = peakPpm.toFixed(effectivePeakDecimals);
           const labelW = Math.ceil(ppmText.length * 6.0 + 6);
           const halfW = labelW * 0.5;
-          let labelX = Math.max(PAD_LEFT + halfW, Math.min(cssW - PAD_RIGHT - halfW, xMid));
+          let labelX = Math.max(PAD_LEFT + halfW, Math.min(cssW - PAD_RIGHT - halfW, anchorX));
           let chosenRow = -1;
           for (let r = 0; r < topRowEndX.length; r++) {
             if (labelX - halfW >= topRowEndX[r]! + minLabelGap) {
@@ -2185,12 +2408,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           topRowEndX[chosenRow] = labelX + halfW;
 
           const labelY = padTop + 1 + chosenRow * 12;
-          const tickColor = isArmed || isHl ? pal.selection : isAssigned ? "#10b981" : pal.axisLabel;
           ctx.strokeStyle = tickColor;
-          ctx.lineWidth = isArmed || isHl ? 1.5 : 1;
+          ctx.lineWidth = boldLine ? 1.5 : 1;
           ctx.beginPath();
           ctx.moveTo(labelX, labelY + 11);
-          ctx.lineTo(xMid, labelY + 18);
+          ctx.lineTo(anchorX, labelY + 18);
           ctx.stroke();
 
           ctx.fillStyle = tickColor;
@@ -2199,13 +2421,60 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           ctx.textBaseline = "top";
           ctx.fillText(ppmText, labelX, labelY);
           peakHits.push({
-            id: m.id,
-            ppm: m.ppm_center,
-            x: xMid,
+            id: targetId,
+            ppm: peakPpm,
+            x: anchorX,
             labelX,
             labelY,
             labelW,
           });
+        };
+
+        for (const { m, effHigh, effLow, xMin, xMax, xMid } of visible) {
+          const isArmed = armedId === m.id;
+          const isHl = hlSet?.has(m.id) ?? false;
+          const isAssigned = assignedSet?.has(m.id) ?? false;
+          const bandW = Math.max(6, xMax - xMin);
+          const displayLabel = multipletDisplayLabel(m);
+          const rawNormH = multipletNormalizedH(m);
+          const biasState =
+            localIntegralBiasesRef.current.get(m.id) ??
+            integralBiasesRef.current?.[m.id] ?? {
+              bias: m.bias ?? 0,
+              slope: m.slope ?? 0,
+            };
+
+          // Translucent vertical multiplet band (toggleable in Display Settings)
+          if (prefs.showIntegralBands || assignModeRef.current) {
+            ctx.fillStyle = isArmed || isHl
+              ? pal.selectionSoft
+              : isAssigned
+                ? "rgba(16, 185, 129, 0.14)"
+                : pal.selectionFaint;
+            ctx.fillRect(xMin, padTop, bandW, expPlotH);
+          }
+
+          const tickColor = isArmed || isHl ? pal.selection : isAssigned ? "#10b981" : pal.axisLabel;
+          if (prefs.peakLabelMode === "all_peaks") {
+            const manualInside = (manualPeaksRef.current ?? []).filter(
+              (pk) => Number.isFinite(pk.ppm) && pk.ppm >= effLow && pk.ppm <= effHigh,
+            );
+            for (const pk of manualInside) renderedManualPeakIds.add(pk.id);
+            const linePpms = extractMultipletLinePpms(m, s.spectrometerMhz, manualInside);
+            for (const linePpm of linePpms) {
+              const matchedManual = manualInside.find((pk) => Math.abs(pk.ppm - linePpm) <= 5e-4);
+              const lineX = ppmToX(linePpm, cssW, ppmL, ppmR);
+              placeTopShiftLabel(
+                matchedManual ? matchedManual.id : m.id,
+                linePpm,
+                lineX,
+                matchedManual ? pal.accent : tickColor,
+                isArmed || isHl,
+              );
+            }
+          } else {
+            placeTopShiftLabel(m.id, m.ppm_center, xMid, tickColor, isArmed || isHl);
+          }
 
           if (!isProton) continue;
 
@@ -2222,23 +2491,25 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             biasState.slope,
           );
           const integralStroke = isArmed || isHl ? pal.selection : "#0f766e";
-          ctx.strokeStyle = integralStroke;
-          ctx.lineWidth = 1.35;
-          ctx.lineJoin = "round";
-          ctx.beginPath();
-          if (cumSamples.length >= 2) {
-            for (let si = 0; si < cumSamples.length; si++) {
-              const pt = cumSamples[si]!;
-              const sx = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, ppmToX(pt.ppm, cssW, ppmL, ppmR)));
-              const sy = Math.max(padTop + 6, Math.min(expPlotBottom - 4, stepBaseY - pt.frac * stepH));
-              if (si === 0) ctx.moveTo(sx, sy);
-              else ctx.lineTo(sx, sy);
+          if (prefs.showIntegralCurves) {
+            ctx.strokeStyle = integralStroke;
+            ctx.lineWidth = 1.35;
+            ctx.lineJoin = "round";
+            ctx.beginPath();
+            if (cumSamples.length >= 2) {
+              for (let si = 0; si < cumSamples.length; si++) {
+                const pt = cumSamples[si]!;
+                const sx = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, ppmToX(pt.ppm, cssW, ppmL, ppmR)));
+                const sy = Math.max(padTop + 6, Math.min(expPlotBottom - 4, stepBaseY - pt.frac * stepH));
+                if (si === 0) ctx.moveTo(sx, sy);
+                else ctx.lineTo(sx, sy);
+              }
+            } else {
+              ctx.moveTo(xMin, stepBaseY);
+              ctx.lineTo(xMax, stepBaseY - stepH);
             }
-          } else {
-            ctx.moveTo(xMin, stepBaseY);
-            ctx.lineTo(xMax, stepBaseY - stepH);
+            ctx.stroke();
           }
-          ctx.stroke();
 
           // Subtle top tilt handle anchor at curve midpoint (interactive on Layer 1)
           const midSample =
@@ -2310,7 +2581,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const manPeaks = manualPeaksRef.current;
       if (manPeaks && manPeaks.length > 0) {
         const visibleManual = manPeaks
-          .filter((pk) => Number.isFinite(pk.ppm))
+          .filter((pk) => Number.isFinite(pk.ppm) && !renderedManualPeakIds.has(pk.id))
           .map((pk) => ({ pk, x: ppmToX(pk.ppm, cssW, ppmL, ppmR) }))
           .filter((item) => item.x >= PAD_LEFT && item.x <= cssW - PAD_RIGHT)
           .sort((a, b) => a.x - b.x);
@@ -2324,7 +2595,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         ctx.textBaseline = "top";
 
         for (const { pk, x } of visibleManual) {
-          const ppmText = pk.ppm.toFixed(2);
+          const ppmText = pk.ppm.toFixed(effectivePeakDecimals);
           const labelW = Math.ceil(ppmText.length * 6.0 + 8);
           const halfW = labelW * 0.5;
           let labelX = Math.max(PAD_LEFT + halfW, Math.min(cssW - PAD_RIGHT - halfW, x));
@@ -2440,10 +2711,19 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             activeLaneTop,
             activeBaselineY,
             activeSpectrumLabel(s),
-            isPrint ? "#000000" : pal.trace,
+            resolvedPrimaryTraceColor,
           );
           if (env && env.numBins > 0) {
-            drawActiveEnvelope(ctx, env, plotW, activeBaselineY, activeYRange, isPrint, pal.trace);
+            drawActiveEnvelope(
+              ctx,
+              env,
+              plotW,
+              activeBaselineY,
+              activeYRange,
+              isPrint,
+              resolvedPrimaryTraceColor,
+              resolvedPrimaryLineWidth,
+            );
           }
         }
 
@@ -2501,9 +2781,32 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           }
         }
 
+        if (!isPrint && prefs.baselineMode === "fixed") {
+          ctx.save();
+          ctx.strokeStyle = useDarkOverlay
+            ? "rgba(236, 238, 242, 0.2)"
+            : "rgba(17, 18, 20, 0.16)";
+          ctx.lineWidth = 0.85;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(PAD_LEFT, activeBaselineY);
+          ctx.lineTo(cssW - PAD_RIGHT, activeBaselineY);
+          ctx.stroke();
+          ctx.restore();
+        }
+
         if (showPrimary && env && env.numBins > 0) {
-          const activeYRange = expPlotH * (hasNegativePeaks ? 0.42 : 0.72) * s.yScale;
-          drawActiveEnvelope(ctx, env, plotW, activeBaselineY, activeYRange, isPrint, pal.trace);
+          const activeYRange = expPlotH * (hasNegativePeaks || isDept ? 0.42 : 0.72) * s.yScale;
+          drawActiveEnvelope(
+            ctx,
+            env,
+            plotW,
+            activeBaselineY,
+            activeYRange,
+            isPrint,
+            resolvedPrimaryTraceColor,
+            resolvedPrimaryLineWidth,
+          );
         }
       }
 
@@ -3851,8 +4154,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             const localAmp = innerH * (localHasNeg ? 0.42 : 0.84) * gain;
             const localScale = localAmp / localMaxAbs;
 
-            ctx.strokeStyle = isPrint ? "#000000" : pal.trace;
-            ctx.lineWidth = isPrint ? 0.85 : 1.1;
+            ctx.strokeStyle = isPrint ? "#000000" : displayPrefsRef.current.traceColor || pal.trace;
+            ctx.lineWidth = isPrint
+              ? Math.min(0.95, displayPrefsRef.current.traceLineWidth)
+              : Math.max(0.75, displayPrefsRef.current.traceLineWidth * 0.9);
             ctx.lineJoin = "bevel";
             ctx.beginPath();
             const localSpan = Math.max(1e-7, hi - lo);
@@ -4386,6 +4691,39 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       };
     };
 
+    const notifyClassifyMultipletForPpm = (
+      targetPpm: number,
+      action: { readonly kind: "add"; readonly ppm: number } | { readonly kind: "remove"; readonly id: string },
+    ): void => {
+      const classifyCb = callbacksRef.current.onClassifyMultipletFromPeaks;
+      if (!classifyCb) return;
+      let best: { readonly id: string; readonly hi: number; readonly lo: number; readonly span: number } | null = null;
+      for (const m of multipletsRef.current) {
+        const override = localIntegralBoundsRef.current.get(m.id);
+        const hi = override ? Math.max(override.ppmHigh, override.ppmLow) : Math.max(m.ppm_high, m.ppm_low);
+        const lo = override ? Math.min(override.ppmHigh, override.ppmLow) : Math.min(m.ppm_high, m.ppm_low);
+        if (targetPpm >= lo && targetPpm <= hi) {
+          const span = hi - lo;
+          if (!best || span < best.span) {
+            best = { id: m.id, hi, lo, span };
+          }
+        }
+      }
+      if (!best) return;
+      const existing = (manualPeaksRef.current ?? []).filter((pk) => {
+        if (!Number.isFinite(pk.ppm)) return false;
+        if (action.kind === "remove" && pk.id === action.id) return false;
+        return pk.ppm >= best!.lo && pk.ppm <= best!.hi;
+      });
+      const ppms = existing.map((pk) => pk.ppm);
+      if (action.kind === "add") ppms.push(action.ppm);
+      ppms.sort((a, b) => b - a);
+      const deduped = ppms.filter((p, idx, arr) => idx === 0 || Math.abs(arr[idx - 1]! - p) > 5e-4);
+      if (deduped.length > 0) {
+        classifyCb(best.id, deduped);
+      }
+    };
+
     const onContextMenu = (e: MouseEvent): void => {
       if (assignModeRef.current) return;
       const s = stateRef.current;
@@ -4400,6 +4738,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         if (hitPeak) {
           lastRightClickActionMsRef.current = performance.now();
           callbacksRef.current.onDeleteManualPeak?.(hitPeak.id);
+          notifyClassifyMultipletForPpm(hitPeak.ppm, { kind: "remove", id: hitPeak.id });
         }
         return;
       }
@@ -4418,6 +4757,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     const onPointerDown = (e: PointerEvent): void => {
       setRefPopover(null);
       setCalPopover(null);
+      setDisplayPopoverOpen(false);
       shiftHeldRef.current = e.shiftKey;
 
       if (e.pointerType === "pen") {
@@ -4581,6 +4921,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const hitPeak = findPeakMarkerNear(xCss, yCss, touchOrPen);
         if (hitPeak) {
           callbacksRef.current.onDeleteManualPeak?.(hitPeak.id);
+          notifyClassifyMultipletForPpm(hitPeak.ppm, { kind: "remove", id: hitPeak.id });
           if (touchOrPen) triggerOsiHaptic("light");
           scheduler.markDirty();
           return;
@@ -5247,6 +5588,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             const rawPpm = xToPpm(xCss, rect.width);
             const snapped = snapToLocalExtremum(envelopeRef.current, rawPpm, plotW, stateRef.current.nucleus);
             callbacksRef.current.onAddManualPeak?.(snapped.ppm);
+            notifyClassifyMultipletForPpm(snapped.ppm, { kind: "add", ppm: snapped.ppm });
             if (isTouchOrPen(activePan.pointerType)) triggerOsiHaptic("selection");
             lastTouchTap = null;
             scheduler.markDirty();
@@ -5324,7 +5666,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           let rightPpm = xToPpm(x2, rect.width);
           if (drag.mode === "integrate") {
             callbacksRef.current.onAddIntegralRegion(Math.max(leftPpm, rightPpm), Math.min(leftPpm, rightPpm));
-            callbacksRef.current.onUpdateState({ integrateActive: false });
+            // Keep Integrate sticky so consecutive integrals can be drawn until pressing Esc or picking another tool.
             if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("light");
           } else if (drag.mode === "inset") {
             const hi = Math.max(leftPpm, rightPpm);
@@ -5355,9 +5697,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               leftPpm = mid + MIN_BOX_ZOOM_SPAN_PPM * 0.5;
               rightPpm = mid - MIN_BOX_ZOOM_SPAN_PPM * 0.5;
             }
+            // Keep Box Zoom sticky for consecutive zooms until pressing Esc or switching tools.
             callbacksRef.current.onUpdateState({
               ...clampPpmWindow(leftPpm, rightPpm, s.fullPpmLeft, s.fullPpmRight),
-              boxZoomActive: false,
             });
             if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("selection");
           }
@@ -5462,6 +5804,34 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     };
   }, []);
 
+  const isDeptActive = isDeptSpectrum(state.nucleus, state.pulprog);
+  const currentBaselineOffsetPct = isDeptActive
+    ? displayPrefs.deptBaselineOffsetPct
+    : displayPrefs.baselineOffsetPct;
+  const effectivePeakDecimalsUi: SpectraPeakLabelDecimals =
+    displayPrefs.peakLabelDecimals ?? (isProtonSpectrum(state.nucleus) ? 2 : 1);
+  const handlePickFiles = onPickBrukerFiles ?? onPickBrukerFile;
+  const clearManualPeakIfActive = (): void => {
+    if (!effectiveManualPeakMode) return;
+    if (onToggleManualPeakMode) onToggleManualPeakMode(false);
+    else setLocalManualPeakMode(false);
+  };
+  const acqTitle = acqMeta?.title?.trim() || "";
+  const acqPulprog = acqMeta?.pulprog?.trim() || state.pulprog?.trim() || "";
+  const acqItems: string[] = [];
+  if (acqTitle) acqItems.push(acqTitle);
+  acqItems.push(`${state.nucleus} ${state.spectrometerMhz.toFixed(1)} MHz`);
+  if (acqPulprog) acqItems.push(acqPulprog);
+  if (acqMeta?.d1_s != null && Number.isFinite(acqMeta.d1_s)) {
+    acqItems.push(`D1 = ${acqMeta.d1_s.toFixed(2)} s`);
+  }
+  if (acqMeta?.aq_s != null && Number.isFinite(acqMeta.aq_s)) {
+    acqItems.push(`AQ = ${acqMeta.aq_s.toFixed(2)} s`);
+  }
+  if (acqMeta?.ns != null && Number.isFinite(acqMeta.ns)) {
+    acqItems.push(`NS = ${Math.round(acqMeta.ns)}`);
+  }
+
   return (
     <div
       ref={containerRef}
@@ -5475,7 +5845,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         style={{
           touchAction: "none",
           cursor:
-            !assignMode && (pivotPickMode || manualPeakMode || baselineSplineMode)
+            !assignMode && (pivotPickMode || effectiveManualPeakMode || baselineSplineMode)
               ? "crosshair"
               : !assignMode && state.activeHud === "phase"
                 ? "ns-resize"
@@ -5504,7 +5874,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               )
             </span>
           )}
-          {!state.loadedFolder && !chromatogramOverlay && (
+          {!hasLoadedSpectrum && !chromatogramOverlay && (
             <span className="spectra-pill-badge subtle">Synthetic preview</span>
           )}
           {litNmrOverlay && !chromatogramOverlay && (
@@ -5544,13 +5914,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             </span>
           )}
           <span className="spectra-badge-spacer" />
-          {state.loadedFolder && (
+          {hasLoadedSpectrum && (
             <>
               <button type="button" className="spectra-import-btn is-primary" onClick={onPickBrukerFolder}>
                 Open Bruker Folder…
               </button>
-              <button type="button" className="spectra-import-btn" onClick={onPickBrukerFile}>
-                Open ZIP / File…
+              <button type="button" className="spectra-import-btn" onClick={handlePickFiles}>
+                Open ZIP / Files…
               </button>
             </>
           )}
@@ -5565,6 +5935,53 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           <span className="spectra-pill-badge mono">
             NMR1 {(lastPayloadBytes / 1024).toFixed(1)} KB · {lastIpcMs.toFixed(2)} ms
           </span>
+          {hasLoadedSpectrum && !chromatogramOverlay && acqItems.length > 0 && (
+            <div className="spectra-acq-strip" aria-label="Acquisition parameters">
+              {acqItems.map((item, idx) => (
+                <span key={`${idx}-${item}`} className="spectra-acq-item">
+                  {idx > 0 && <span className="spectra-acq-sep" aria-hidden="true">·</span>}
+                  <span>{item}</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!assignMode && !printPreviewLock && !chromatogramOverlay && displayPrefs.baselineMode === "fixed" && (
+        <div
+          className="spectra-baseline-rail"
+          onPointerDown={(e) => e.stopPropagation()}
+          title="Fixed baseline height (% from bottom). Double-click label to reset."
+        >
+          <button
+            type="button"
+            className="spectra-baseline-rail-val"
+            title={`Click to reset baseline to ${isDeptActive ? 50 : 12}%`}
+            onClick={() =>
+              updateDisplayPrefs(
+                isDeptActive ? { deptBaselineOffsetPct: 50 } : { baselineOffsetPct: 12 },
+              )
+            }
+          >
+            {Math.round(currentBaselineOffsetPct)}%
+          </button>
+          <input
+            type="range"
+            className="spectra-baseline-rail-slider"
+            min={0}
+            max={90}
+            step={1}
+            value={currentBaselineOffsetPct}
+            aria-label="Fixed baseline vertical position percent"
+            onChange={(e) => {
+              const nextVal = Math.max(0, Math.min(90, Number(e.target.value)));
+              updateDisplayPrefs(
+                isDeptActive ? { deptBaselineOffsetPct: nextVal } : { baselineOffsetPct: nextVal },
+              );
+            }}
+          />
+          <span className="spectra-baseline-rail-tag">0</span>
         </div>
       )}
 
@@ -5629,8 +6046,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           <input
             autoFocus
             type="number"
-            step="0.5"
-            min="0.1"
+            step="any"
+            min="0.01"
             className="mono-input"
             value={calDraft}
             aria-label="Reference proton count"
@@ -5772,18 +6189,185 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             </div>
           )}
 
+          {displayPopoverOpen && (
+            <div
+              className="spectra-display-popover"
+              role="dialog"
+              aria-label="Spectra display settings"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="spectra-display-head">
+                <strong>Display Settings</strong>
+                <button
+                  type="button"
+                  className="spectra-display-close"
+                  aria-label="Close display settings"
+                  onClick={() => setDisplayPopoverOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+
+              <div className="spectra-display-section">
+                <span className="spectra-display-label">Integrals</span>
+                <label className="spectra-display-check">
+                  <input
+                    type="checkbox"
+                    checked={displayPrefs.showIntegralBands}
+                    onChange={(e) => updateDisplayPrefs({ showIntegralBands: e.target.checked })}
+                  />
+                  <span>Show shaded integral bands</span>
+                </label>
+                <label className="spectra-display-check">
+                  <input
+                    type="checkbox"
+                    checked={displayPrefs.showIntegralCurves}
+                    onChange={(e) => updateDisplayPrefs({ showIntegralCurves: e.target.checked })}
+                  />
+                  <span>Show integral step curves</span>
+                </label>
+              </div>
+
+              <div className="spectra-display-section">
+                <span className="spectra-display-label">Trace Color &amp; Width</span>
+                <div className="spectra-swatch-row" role="group" aria-label="Trace color swatches">
+                  {TRACE_COLOR_SWATCHES.map((sw) => {
+                    const active = displayPrefs.traceColor === sw.value;
+                    return (
+                      <button
+                        key={sw.value || "default"}
+                        type="button"
+                        className={`spectra-swatch-btn ${active ? "is-active" : ""} ${!sw.value ? "is-default" : ""}`}
+                        style={sw.value ? { backgroundColor: sw.value } : undefined}
+                        title={sw.label}
+                        aria-label={sw.label}
+                        aria-pressed={active}
+                        onClick={() => updateDisplayPrefs({ traceColor: sw.value })}
+                      />
+                    );
+                  })}
+                  <label className="spectra-swatch-custom" title="Custom trace color">
+                    <input
+                      type="color"
+                      aria-label="Custom trace color"
+                      value={displayPrefs.traceColor || (theme === "dark" ? "#38bdf8" : "#0f172a")}
+                      onChange={(e) => updateDisplayPrefs({ traceColor: e.target.value })}
+                    />
+                  </label>
+                </div>
+                <label className="spectra-display-slider">
+                  <span>Line width: {displayPrefs.traceLineWidth.toFixed(2)} px</span>
+                  <input
+                    type="range"
+                    min={0.75}
+                    max={3.0}
+                    step={0.05}
+                    value={displayPrefs.traceLineWidth}
+                    onChange={(e) =>
+                      updateDisplayPrefs({
+                        traceLineWidth: Math.max(0.75, Math.min(3.0, Number(e.target.value))),
+                      })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="spectra-display-section">
+                <div className="spectra-display-row">
+                  <span className="spectra-display-label">Baseline Anchor</span>
+                  <div className="spectra-seg-group" role="group" aria-label="Baseline anchor mode">
+                    <button
+                      type="button"
+                      className={`spectra-seg-btn ${displayPrefs.baselineMode === "auto" ? "is-active" : ""}`}
+                      onClick={() => updateDisplayPrefs({ baselineMode: "auto" })}
+                    >
+                      Auto
+                    </button>
+                    <button
+                      type="button"
+                      className={`spectra-seg-btn ${displayPrefs.baselineMode === "fixed" ? "is-active" : ""}`}
+                      onClick={() => updateDisplayPrefs({ baselineMode: "fixed" })}
+                    >
+                      Fixed
+                    </button>
+                  </div>
+                </div>
+                {displayPrefs.baselineMode === "fixed" && (
+                  <label className="spectra-display-slider">
+                    <span>
+                      Baseline height: {Math.round(currentBaselineOffsetPct)}%
+                      {isDeptActive ? " (DEPT)" : ""}
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={90}
+                      step={1}
+                      value={currentBaselineOffsetPct}
+                      onChange={(e) => {
+                        const v = Math.max(0, Math.min(90, Number(e.target.value)));
+                        updateDisplayPrefs(
+                          isDeptActive ? { deptBaselineOffsetPct: v } : { baselineOffsetPct: v },
+                        );
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className="spectra-display-section">
+                <div className="spectra-display-row">
+                  <span className="spectra-display-label">Peak Labels</span>
+                  <div className="spectra-seg-group" role="group" aria-label="Peak label mode">
+                    <button
+                      type="button"
+                      className={`spectra-seg-btn ${displayPrefs.peakLabelMode === "center" ? "is-active" : ""}`}
+                      onClick={() => updateDisplayPrefs({ peakLabelMode: "center" })}
+                    >
+                      Center
+                    </button>
+                    <button
+                      type="button"
+                      className={`spectra-seg-btn ${displayPrefs.peakLabelMode === "all_peaks" ? "is-active" : ""}`}
+                      onClick={() => updateDisplayPrefs({ peakLabelMode: "all_peaks" })}
+                    >
+                      All Peaks
+                    </button>
+                  </div>
+                </div>
+                <div className="spectra-display-row">
+                  <span className="spectra-display-label">Shift Decimals</span>
+                  <div className="spectra-seg-group" role="group" aria-label="Peak shift decimal places">
+                    {([1, 2, 3, 4] as const).map((dec) => (
+                      <button
+                        key={dec}
+                        type="button"
+                        className={`spectra-seg-btn ${effectivePeakDecimalsUi === dec ? "is-active" : ""}`}
+                        aria-pressed={effectivePeakDecimalsUi === dec}
+                        onClick={() => updateDisplayPrefs({ peakLabelDecimals: dec })}
+                      >
+                        {dec}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="spectra-pill-bar" role="toolbar" aria-label="1D NMR quick actions">
             <button
               type="button"
               className={`pill-action ${state.activeHud === "phase" ? "is-active" : ""}`}
-              onClick={() =>
+              onClick={() => {
+                clearManualPeakIfActive();
                 onUpdateState({
                   activeHud: state.activeHud === "phase" ? "none" : "phase",
                   boxZoomActive: false,
                   manualRefActive: false,
                   integrateActive: false,
-                })
-              }
+                });
+              }}
             >
               <kbd>P</kbd> Phase
             </button>
@@ -5793,14 +6377,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             <button
               type="button"
               className={`pill-action ${state.activeHud === "baseline" ? "is-active" : ""}`}
-              onClick={() =>
+              onClick={() => {
+                clearManualPeakIfActive();
                 onUpdateState({
                   activeHud: state.activeHud === "baseline" ? "none" : "baseline",
                   boxZoomActive: false,
                   manualRefActive: false,
                   integrateActive: false,
-                })
-              }
+                });
+              }}
             >
               <kbd>B</kbd> Baseline
             </button>
@@ -5810,14 +6395,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             <button
               type="button"
               className={`pill-action ${state.manualRefActive ? "is-active" : ""}`}
-              onClick={() =>
+              onClick={() => {
+                clearManualPeakIfActive();
                 onUpdateState({
                   manualRefActive: !state.manualRefActive,
                   boxZoomActive: false,
                   integrateActive: false,
                   activeHud: "none",
-                })
-              }
+                });
+              }}
               title="Click a peak to set manual shift reference (R)"
             >
               <kbd>R</kbd> Ref
@@ -5832,16 +6418,41 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             </button>
             <button
               type="button"
+              className={`pill-action ${effectiveManualPeakMode ? "is-active" : ""}`}
+              aria-pressed={effectiveManualPeakMode}
+              onClick={() => {
+                const next = !effectiveManualPeakMode;
+                if (onToggleManualPeakMode) {
+                  onToggleManualPeakMode(next);
+                } else {
+                  setLocalManualPeakMode(next);
+                }
+                if (next) {
+                  onUpdateState({
+                    boxZoomActive: false,
+                    manualRefActive: false,
+                    integrateActive: false,
+                    activeHud: "none",
+                  });
+                }
+              }}
+              title="Manual Peak Picking (sticky — Shift+click or right-click deletes; Esc exits) (K)"
+            >
+              <kbd>K</kbd> Manual Peak
+            </button>
+            <button
+              type="button"
               className={`pill-action ${state.integrateActive ? "is-active" : ""}`}
-              onClick={() =>
+              onClick={() => {
+                clearManualPeakIfActive();
                 onUpdateState({
                   integrateActive: !state.integrateActive,
                   boxZoomActive: false,
                   manualRefActive: false,
                   activeHud: "none",
-                })
-              }
-              title="Drag across a signal to add an integral region (I)"
+                });
+              }}
+              title="Drag across signals to add integrals (sticky; Esc exits) (I)"
             >
               <kbd>I</kbd> Integrate
             </button>
@@ -5851,34 +6462,69 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             <button
               type="button"
               className={`pill-action ${state.boxZoomActive ? "is-active" : ""}`}
-              onClick={() =>
+              onClick={() => {
+                clearManualPeakIfActive();
                 onUpdateState({
                   boxZoomActive: !state.boxZoomActive,
                   manualRefActive: false,
                   integrateActive: false,
                   ...(state.boxZoomActive ? {} : { activeHud: "none" }),
-                })
-              }
+                });
+              }}
+              title="Box Zoom (sticky — Esc exits) (Z)"
             >
               <kbd>Z</kbd> Box Zoom
             </button>
+            <button
+              type="button"
+              className={`pill-action ${displayPopoverOpen ? "is-active" : ""}`}
+              aria-expanded={displayPopoverOpen}
+              onClick={() => setDisplayPopoverOpen((open) => !open)}
+              title="Display settings: integral bands & curves, trace color/width, fixed baseline, peak labels & decimals"
+            >
+              Display
+            </button>
+            {onPreviewExperimental && (
+              <button
+                type="button"
+                className="pill-action"
+                onClick={onPreviewExperimental}
+                title="Preview & Copy Experimental Text (⇧E)"
+              >
+                <kbd>⇧E</kbd> Exp. Text
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {!state.loadedFolder && !assignMode && !chromatogramOverlay && (
+      {!hasLoadedSpectrum && !dismissedImportCard && !assignMode && !chromatogramOverlay && (
         <div className="spectra-empty-card" role="region" aria-label="Import NMR data">
-          <strong>Import a 1D NMR spectrum</strong>
+          <div className="spectra-empty-card-head">
+            <strong>Import a 1D NMR spectrum</strong>
+            <button
+              type="button"
+              className="spectra-empty-close"
+              aria-label="Close import prompt"
+              title="Dismiss import card"
+              onClick={() => setDismissedImportCard(true)}
+            >
+              ×
+            </button>
+          </div>
           <span>
             Drop a Bruker experiment folder, a sample folder with several experiments, a zipped folder, a JCAMP-DX
             (.jdx/.dx/.jcamp), Varian (.fid), CSV/TSV, or the fid / acqus / pdata/1/1r file anywhere in the window.
+          </span>
+          <span className="spectra-empty-tip">
+            Tip: You can select multiple ZIP archives at once or drag-and-drop multiple Bruker folders / ZIP / JCAMP files directly onto this window.
           </span>
           <div className="spectra-empty-actions">
             <button type="button" className="primary-btn" onClick={onPickBrukerFolder}>
               Open Bruker Folder…
             </button>
-            <button type="button" className="secondary-btn" onClick={onPickBrukerFile}>
-              Open ZIP / File…
+            <button type="button" className="secondary-btn" onClick={handlePickFiles}>
+              Open ZIP / Files…
             </button>
             {onOpenMultiVendorFile && (
               <button type="button" className="secondary-btn" onClick={onOpenMultiVendorFile}>

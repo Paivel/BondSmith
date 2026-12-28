@@ -1804,6 +1804,118 @@ fn resample_non_uniform_to_uniform(
 /// Builds an in-memory [`Bruker1D`] container from any normalized [`ImportedSpectrum1D`]
 /// (JCAMP-DX, CSV/TSV, Varian/Agilent, or synthetic reference spectra), supporting both
 /// processed-only frequency-domain spectra and raw complex FIDs.
+/// Best-effort extraction of `(d1_s, aq_s, ns, pulprog)` from Varian `procpar` or JCAMP headers
+/// when `source_path` is readable on disk.
+fn extract_vendor_acq_meta(
+    vendor: DetectedVendorFormat,
+    source_path: &Path,
+) -> (Option<f64>, Option<f64>, Option<u32>, Option<String>) {
+    use std::io::Read as _;
+    match vendor {
+        DetectedVendorFormat::VarianAgilent => {
+            let procpar = if source_path.is_dir() {
+                source_path.join("procpar")
+            } else if source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("procpar"))
+            {
+                source_path.to_path_buf()
+            } else if let Some(parent) = source_path.parent() {
+                parent.join("procpar")
+            } else {
+                return (None, None, None, None);
+            };
+            let Ok(file) = std::fs::File::open(&procpar) else {
+                return (None, None, None, None);
+            };
+            let mut buf = Vec::new();
+            if file.take(2 * 1024 * 1024).read_to_end(&mut buf).is_err() {
+                return (None, None, None, None);
+            }
+            let text: String = buf.iter().map(|&b| char::from(b)).collect();
+            let Ok(params) = spectra_io::varian::parse_procpar(&text) else {
+                return (None, None, None, None);
+            };
+            let d1_s = params
+                .raw
+                .get("d1")
+                .and_then(|v| v.first())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let aq_s = params.at.filter(|v| v.is_finite() && *v > 0.0);
+            let ns = params
+                .raw
+                .get("nt")
+                .or_else(|| params.raw.get("ct"))
+                .and_then(|v| v.first())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= u32::MAX as f64)
+                .map(|v| v.round() as u32);
+            let pulprog = (!params.seqfil.trim().is_empty()).then(|| params.seqfil.trim().to_owned());
+            (d1_s, aq_s, ns, pulprog)
+        }
+        DetectedVendorFormat::JcampDx => {
+            let Ok(file) = std::fs::File::open(source_path) else {
+                return (None, None, None, None);
+            };
+            let mut buf = Vec::new();
+            if file.take(64 * 1024).read_to_end(&mut buf).is_err() {
+                return (None, None, None, None);
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let mut d1_s = None;
+            let mut aq_s = None;
+            let mut ns = None;
+            let mut pulprog = None;
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if !line.starts_with("##") {
+                    continue;
+                }
+                let Some((k_raw, v_raw)) = line[2..].split_once('=') else {
+                    continue;
+                };
+                let key = k_raw.trim().to_ascii_uppercase();
+                if key == "XYDATA" || key == "PEAK TABLE" || key == "DATA TABLE" || key == "END" {
+                    break;
+                }
+                let val = v_raw.trim().trim_matches(['<', '>']);
+                let first_num = val
+                    .split_whitespace()
+                    .next()
+                    .and_then(|tok| tok.parse::<f64>().ok())
+                    .filter(|v| v.is_finite());
+                match key.as_str() {
+                    "$D1" | ".RELAXATION DELAY" | "RELAXATION DELAY" => {
+                        if let Some(v) = first_num.filter(|v| *v >= 0.0) {
+                            d1_s = Some(v);
+                        }
+                    }
+                    "$AQ" | ".ACQUISITION TIME" | "ACQUISITION TIME" => {
+                        if let Some(v) = first_num.filter(|v| *v > 0.0) {
+                            aq_s = Some(v);
+                        }
+                    }
+                    "$NS" | ".NUMBER OF SCANS" | "NUMBER OF SCANS" | ".AVERAGES" => {
+                        if let Some(v) = first_num.filter(|v| *v >= 1.0 && *v <= u32::MAX as f64) {
+                            ns = Some(v.round() as u32);
+                        }
+                    }
+                    "$PULPROG" | ".PULSE SEQUENCE" | ".PULSESEQUENCE" | "PULSE SEQUENCE"
+                        if !val.is_empty() =>
+                    {
+                        pulprog = Some(val.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            (d1_s, aq_s, ns, pulprog)
+        }
+        _ => (None, None, None, None),
+    }
+}
+
 pub fn imported_spectrum_to_bruker_compat(
     spec: &ImportedSpectrum1D,
     source_path: &Path,
@@ -1823,11 +1935,14 @@ pub fn imported_spectrum_to_bruker_compat(
     } else {
         500.13
     };
+    let (meta_d1_s, meta_aq_s, meta_ns, meta_pulprog) =
+        extract_vendor_acq_meta(spec.vendor, source_path);
     let pulprog = spec
         .pulprog
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or(meta_pulprog.as_deref())
         .unwrap_or("zg30");
     let te_kelvin = spec
         .te_kelvin
@@ -1885,6 +2000,21 @@ pub fn imported_spectrum_to_bruker_compat(
     } else {
         spec.raw_fid_re.as_ref().map_or(0, |r| r.len() * 2)
     };
+    let resolved_aq_s = meta_aq_s.or_else(|| {
+        (!use_processed_only && td_real >= 2 && sw_hz.is_finite() && sw_hz > 0.0)
+            .then(|| td_real as f64 / (2.0 * sw_hz))
+    });
+
+    let mut extra_params = String::new();
+    if let Some(d1) = meta_d1_s {
+        extra_params.push_str(&format!("##$D1= {d1:.6}\n"));
+    }
+    if let Some(aq) = resolved_aq_s {
+        extra_params.push_str(&format!("##$AQ= {aq:.6}\n"));
+    }
+    if let Some(ns_val) = meta_ns {
+        extra_params.push_str(&format!("##$NS= {ns_val}\n"));
+    }
 
     let acqus_text = format!(
         "##TITLE= {}\n\
@@ -1904,6 +2034,7 @@ pub fn imported_spectrum_to_bruker_compat(
          ##$SOLVENT= <{}>\n\
          ##$PULPROG= <{}>\n\
          ##$TE= {:.2}\n\
+         {}\
          ##END=\n",
         spec.title.replace(['\r', '\n'], " "),
         td_real.max(2),
@@ -1917,6 +2048,7 @@ pub fn imported_spectrum_to_bruker_compat(
         solvent,
         pulprog,
         te_kelvin.unwrap_or(298.15),
+        extra_params,
     );
     let acqus_raw = ParamSet::parse(&acqus_text);
     let acqus = AcquisitionParams {
@@ -1942,7 +2074,7 @@ pub fn imported_spectrum_to_bruker_compat(
     };
 
     let acqus_sha256 = sha256_hex(acqus_text.as_bytes());
-    let bruker = if use_processed_only {
+    let mut bruker = if use_processed_only {
         let real = processed_real_opt.unwrap_or_else(|| spec.intensities.clone());
         let n = real.len();
         let procs = ProcessingParams {
@@ -2023,6 +2155,8 @@ pub fn imported_spectrum_to_bruker_compat(
             },
         )
     };
+    bruker.acq_params.d1_s = meta_d1_s;
+    bruker.acq_params.aq_s = resolved_aq_s;
 
     Ok((bruker, use_processed_only))
 }

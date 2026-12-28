@@ -961,321 +961,460 @@ pub fn attach_mzml_summary_to_engine(engine: &mut EngineCore, summary: &MzmlSumm
     engine.active_extra_spectrum_id = Some(id);
 }
 
+fn load_bruker_2d_into_session(
+    b2d: Bruker2D,
+    source_path: PathBuf,
+    title_override: Option<String>,
+    skip_auto_pick: bool,
+    v05: &V05SessionState,
+    started: Instant,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let f2_sf = if b2d.acqus.bf1 > 0.0 {
+        b2d.acqus.bf1
+    } else {
+        b2d.acqus.sfo1
+    };
+    let f1_sf = if b2d.acqu2s.bf1 > 0.0 {
+        b2d.acqu2s.bf1
+    } else {
+        b2d.acqu2s.sfo1
+    };
+    let f2_nuc = {
+        let n = normalize_nucleus(&b2d.acqus.nuc1);
+        if n.is_empty() { "1H".to_owned() } else { n }
+    };
+    let f1_nuc = {
+        let n = normalize_nucleus(&b2d.acqu2s.nuc1);
+        if n.is_empty() {
+            if b2d.experiment_type.is_homonuclear() {
+                f2_nuc.clone()
+            } else {
+                "13C".to_owned()
+            }
+        } else {
+            n
+        }
+    };
+    let solvent = {
+        let s = b2d.acqus.solvent.trim().trim_matches(['<', '>']);
+        (!s.is_empty()).then(|| s.to_owned())
+    };
+    let pulprog = b2d.acqus.pulprog.trim().trim_matches(['<', '>']).to_owned();
+    let (raw, recipe) = if b2d.ser.is_some() {
+        let (mut raw_mat, mut rec) = RawMatrix2D::from_bruker2d(&b2d)
+            .map_err(|e| format!("Bruker 2D raw matrix build failed: {e}"))?;
+        let f2_carrier_ppm = {
+            let c = b2d.acqus.carrier_ppm();
+            if c.is_finite() { c } else { b2d.acqus.o1p }
+        };
+        let f1_carrier_ppm = if b2d.acqu2s.sfo1.is_finite()
+            && b2d.acqu2s.sfo1 > 0.0
+            && b2d.acqu2s.bf1.is_finite()
+            && b2d.acqu2s.bf1 > 0.0
+            && f1_sf.is_finite()
+            && f1_sf > 0.0
+        {
+            ((b2d.acqu2s.sfo1 - b2d.acqu2s.bf1) * 1e6) / f1_sf
+        } else {
+            b2d.acqu2s.o1 / f1_sf
+        };
+        raw_mat.f2 = AxisParams2D::new(b2d.acqus.sw_hz, f2_sf, f2_carrier_ppm);
+        raw_mat.f1 = AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm);
+        if let Some(row0) = b2d.ser.as_ref().and_then(|ser| ser.row(0)) {
+            let effective_grpdly = analyze_digital_filter(&b2d.acqus, row0).effective_grpdly;
+            if effective_grpdly.is_finite() {
+                rec.group_delay_f2 = effective_grpdly;
+                if b2d.procs.is_none() {
+                    rec.f2_ph0_deg = if effective_grpdly > 0.0 {
+                        wrap_deg_half_open(-180.0 * effective_grpdly)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        if b2d.experiment_type == Experiment2DType::HMBC {
+            rec.magnitude_mode = true;
+        }
+        (Some(raw_mat), rec)
+    } else {
+        let quad = bruker_fn_mode_to_quad(b2d.fn_mode);
+        let effective_grpdly = resolve_group_delay(&b2d.acqus).0;
+        let f2_ph0_deg = if effective_grpdly.is_finite() && effective_grpdly > 0.0 {
+            wrap_deg_half_open(-180.0 * effective_grpdly)
+        } else {
+            0.0
+        };
+        let rec = DspRecipe2D {
+            magnitude_mode: matches!(quad, QuadMode2D::MagnitudeQF)
+                || b2d.experiment_type == Experiment2DType::HMBC,
+            group_delay_f2: effective_grpdly,
+            f2_ph0_deg,
+            fn_type: b2d.fn_type,
+            nus_schedule: b2d.nus_schedule.clone(),
+            in0_s: b2d.in0_s,
+            initial_delay_half_dwell: b2d.initial_delay_half_dwell,
+            ..DspRecipe2D::default()
+        };
+        (None, rec)
+    };
+
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let processed: Arc<Processed2D> = if let Some(mat) = b2d.processed {
+        Arc::new(processed_2d_from_matrix(mat)?)
+    } else if let Some(ref raw_mat) = raw {
+        guard
+            .pipeline_2d
+            .process(raw_mat, &recipe)
+            .map_err(|e| format!("2D Bruker processing failed: {e}"))?
+    } else {
+        return Err("Bruker 2D dataset contains neither ser nor 2rr data".to_owned());
+    };
+    let pyramid = Arc::new(
+        TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
+            .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+    );
+    let exp_label = experiment_2d_type_label(b2d.experiment_type).to_owned();
+    let cross_peaks = if skip_auto_pick {
+        Vec::new()
+    } else {
+        pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc)
+    };
+    let title = title_override
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Bruker 2D")
+                .to_owned()
+        });
+    let session = Loaded2DSession {
+        dataset_id: format!("nmr2d_{}", Uuid::now_v7().simple()),
+        source_path,
+        format: "bruker_2d".to_owned(),
+        title,
+        experiment_type: exp_label,
+        pulprog,
+        f2_nucleus: f2_nuc,
+        f1_nucleus: f1_nuc,
+        f2_freq_mhz: f2_sf,
+        f1_freq_mhz: f1_sf,
+        solvent,
+        raw,
+        recipe,
+        processed,
+        pyramid,
+        cross_peaks,
+        warnings: b2d.warnings,
+    };
+    let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
+    guard.active_2d = Some(session);
+    Ok(summary)
+}
+
+fn load_varian_2d_into_session(
+    v2d: Varian2D,
+    source_path: PathBuf,
+    title_override: Option<String>,
+    skip_auto_pick: bool,
+    v05: &V05SessionState,
+    started: Instant,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let partial_warning = v2d.is_partial().then(|| {
+        format!(
+            "partial Varian 2D acquisition: {}/{} rows acquired",
+            v2d.acquired_rows, v2d.rows_f1
+        )
+    });
+    let (rows, cols, data, quad, f2_reversed) = match v2d.quadrature {
+        VarianQuadrature::States | VarianQuadrature::EchoAntiecho => {
+            let st = v2d
+                .to_states()
+                .map_err(|e| format!("Varian 2D hypercomplex recombination failed: {e}"))?;
+            (st.rows_f1, st.cols_f2, st.data, QuadMode2D::States, false)
+        }
+        VarianQuadrature::Tppi => (
+            v2d.rows_f1,
+            v2d.cols_f2,
+            v2d.bruker_sign_data(),
+            QuadMode2D::Tppi,
+            false,
+        ),
+        VarianQuadrature::SinglePhase | VarianQuadrature::Other => {
+            // Pass unconjugated `v2d.data` and reverse F2 via `f2.reversed = true` so
+            // complex F1 `t1` modulation is not inverted by time-domain conjugation.
+            (
+                v2d.rows_f1,
+                v2d.cols_f2,
+                v2d.data,
+                QuadMode2D::MagnitudeQF,
+                true,
+            )
+        }
+    };
+    let f2_nuc = {
+        let n = normalize_nucleus(&v2d.f2.nucleus);
+        if n.is_empty() { "1H".to_owned() } else { n }
+    };
+    let f1_nuc = {
+        let n = normalize_nucleus(&v2d.f1.nucleus);
+        if n.is_empty() { "13C".to_owned() } else { n }
+    };
+    let pulprog = v2d.params.seqfil.trim().to_owned();
+    let exp_type = classify_experiment_2d(&v2d.params.seqfil, &f2_nuc, &f1_nuc);
+    let exp_label = experiment_2d_type_label(exp_type).to_owned();
+    let mut f2_axis = AxisParams2D::new(v2d.f2.sw_hz, v2d.f2.ref_mhz, v2d.f2.carrier_ppm());
+    f2_axis.reversed = f2_reversed;
+    let raw = RawMatrix2D {
+        rows,
+        cols,
+        data,
+        quad_f1: quad,
+        f2: f2_axis,
+        f1: AxisParams2D::new(v2d.f1.sw_hz, v2d.f1.ref_mhz, v2d.f1.carrier_ppm()),
+        pulprog: pulprog.clone(),
+    };
+    let recipe = DspRecipe2D {
+        magnitude_mode: matches!(quad, QuadMode2D::MagnitudeQF)
+            || exp_type == Experiment2DType::HMBC,
+        ..DspRecipe2D::default()
+    };
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let processed = guard
+        .pipeline_2d
+        .process(&raw, &recipe)
+        .map_err(|e| format!("2D Varian processing failed: {e}"))?;
+    let pyramid = Arc::new(
+        TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
+            .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+    );
+    let cross_peaks = if skip_auto_pick {
+        Vec::new()
+    } else {
+        pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc)
+    };
+    let title = title_override
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Varian 2D")
+                .to_owned()
+        });
+    let session = Loaded2DSession {
+        dataset_id: format!("nmr2d_{}", Uuid::now_v7().simple()),
+        source_path,
+        format: "varian_2d".to_owned(),
+        title,
+        experiment_type: exp_label,
+        pulprog,
+        f2_nucleus: f2_nuc,
+        f1_nucleus: f1_nuc,
+        f2_freq_mhz: v2d.f2.ref_mhz,
+        f1_freq_mhz: v2d.f1.ref_mhz,
+        solvent: v2d.params.solvent.clone(),
+        raw: Some(raw),
+        recipe,
+        processed,
+        pyramid,
+        cross_peaks,
+        warnings: partial_warning.into_iter().collect(),
+    };
+    let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
+    guard.active_2d = Some(session);
+    Ok(summary)
+}
+
+fn load_nmrpipe_2d_into_session(
+    pipe: NmrPipe2D,
+    source_path: PathBuf,
+    title_override: Option<String>,
+    skip_auto_pick: bool,
+    v05: &V05SessionState,
+    started: Instant,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let f2_nuc = {
+        let n = normalize_nucleus(&pipe.header.f2.label);
+        if n.is_empty() { "1H".to_owned() } else { n }
+    };
+    let f1_nuc = {
+        let n = normalize_nucleus(&pipe.header.f1.label);
+        if n.is_empty() { "13C".to_owned() } else { n }
+    };
+    let exp_label = if f2_nuc.eq_ignore_ascii_case(&f1_nuc) {
+        "COSY".to_owned()
+    } else {
+        "HSQC".to_owned()
+    };
+    let processed = Arc::new(processed_2d_from_matrix(pipe.matrix)?);
+    let pyramid = Arc::new(
+        TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
+            .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+    );
+    let cross_peaks = if skip_auto_pick {
+        Vec::new()
+    } else {
+        pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc)
+    };
+    let title = title_override
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            source_path
+                .file_stem()
+                .or_else(|| source_path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("NMRPipe 2D")
+                .to_owned()
+        });
+    let session = Loaded2DSession {
+        dataset_id: format!("nmr2d_{}", Uuid::now_v7().simple()),
+        source_path,
+        format: "nmrpipe_2d".to_owned(),
+        title,
+        experiment_type: exp_label,
+        pulprog: String::new(),
+        f2_nucleus: f2_nuc,
+        f1_nucleus: f1_nuc,
+        f2_freq_mhz: pipe.header.f2.obs_mhz,
+        f1_freq_mhz: pipe.header.f1.obs_mhz,
+        solvent: None,
+        raw: None,
+        recipe: DspRecipe2D::default(),
+        processed,
+        pyramid,
+        cross_peaks,
+        warnings: Vec::new(),
+    };
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
+    guard.active_2d = Some(session);
+    Ok(summary)
+}
+
 pub fn nmr_load_2d_spectrum_impl(
     raw_path: &str,
+    v05: &V05SessionState,
+) -> Result<Spectrum2DSummaryDto, String> {
+    nmr_load_2d_spectrum_with_options_impl(raw_path, false, v05)
+}
+
+pub fn nmr_load_2d_spectrum_with_options_impl(
+    raw_path: &str,
+    skip_auto_pick: bool,
     v05: &V05SessionState,
 ) -> Result<Spectrum2DSummaryDto, String> {
     let started = Instant::now();
     let path = validate_existing_input_path(raw_path)?;
 
+    // 0. ZIP archive containing Bruker 2D, Varian 2D, or NMRPipe 2D dataset (Issue #19).
+    if path_is_file(&path)
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        let imported = crate::multi_spectra_import::load_multi_vendor_2d(&path)?;
+        return match imported {
+            crate::multi_spectra_import::ImportedSpectrum2D::Bruker { title, dataset, .. } => {
+                load_bruker_2d_into_session(
+                    *dataset,
+                    path,
+                    Some(title),
+                    skip_auto_pick,
+                    v05,
+                    started,
+                )
+            }
+            crate::multi_spectra_import::ImportedSpectrum2D::Varian { title, dataset, .. } => {
+                load_varian_2d_into_session(
+                    *dataset,
+                    path,
+                    Some(title),
+                    skip_auto_pick,
+                    v05,
+                    started,
+                )
+            }
+            crate::multi_spectra_import::ImportedSpectrum2D::NmrPipe { title, dataset, .. } => {
+                load_nmrpipe_2d_into_session(
+                    *dataset,
+                    path,
+                    Some(title),
+                    skip_auto_pick,
+                    v05,
+                    started,
+                )
+            }
+        };
+    }
+
     // 1. Auto-detect Bruker 2D directory (or a file inside one).
     if let Some(bruker_dir) = find_bruker_2d_dir(&path) {
         let b2d = Bruker2D::read(&bruker_dir)
             .map_err(|e| format!("Bruker 2D read failed ({}): {e}", bruker_dir.display()))?;
-        let f2_sf = if b2d.acqus.bf1 > 0.0 {
-            b2d.acqus.bf1
-        } else {
-            b2d.acqus.sfo1
-        };
-        let f1_sf = if b2d.acqu2s.bf1 > 0.0 {
-            b2d.acqu2s.bf1
-        } else {
-            b2d.acqu2s.sfo1
-        };
-        let f2_nuc = {
-            let n = normalize_nucleus(&b2d.acqus.nuc1);
-            if n.is_empty() { "1H".to_owned() } else { n }
-        };
-        let f1_nuc = {
-            let n = normalize_nucleus(&b2d.acqu2s.nuc1);
-            if n.is_empty() {
-                if b2d.experiment_type.is_homonuclear() {
-                    f2_nuc.clone()
-                } else {
-                    "13C".to_owned()
-                }
-            } else {
-                n
-            }
-        };
-        let solvent = {
-            let s = b2d.acqus.solvent.trim().trim_matches(['<', '>']);
-            (!s.is_empty()).then(|| s.to_owned())
-        };
-        let pulprog = b2d.acqus.pulprog.trim().trim_matches(['<', '>']).to_owned();
-        let (raw, recipe) = if b2d.ser.is_some() {
-            let (mut raw_mat, mut rec) = RawMatrix2D::from_bruker2d(&b2d)
-                .map_err(|e| format!("Bruker 2D raw matrix build failed: {e}"))?;
-            let f2_carrier_ppm = {
-                let c = b2d.acqus.carrier_ppm();
-                if c.is_finite() { c } else { b2d.acqus.o1p }
-            };
-            let f1_carrier_ppm = if b2d.acqu2s.sfo1.is_finite()
-                && b2d.acqu2s.sfo1 > 0.0
-                && b2d.acqu2s.bf1.is_finite()
-                && b2d.acqu2s.bf1 > 0.0
-                && f1_sf.is_finite()
-                && f1_sf > 0.0
-            {
-                ((b2d.acqu2s.sfo1 - b2d.acqu2s.bf1) * 1e6) / f1_sf
-            } else {
-                b2d.acqu2s.o1 / f1_sf
-            };
-            raw_mat.f2 = AxisParams2D::new(b2d.acqus.sw_hz, f2_sf, f2_carrier_ppm);
-            raw_mat.f1 = AxisParams2D::new(b2d.acqu2s.sw_hz, f1_sf, f1_carrier_ppm);
-            if let Some(row0) = b2d.ser.as_ref().and_then(|ser| ser.row(0)) {
-                let effective_grpdly = analyze_digital_filter(&b2d.acqus, row0).effective_grpdly;
-                if effective_grpdly.is_finite() {
-                    rec.group_delay_f2 = effective_grpdly;
-                    if b2d.procs.is_none() {
-                        rec.f2_ph0_deg = if effective_grpdly > 0.0 {
-                            wrap_deg_half_open(-180.0 * effective_grpdly)
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-            }
-            if b2d.experiment_type == Experiment2DType::HMBC {
-                rec.magnitude_mode = true;
-            }
-            (Some(raw_mat), rec)
-        } else {
-            let quad = bruker_fn_mode_to_quad(b2d.fn_mode);
-            let effective_grpdly = resolve_group_delay(&b2d.acqus).0;
-            let f2_ph0_deg = if effective_grpdly.is_finite() && effective_grpdly > 0.0 {
-                wrap_deg_half_open(-180.0 * effective_grpdly)
-            } else {
-                0.0
-            };
-            let rec = DspRecipe2D {
-                magnitude_mode: matches!(quad, QuadMode2D::MagnitudeQF)
-                    || b2d.experiment_type == Experiment2DType::HMBC,
-                group_delay_f2: effective_grpdly,
-                f2_ph0_deg,
-                fn_type: b2d.fn_type,
-                nus_schedule: b2d.nus_schedule.clone(),
-                in0_s: b2d.in0_s,
-                initial_delay_half_dwell: b2d.initial_delay_half_dwell,
-                ..DspRecipe2D::default()
-            };
-            (None, rec)
-        };
-
-        let mut guard = v05
-            .inner
-            .lock()
-            .map_err(|_| "v05 session lock poisoned".to_owned())?;
-        let processed: Arc<Processed2D> = if let Some(mat) = b2d.processed {
-            Arc::new(processed_2d_from_matrix(mat)?)
-        } else if let Some(ref raw_mat) = raw {
-            guard
-                .pipeline_2d
-                .process(raw_mat, &recipe)
-                .map_err(|e| format!("2D Bruker processing failed: {e}"))?
-        } else {
-            return Err("Bruker 2D dataset contains neither ser nor 2rr data".to_owned());
-        };
-        let pyramid = Arc::new(
-            TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
-                .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+        return load_bruker_2d_into_session(
+            b2d,
+            bruker_dir,
+            None,
+            skip_auto_pick,
+            v05,
+            started,
         );
-        let exp_label = experiment_2d_type_label(b2d.experiment_type).to_owned();
-        let cross_peaks = pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc);
-        let title = bruker_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Bruker 2D")
-            .to_owned();
-        let session = Loaded2DSession {
-            dataset_id: format!("nmr2d_{}", Uuid::now_v7().simple()),
-            source_path: bruker_dir,
-            format: "bruker_2d".to_owned(),
-            title,
-            experiment_type: exp_label,
-            pulprog,
-            f2_nucleus: f2_nuc,
-            f1_nucleus: f1_nuc,
-            f2_freq_mhz: f2_sf,
-            f1_freq_mhz: f1_sf,
-            solvent,
-            raw,
-            recipe,
-            processed,
-            pyramid,
-            cross_peaks,
-            warnings: b2d.warnings,
-        };
-        let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
-        guard.active_2d = Some(session);
-        return Ok(summary);
     }
 
     // 2. Auto-detect Varian / Agilent 2D directory.
     if let Some(varian_dir) = find_varian_dir_for_2d(&path) {
         let v2d = Varian2D::read(&varian_dir)
             .map_err(|e| format!("Varian 2D read failed ({}): {e}", varian_dir.display()))?;
-        let partial_warning = v2d.is_partial().then(|| {
-            format!(
-                "partial Varian 2D acquisition: {}/{} rows acquired",
-                v2d.acquired_rows, v2d.rows_f1
-            )
-        });
-        let (rows, cols, data, quad, f2_reversed) = match v2d.quadrature {
-            VarianQuadrature::States | VarianQuadrature::EchoAntiecho => {
-                let st = v2d
-                    .to_states()
-                    .map_err(|e| format!("Varian 2D hypercomplex recombination failed: {e}"))?;
-                (st.rows_f1, st.cols_f2, st.data, QuadMode2D::States, false)
-            }
-            VarianQuadrature::Tppi => (
-                v2d.rows_f1,
-                v2d.cols_f2,
-                v2d.bruker_sign_data(),
-                QuadMode2D::Tppi,
-                false,
-            ),
-            VarianQuadrature::SinglePhase | VarianQuadrature::Other => {
-                // Pass unconjugated `v2d.data` and reverse F2 via `f2.reversed = true` so
-                // complex F1 `t1` modulation is not inverted by time-domain conjugation.
-                (
-                    v2d.rows_f1,
-                    v2d.cols_f2,
-                    v2d.data,
-                    QuadMode2D::MagnitudeQF,
-                    true,
-                )
-            }
-        };
-        let f2_nuc = {
-            let n = normalize_nucleus(&v2d.f2.nucleus);
-            if n.is_empty() { "1H".to_owned() } else { n }
-        };
-        let f1_nuc = {
-            let n = normalize_nucleus(&v2d.f1.nucleus);
-            if n.is_empty() { "13C".to_owned() } else { n }
-        };
-        let pulprog = v2d.params.seqfil.trim().to_owned();
-        let exp_type = classify_experiment_2d(&v2d.params.seqfil, &f2_nuc, &f1_nuc);
-        let exp_label = experiment_2d_type_label(exp_type).to_owned();
-        let mut f2_axis = AxisParams2D::new(v2d.f2.sw_hz, v2d.f2.ref_mhz, v2d.f2.carrier_ppm());
-        f2_axis.reversed = f2_reversed;
-        let raw = RawMatrix2D {
-            rows,
-            cols,
-            data,
-            quad_f1: quad,
-            f2: f2_axis,
-            f1: AxisParams2D::new(v2d.f1.sw_hz, v2d.f1.ref_mhz, v2d.f1.carrier_ppm()),
-            pulprog: pulprog.clone(),
-        };
-        let recipe = DspRecipe2D {
-            magnitude_mode: matches!(quad, QuadMode2D::MagnitudeQF)
-                || exp_type == Experiment2DType::HMBC,
-            ..DspRecipe2D::default()
-        };
-        let mut guard = v05
-            .inner
-            .lock()
-            .map_err(|_| "v05 session lock poisoned".to_owned())?;
-        let processed = guard
-            .pipeline_2d
-            .process(&raw, &recipe)
-            .map_err(|e| format!("2D Varian processing failed: {e}"))?;
-        let pyramid = Arc::new(
-            TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
-                .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+        return load_varian_2d_into_session(
+            v2d,
+            varian_dir,
+            None,
+            skip_auto_pick,
+            v05,
+            started,
         );
-        let cross_peaks = pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc);
-        let title = varian_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Varian 2D")
-            .to_owned();
-        let session = Loaded2DSession {
-            dataset_id: format!("nmr2d_{}", Uuid::now_v7().simple()),
-            source_path: varian_dir,
-            format: "varian_2d".to_owned(),
-            title,
-            experiment_type: exp_label,
-            pulprog,
-            f2_nucleus: f2_nuc,
-            f1_nucleus: f1_nuc,
-            f2_freq_mhz: v2d.f2.ref_mhz,
-            f1_freq_mhz: v2d.f1.ref_mhz,
-            solvent: v2d.params.solvent.clone(),
-            raw: Some(raw),
-            recipe,
-            processed,
-            pyramid,
-            cross_peaks,
-            warnings: partial_warning.into_iter().collect(),
-        };
-        let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
-        guard.active_2d = Some(session);
-        return Ok(summary);
     }
 
     // 3. Auto-detect NMRPipe 2D file (`.ft2`, `.ft1`, `.fid`, etc.).
     if path_is_file(&path) {
         let pipe = NmrPipe2D::read(&path)
             .map_err(|e| format!("NMRPipe 2D read failed ({}): {e}", path.display()))?;
-        let f2_nuc = {
-            let n = normalize_nucleus(&pipe.header.f2.label);
-            if n.is_empty() { "1H".to_owned() } else { n }
-        };
-        let f1_nuc = {
-            let n = normalize_nucleus(&pipe.header.f1.label);
-            if n.is_empty() { "13C".to_owned() } else { n }
-        };
-        let exp_label = if f2_nuc.eq_ignore_ascii_case(&f1_nuc) {
-            "COSY".to_owned()
-        } else {
-            "HSQC".to_owned()
-        };
-        let processed = Arc::new(processed_2d_from_matrix(pipe.matrix)?);
-        let pyramid = Arc::new(
-            TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
-                .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
-        );
-        let cross_peaks = pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc);
-        let title = path
-            .file_stem()
-            .or_else(|| path.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("NMRPipe 2D")
-            .to_owned();
-        let session = Loaded2DSession {
-            dataset_id: format!("nmr2d_{}", Uuid::now_v7().simple()),
-            source_path: path,
-            format: "nmrpipe_2d".to_owned(),
-            title,
-            experiment_type: exp_label,
-            pulprog: String::new(),
-            f2_nucleus: f2_nuc,
-            f1_nucleus: f1_nuc,
-            f2_freq_mhz: pipe.header.f2.obs_mhz,
-            f1_freq_mhz: pipe.header.f1.obs_mhz,
-            solvent: None,
-            raw: None,
-            recipe: DspRecipe2D::default(),
-            processed,
-            pyramid,
-            cross_peaks,
-            warnings: Vec::new(),
-        };
-        let mut guard = v05
-            .inner
-            .lock()
-            .map_err(|_| "v05 session lock poisoned".to_owned())?;
-        let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
-        guard.active_2d = Some(session);
-        return Ok(summary);
+        return load_nmrpipe_2d_into_session(pipe, path, None, skip_auto_pick, v05, started);
     }
 
     Err(format!(
         "could not detect a Bruker 2D dir, Varian 2D dir, or NMRPipe 2D file at `{}`",
         path.display()
+    ))
+}
+
+/// Clears all cross-peak markers on the active 2D NMR session and returns the updated summary.
+pub fn nmr_clear_2d_peaks_impl(v05: &V05SessionState) -> Result<Spectrum2DSummaryDto, String> {
+    let started = Instant::now();
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let session = guard
+        .active_2d
+        .as_mut()
+        .ok_or_else(|| "no 2D NMR spectrum loaded".to_owned())?;
+    session.cross_peaks.clear();
+    Ok(build_2d_summary(
+        session,
+        started.elapsed().as_secs_f64() * 1000.0,
     ))
 }
 
@@ -9602,6 +9741,132 @@ mod tests {
             sdf_contents.matches("$$$$").count(),
             2,
             "companion NMReData SDF must export ALL selected study compounds"
+        );
+    }
+
+    #[test]
+    fn issue19_and_21_bruker_2d_zip_import_skip_auto_pick_and_clear_peaks() {
+        use std::io::Write as _;
+
+        let tmp = TempDir::new("issue19_2d_zip");
+        let td_f2 = 64usize;
+        let td_f1 = 16usize;
+        let sw_f2 = 5000.0_f64;
+        let sf_f2 = 500.0_f64;
+        let sw_f1 = 20000.0_f64;
+        let sf_f1 = 125.0_f64;
+
+        let acqus = format!(
+            "##TITLE= Bruker 2D ZIP Test\n\
+             ##$TD= {td_f2}\n\
+             ##$DTYPA= 2\n\
+             ##$BYTORDA= 0\n\
+             ##$NC= 0\n\
+             ##$SW= {:.6}\n\
+             ##$SW_h= {sw_f2}\n\
+             ##$SFO1= {sf_f2}\n\
+             ##$BF1= {sf_f2}\n\
+             ##$O1= {:.6}\n\
+             ##$DIGMOD= 0\n\
+             ##$DSPFVS= 0\n\
+             ##$DECIM= 0\n\
+             ##$AQ_mod= 3\n\
+             ##$NUC1= <1H>\n\
+             ##$SOLVENT= <CDCl3>\n\
+             ##$PULPROG= <hsqcetgpsisp2.2>\n\
+             ##$FCOR= 0.5\n\
+             ##END=\n",
+            sw_f2 / sf_f2,
+            5.0 * sf_f2
+        );
+        let acqu2s = format!(
+            "##TITLE= Bruker 2D F1\n\
+             ##$TD= {td_f1}\n\
+             ##$SW= {:.6}\n\
+             ##$SW_h= {sw_f1}\n\
+             ##$SFO1= {sf_f1}\n\
+             ##$BF1= {sf_f1}\n\
+             ##$O1= {:.6}\n\
+             ##$FnMODE= 6\n\
+             ##$NUC1= <13C>\n\
+             ##$FCOR= 0.5\n\
+             ##END=\n",
+            sw_f1 / sf_f1,
+            80.0 * sf_f1
+        );
+
+        let mut ser_bytes = Vec::with_capacity(td_f1 * 1024);
+        let f2_hz = (7.0 - 5.0) * sf_f2;
+        let f1_hz = (120.0 - 80.0) * sf_f1;
+        for row in 0..td_f1 {
+            let inc = row / 2;
+            let is_sin = row % 2 == 1;
+            let t1 = inc as f64 / sw_f1;
+            let env1 = (-std::f64::consts::PI * 20.0 * t1).exp();
+            let mod1 = if is_sin {
+                (2.0 * std::f64::consts::PI * f1_hz * t1).sin()
+            } else {
+                (2.0 * std::f64::consts::PI * f1_hz * t1).cos()
+            };
+            let mut row_buf = Vec::with_capacity(1024);
+            for k in 0..(td_f2 / 2) {
+                let t2 = k as f64 / sw_f2;
+                let amp = 1000.0 * env1 * mod1 * (-std::f64::consts::PI * 10.0 * t2).exp();
+                let phase = 2.0 * std::f64::consts::PI * f2_hz * t2;
+                let re = amp * phase.cos();
+                let im = amp * phase.sin();
+                row_buf.extend_from_slice(&re.to_le_bytes());
+                row_buf.extend_from_slice(&im.to_le_bytes());
+            }
+            row_buf.resize(1024, 0u8);
+            ser_bytes.extend_from_slice(&row_buf);
+        }
+
+        // Write a .zip archive wrapping `sample_hsqc/10/{acqus,acqu2s,ser}`.
+        let zip_path = tmp.path().join("bruker_hsqc_2d.ZIP");
+        {
+            let file = fs::File::create(&zip_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("sample_hsqc/10/acqus", opts).unwrap();
+            zip.write_all(acqus.as_bytes()).unwrap();
+            zip.start_file("sample_hsqc/10/acqu2s", opts).unwrap();
+            zip.write_all(acqu2s.as_bytes()).unwrap();
+            zip.start_file("sample_hsqc/10/ser", opts).unwrap();
+            zip.write_all(&ser_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let v05 = V05SessionState::new();
+        let loaded = nmr_load_2d_spectrum_impl(zip_path.to_str().unwrap(), &v05)
+            .expect("load Bruker 2D from .zip archive");
+        assert_eq!(loaded.vendor, "bruker_2d");
+        assert!(loaded.has_raw_fid);
+        assert_eq!(loaded.experiment, "HSQC");
+        assert_eq!(loaded.pulprog, "hsqcetgpsisp2.2");
+        assert_eq!(loaded.f2_nucleus, "1H");
+        assert_eq!(loaded.f1_nucleus, "13C");
+        assert_eq!(loaded.recipe.fcor_f1, Some(0.5));
+        assert!(
+            !loaded.cross_peaks.is_empty(),
+            "default load should auto-pick cross peaks"
+        );
+
+        // Issue #21: clear cross-peaks on active 2D session.
+        let cleared = nmr_clear_2d_peaks_impl(&v05).expect("clear 2D peaks");
+        assert!(
+            cleared.cross_peaks.is_empty(),
+            "nmr_clear_2d_peaks_impl must empty cross_peaks"
+        );
+
+        // Issue #21: loading with skip_auto_pick = true leaves peaks empty on initial load.
+        let loaded_no_pick =
+            nmr_load_2d_spectrum_with_options_impl(zip_path.to_str().unwrap(), true, &v05)
+                .expect("load Bruker 2D zip with skip_auto_pick=true");
+        assert!(
+            loaded_no_pick.cross_peaks.is_empty(),
+            "skip_auto_pick=true must leave cross_peaks empty"
         );
     }
 }

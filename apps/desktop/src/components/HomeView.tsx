@@ -41,8 +41,10 @@ export interface HomeViewProps {
   readonly onOpenStudyOrStructure: () => void;
   readonly onOpenQuickInsert: () => void;
   readonly onStartSpectraMode: () => void;
+  readonly onStartSpectraOnly?: () => void;
   readonly onOpenSpectrumDialog: () => void;
   readonly onOpenBatchNmr: () => void;
+  readonly onOpenKineticsSeries?: () => void;
   readonly onOpenMzml: () => void;
   readonly onOpenLookupReactions: () => void;
   readonly onOpenLookupCompound: () => void;
@@ -74,8 +76,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenStudyOrStructure,
   onOpenQuickInsert,
   onStartSpectraMode,
+  onStartSpectraOnly,
   onOpenSpectrumDialog,
   onOpenBatchNmr,
+  onOpenKineticsSeries,
   onOpenMzml,
   onOpenLookupReactions,
   onOpenLookupCompound,
@@ -393,6 +397,26 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     <button type="button" className="bs-home-chip is-primary" onClick={onOpenSpectrumDialog}>
                       Open Spectrum
                     </button>
+                    {onStartSpectraOnly && (
+                      <button
+                        type="button"
+                        className="bs-home-chip"
+                        onClick={onStartSpectraOnly}
+                        title="Full-width 1D/2D NMR workspace with no structure panel required"
+                      >
+                        Spectra-Only
+                      </button>
+                    )}
+                    {onOpenKineticsSeries && (
+                      <button
+                        type="button"
+                        className="bs-home-chip"
+                        onClick={onOpenKineticsSeries}
+                        title="Stack 1D timepoint series and fit reaction kinetics"
+                      >
+                        Series &amp; Kinetics…
+                      </button>
+                    )}
                     <button type="button" className="bs-home-chip" onClick={onOpenBatchNmr}>
                       Batch Folder
                     </button>

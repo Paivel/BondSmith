@@ -121,6 +121,12 @@ export interface Spectra2DCanvasProps {
   readonly selectedPeakId?: string | null;
   /** Peaks lit up from elsewhere, for example by hovering an atom on the structure canvas. */
   readonly highlightedPeakIds?: ReadonlySet<string>;
+  /** Controls visibility of 2D cross-peak markers (default `true`). */
+  readonly showPeakMarkers?: boolean;
+  /** Fires when the user toggles 2D cross-peak marker visibility (`⇧M`). */
+  readonly onTogglePeakMarkers?: () => void;
+  /** Fires when the user requests clearing all 2D cross-peak markers. */
+  readonly onClearAllPeakMarkers?: () => void;
   /** Applied once per new object. This is a command, so do not echo `onViewChange` into it. */
   readonly requestedView?: Spectra2DView | null;
   /** Hides the badges and the toolbar and stops publishing to the status bar (split views). */
@@ -169,6 +175,8 @@ export const CONTOUR_THRESHOLD_STEP = 1.25;
 const THRESHOLD_STEP = CONTOUR_THRESHOLD_STEP;
 const THRESHOLD_MIN = 1 / 64;
 const THRESHOLD_MAX = 4096;
+const PROJ_GAIN_MIN = 0.25;
+const PROJ_GAIN_MAX = 50;
 /** Absorbs the f64 to f32 rounding of level values so the base level is never culled at 1.0. */
 const LEVEL_TOLERANCE = 1e-4;
 
@@ -317,6 +325,20 @@ function regionAt(x: number, y: number, l: PlotLayout): Region | null {
   return null;
 }
 
+function projectionTrackAt(x: number, y: number, l: PlotLayout): "f2" | "f1" | null {
+  if (x >= l.left && x <= l.right && y >= l.f2TrackTop && y <= l.f2TrackTop + F2_TRACK_H) {
+    return "f2";
+  }
+  if (x >= l.f1TrackLeft && x <= l.f1TrackLeft + F1_TRACK_W && y >= l.top && y <= l.bottom) {
+    return "f1";
+  }
+  return null;
+}
+
+function formatProjectionGain(gain: number): string {
+  return gain >= 10 ? gain.toFixed(0) : gain.toFixed(1);
+}
+
 function niceStep(span: number, targetTicks: number): number {
   const raw = span / Math.max(2, targetTicks);
   const mag = 10 ** Math.floor(Math.log10(raw));
@@ -431,6 +453,9 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     crossPeaks,
     selectedPeakId,
     highlightedPeakIds,
+    showPeakMarkers,
+    onTogglePeakMarkers,
+    onClearAllPeakMarkers,
     requestedView,
     compact = false,
     subtitle,
@@ -452,6 +477,19 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
   const [mode, setMode] = useState<PointerMode>("navigate");
   const modeRef = useRef<PointerMode>(mode);
   modeRef.current = mode;
+
+  const [localShowPeakMarkers, setLocalShowPeakMarkers] = useState<boolean>(true);
+  const effectiveShowPeakMarkers =
+    showPeakMarkers !== undefined ? showPeakMarkers : localShowPeakMarkers;
+  const showPeakMarkersRef = useRef<boolean>(effectiveShowPeakMarkers);
+  showPeakMarkersRef.current = effectiveShowPeakMarkers;
+
+  const [f2Gain, setF2Gain] = useState<number>(1.0);
+  const [f1Gain, setF1Gain] = useState<number>(1.0);
+  const f2GainRef = useRef<number>(1.0);
+  const f1GainRef = useRef<number>(1.0);
+  f2GainRef.current = f2Gain;
+  f1GainRef.current = f1Gain;
 
   // View state lives in refs: gestures must not go through React.
   const viewRef = useRef<Spectra2DView | null>(null);
@@ -659,6 +697,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
         Boolean(track.isSigned || isDeptLabel) || min < -0.05 * Math.max(1e-9, max);
 
       // `along` runs down the axis in pixels, `out` runs away from the plot.
+      const gain = isF2 ? f2GainRef.current : f1GainRef.current;
       const extent = (isF2 ? F2_TRACK_H : F1_TRACK_W) - 8;
       const zero = 4 + (-min / range) * extent;
       const zeroPx = isF2
@@ -668,7 +707,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       const traceTrackPath = (targetCtx: CanvasRenderingContext2D): void => {
         let started = false;
         const moveOrLine = (along: number, v: number): void => {
-          const out = zero + (v / range) * extent;
+          const out = zero + ((v * gain) / range) * extent;
           const px = isF2 ? along : layout.f1TrackLeft + F1_TRACK_W - out;
           const py = isF2 ? layout.f2TrackTop + F2_TRACK_H - out : along;
           if (!started) {
@@ -789,10 +828,26 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
         if (isF2) {
           ctx.fillText(displayLabel, layout.left + 4, layout.f2TrackTop + 2);
         } else {
+          ctx.save();
           ctx.translate(layout.f1TrackLeft + 2, layout.bottom - 4);
           ctx.rotate(-Math.PI / 2);
           ctx.fillText(displayLabel, 0, 0);
+          ctx.restore();
         }
+      }
+      if (Math.abs(gain - 1.0) >= 0.01) {
+        const badgeText = `${isF2 ? "F2" : "F1"} ×${formatProjectionGain(gain)}`;
+        ctx.font = `600 9px ${MONO}`;
+        const bw = Math.ceil(ctx.measureText(badgeText).width) + 8;
+        const bh = 14;
+        const bx = isF2 ? layout.right - bw - 3 : layout.f1TrackLeft + 2;
+        const by = isF2 ? layout.f2TrackTop + 2 : layout.top + 3;
+        ctx.fillStyle = pal.pillBg;
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.fillStyle = pal.pillText;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(badgeText, bx + 4, by + bh / 2 + 0.5);
       }
       ctx.restore();
     };
@@ -989,7 +1044,9 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
 
       if (!p.frame) message("Loading contours");
       else if (contourSegmentsDrawn === 0) message("No contours above the threshold");
-      drawPins(ctx, view, ink, colors, paper);
+      if (showPeakMarkersRef.current) {
+        drawPins(ctx, view, ink, colors, paper);
+      }
     };
 
     // -----------------------------------------------------------------------------------------
@@ -1024,21 +1081,23 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       const withUnit = (text: string, unit: string): string => (unit ? `${text} ${unit}` : text);
 
       let hovered: CrossPeak2DItem | null = null;
-      for (const peak of p.crossPeaks ?? []) {
-        const isHovered = peak.id === hoveredPeakId;
-        const isSelected = peak.id === p.selectedPeakId;
-        if (isHovered) hovered = peak;
-        if (!isHovered && !isSelected && !p.highlightedPeakIds?.has(peak.id)) continue;
-        const x = xOf(peak.f2Ppm, view, layout);
-        const y = yOf(peak.f1Ppm, view, layout);
-        if (regionAt(x, y, layout) !== "plot") continue;
-        ctx.beginPath();
-        ctx.arc(x, y, isSelected ? 8 : 7, 0, Math.PI * 2);
-        ctx.fillStyle = pal.selectionSoft;
-        ctx.fill();
-        ctx.strokeStyle = pal.selection;
-        ctx.lineWidth = isSelected ? 2.25 : 1.5;
-        ctx.stroke();
+      if (showPeakMarkersRef.current) {
+        for (const peak of p.crossPeaks ?? []) {
+          const isHovered = peak.id === hoveredPeakId;
+          const isSelected = peak.id === p.selectedPeakId;
+          if (isHovered) hovered = peak;
+          if (!isHovered && !isSelected && !p.highlightedPeakIds?.has(peak.id)) continue;
+          const x = xOf(peak.f2Ppm, view, layout);
+          const y = yOf(peak.f1Ppm, view, layout);
+          if (regionAt(x, y, layout) !== "plot") continue;
+          ctx.beginPath();
+          ctx.arc(x, y, isSelected ? 8 : 7, 0, Math.PI * 2);
+          ctx.fillStyle = pal.selectionSoft;
+          ctx.fill();
+          ctx.strokeStyle = pal.selection;
+          ctx.lineWidth = isSelected ? 2.25 : 1.5;
+          ctx.stroke();
+        }
       }
 
       if (drag?.kind === "box" && drag.moved) {
@@ -1299,6 +1358,7 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     };
 
     const findPeakAt = (x: number, y: number, radius: number): CrossPeak2DItem | null => {
+      if (!showPeakMarkersRef.current) return null;
       const view = viewRef.current;
       if (!view || regionAt(x, y, layout) !== "plot") return null;
       let best: CrossPeak2DItem | null = null;
@@ -1589,6 +1649,21 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
     const onDoubleClick = (e: MouseEvent): void => {
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+      const projTrack = projectionTrackAt(x, y, layout);
+      if (projTrack === "f2" && Math.abs(f2GainRef.current - 1.0) >= 0.01) {
+        f2GainRef.current = 1.0;
+        setF2Gain(1.0);
+        layer0Dirty = true;
+        scheduler.markDirty();
+        return;
+      }
+      if (projTrack === "f1" && Math.abs(f1GainRef.current - 1.0) >= 0.01) {
+        f1GainRef.current = 1.0;
+        setF1Gain(1.0);
+        layer0Dirty = true;
+        scheduler.markDirty();
+        return;
+      }
       if (modeRef.current === "pick" || !regionAt(x, y, layout) || findPeakAt(x, y, PIN_HIT_MOUSE_PX)) return;
       resetView();
     };
@@ -1598,6 +1673,31 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       const unit = e.deltaMode === 1 ? 18 : 1;
       let dx = e.deltaX * unit;
       let dy = e.deltaY * unit;
+      const wx = e.clientX - rect.left;
+      const wy = e.clientY - rect.top;
+      const projTrack = projectionTrackAt(wx, wy, layout);
+      if (projTrack !== null && !e.ctrlKey && !e.altKey && dy !== 0) {
+        // Scroll over docked F2/F1 1D projection track scales that projection's vertical intensity gain.
+        const factor = Math.exp(-dy * 0.003);
+        if (projTrack === "f2") {
+          const next = Math.max(PROJ_GAIN_MIN, Math.min(PROJ_GAIN_MAX, f2GainRef.current * factor));
+          if (Math.abs(next - f2GainRef.current) > 1e-4) {
+            f2GainRef.current = next;
+            setF2Gain(next);
+            layer0Dirty = true;
+            scheduler.markDirty();
+          }
+        } else {
+          const next = Math.max(PROJ_GAIN_MIN, Math.min(PROJ_GAIN_MAX, f1GainRef.current * factor));
+          if (Math.abs(next - f1GainRef.current) > 1e-4) {
+            f1GainRef.current = next;
+            setF1Gain(next);
+            layer0Dirty = true;
+            scheduler.markDirty();
+          }
+        }
+        return;
+      }
       if (e.ctrlKey || e.altKey) {
         // Trackpad pinch arrives as ctrl + wheel.
         zoomAt(Math.exp(-dy * (e.ctrlKey ? 0.012 : 0.003)), e.clientX - rect.left, e.clientY - rect.top);
@@ -1717,6 +1817,10 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
       fullRef.current = null;
       baseLevelRef.current = 0;
       multiplierRef.current = 1;
+      f2GainRef.current = 1.0;
+      f1GainRef.current = 1.0;
+      setF2Gain(1.0);
+      setF1Gain(1.0);
       controllerRef.current?.resetDataset();
     }
     const hostBounds = fullBounds ? normalizeBounds(fullBounds) : null;
@@ -1769,6 +1873,9 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
   }, [
     experiment,
     crossPeaks,
+    effectiveShowPeakMarkers,
+    f2Gain,
+    f1Gain,
     f2Projection,
     f1Projection,
     externalF2Track,
@@ -1836,6 +1943,32 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
               <span style={{ color: colors.negative }}>●</span> {legend.negative}
             </span>
           )}
+          {Math.abs(f2Gain - 1.0) >= 0.01 && (
+            <button
+              type="button"
+              className="spectra-pill-badge spectra-2d-gain-pill"
+              title="F2 projection gain (double-click F2 track or click to reset to ×1.0)"
+              onClick={() => {
+                f2GainRef.current = 1.0;
+                setF2Gain(1.0);
+              }}
+            >
+              F2 ×{formatProjectionGain(f2Gain)} ↺
+            </button>
+          )}
+          {Math.abs(f1Gain - 1.0) >= 0.01 && (
+            <button
+              type="button"
+              className="spectra-pill-badge spectra-2d-gain-pill"
+              title="F1 projection gain (double-click F1 track or click to reset to ×1.0)"
+              onClick={() => {
+                f1GainRef.current = 1.0;
+                setF1Gain(1.0);
+              }}
+            >
+              F1 ×{formatProjectionGain(f1Gain)} ↺
+            </button>
+          )}
         </div>
       )}
 
@@ -1898,6 +2031,32 @@ export const Spectra2DCanvas: React.FC<Spectra2DCanvasProps> = (props) => {
             >
               Full
             </button>
+            <button
+              type="button"
+              className={`pill-action ${effectiveShowPeakMarkers ? "is-active" : ""}`}
+              aria-pressed={effectiveShowPeakMarkers}
+              title="Show or hide 2D cross-peak markers (⇧M)"
+              onClick={() => {
+                if (onTogglePeakMarkers) {
+                  onTogglePeakMarkers();
+                } else {
+                  setLocalShowPeakMarkers((prev) => !prev);
+                }
+              }}
+            >
+              <kbd>⇧M</kbd> {effectiveShowPeakMarkers ? "Markers: On" : "Markers: Off"}
+            </button>
+            {onClearAllPeakMarkers && (
+              <button
+                type="button"
+                className="pill-action spectra-2d-clear-markers-btn"
+                disabled={(crossPeaks?.length ?? 0) === 0}
+                title="Clear all 2D cross-peak markers"
+                onClick={onClearAllPeakMarkers}
+              >
+                Clear All Markers
+              </button>
+            )}
           </div>
         </div>
       )}

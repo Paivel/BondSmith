@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-clear-2d-peaks"
+description = "Enables the nmr_clear_2d_peaks command without any pre-configured scope."
+commands.allow = ["nmr_clear_2d_peaks"]
+
+[[permission]]
+identifier = "deny-nmr-clear-2d-peaks"
+description = "Denies the nmr_clear_2d_peaks command without any pre-configured scope."
+commands.deny = ["nmr_clear_2d_peaks"]

@@ -16,7 +16,7 @@ use crate::RuntimeCapabilities;
 use crate::backend::{
     ActionReceipt, AssignmentLinkDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
     EditPreviewDto, EditReceipt, EngineCore, MultipletDto, PreparedBrukerImport,
-    SpectraFrameRequest, SpectraLoadedDto, StudyStateDto, UpdateRecipeRequest,
+    SpectraFrameRequest, SpectraLoadedDto, Study1DTraceDto, StudyStateDto, UpdateRecipeRequest,
     prepare_bruker_import_confined,
 };
 use crate::draw_ops::{self, DrawOp, ReactionDiffReport};
@@ -34,9 +34,9 @@ use crate::v05_engine::{
     attach_mzml_summary_to_engine, chem_check_mechanism_step_impl, chem_compile_si_pdf_impl,
     chem_measure_3d_geometry_impl, chem_render_tlc_svg_impl, ms_extract_eic_impl,
     ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
-    nmr_compute_qnmr_impl, nmr_export_2d_figure_impl, nmr_fit_pseudo2d_impl,
-    nmr_load_2d_spectrum_impl, nmr_pick_2d_peaks_impl, nmr_process_2d_spectrum_impl,
-    nmr_render_2d_frame_nmr2_impl,
+    nmr_clear_2d_peaks_impl, nmr_compute_qnmr_impl, nmr_export_2d_figure_impl,
+    nmr_fit_pseudo2d_impl, nmr_load_2d_spectrum_with_options_impl, nmr_pick_2d_peaks_impl,
+    nmr_process_2d_spectrum_impl, nmr_render_2d_frame_nmr2_impl,
 };
 use crate::v12_ops::{
     CompoundRenumberUpdateDto, ExportOverleafStyRequestDto, ExportOverleafStyResultDto,
@@ -963,6 +963,42 @@ pub fn spectra_calibrate_integral(
     state.with_engine(|e| e.calibrate_integral(&id, reference_h))
 }
 
+#[tauri::command]
+pub fn spectra_update_integral_bias(
+    id: String,
+    bias: f64,
+    slope: f64,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| e.update_integral_bias(&id, bias, slope))
+}
+
+#[tauri::command]
+pub fn spectra_classify_multiplet_from_peaks(
+    multiplet_id: String,
+    peak_ppms: Vec<f64>,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| e.classify_multiplet_from_peaks(&multiplet_id, &peak_ppms))
+}
+
+#[tauri::command]
+pub fn spectra_get_study_1d_traces(
+    max_points: Option<usize>,
+    state: BondSmith<'_>,
+) -> Result<Vec<Study1DTraceDto>, String> {
+    state.with_engine(|e| Ok(e.get_study_1d_traces(max_points.unwrap_or(2048))))
+}
+
+#[tauri::command]
+pub fn spectra_copy_to_compound(
+    spectrum_id: String,
+    target_compound_id: String,
+    state: BondSmith<'_>,
+) -> Result<StudyStateDto, String> {
+    state.with_engine(|e| e.copy_spectrum_to_compound(&spectrum_id, &target_compound_id))
+}
+
 /// Journal-style experimental text. The caller copies it with `write_clipboard_multi_uti`, so
 /// asking this command to do it is an error rather than a silent no-op.
 #[tauri::command(async)]
@@ -1583,11 +1619,16 @@ pub(crate) fn validate_2d_spectrum_input_path(
 #[tauri::command(async)]
 pub fn nmr_load_2d_spectrum(
     path: String,
+    skip_auto_pick: Option<bool>,
     state: BondSmith<'_>,
 ) -> Result<Spectrum2DSummaryDto, String> {
     let resolved = validate_2d_spectrum_input_path(&state, &path)?;
     let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
-    let summary = nmr_load_2d_spectrum_impl(&resolved.to_string_lossy(), &v05)?;
+    let summary = nmr_load_2d_spectrum_with_options_impl(
+        &resolved.to_string_lossy(),
+        skip_auto_pick.unwrap_or(false),
+        &v05,
+    )?;
     let _ = state.with_engine(|e| {
         attach_2d_summary_to_engine(e, &summary);
         Ok(())
@@ -1623,6 +1664,12 @@ pub fn nmr_pick_2d_peaks(
 ) -> Result<Pick2DPeaksResultDto, String> {
     let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
     nmr_pick_2d_peaks_impl(&req, &v05)
+}
+
+#[tauri::command]
+pub fn nmr_clear_2d_peaks(state: BondSmith<'_>) -> Result<Spectrum2DSummaryDto, String> {
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    nmr_clear_2d_peaks_impl(&v05)
 }
 
 #[tauri::command(async)]

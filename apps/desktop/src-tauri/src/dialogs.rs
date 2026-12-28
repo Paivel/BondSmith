@@ -12,11 +12,12 @@ use tauri::{AppHandle, State};
 use crate::backend::{ActionReceipt, BrukerImportDto, StudyStateDto};
 use crate::commands::DesktopState;
 
-fn run_on_main<F>(app: &AppHandle, f: F) -> Result<Option<PathBuf>, String>
+fn run_on_main<T, F>(app: &AppHandle, f: F) -> Result<T, String>
 where
-    F: FnOnce() -> Option<PathBuf> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
 {
-    let (tx, rx) = mpsc::sync_channel::<Option<PathBuf>>(1);
+    let (tx, rx) = mpsc::sync_channel::<T>(1);
     app.run_on_main_thread(move || {
         let _ = tx.send(f());
     })
@@ -633,6 +634,58 @@ pub fn spectra_pick_2d_dialog(
         }
     })?;
     Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+/// Native multi-file picker for selecting 1D NMR archives or spectral files.
+#[tauri::command]
+pub async fn spectra_pick_files_dialog(app: AppHandle) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let start_dir = documents_dir();
+        let picked = run_on_main(&app, move || {
+            let mut d = rfd::FileDialog::new()
+                .set_title("Open 1D NMR Archives / Files")
+                .add_filter(
+                    "1D NMR Archives & Files",
+                    &[
+                        "zip", "jdx", "dx", "jcamp", "nmredata", "fid", "1r", "csv", "txt",
+                    ],
+                );
+            if let Some(dir) = start_dir {
+                d = d.set_directory(dir);
+            }
+            d.pick_files()
+        })?;
+        Ok(picked
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("1D NMR multi-file dialog task failed: {e}"))?
+}
+
+/// Native file picker for selecting a 2D NMR archive or file.
+#[tauri::command]
+pub async fn spectra_pick_2d_file_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let start_dir = documents_dir();
+        let picked = run_on_main(&app, move || {
+            let mut d = rfd::FileDialog::new()
+                .set_title("Open 2D NMR Archive / File")
+                .add_filter(
+                    "2D NMR Archives & Files",
+                    &["zip", "ft2", "dat", "nv", "ucsf", "jdx"],
+                );
+            if let Some(dir) = start_dir {
+                d = d.set_directory(dir);
+            }
+            d.pick_file()
+        })?;
+        Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| format!("2D NMR file dialog task failed: {e}"))?
 }
 
 /// Native file picker for selecting an LC-HRMS/MS `.mzML` dataset.

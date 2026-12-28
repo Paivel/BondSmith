@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.3.1)'
+        description: 'Release tag name (e.g. v1.3.2)'
         required: false
         default: ''
 
@@ -1155,6 +1155,7 @@ jobs:
           | **Verification &amp; SBOM** | [SHA256SUMS.txt](https://github.com/__REPO__/releases/download/__TAG__/SHA256SUMS.txt) · [sbom.spdx.json](https://github.com/__REPO__/releases/download/__TAG__/sbom.spdx.json) · [sbom.cdx.json](https://github.com/__REPO__/releases/download/__TAG__/sbom.cdx.json) | Verify downloads against `SHA256SUMS.txt` and inspect full SPDX 2.3 / CycloneDX 1.5 dependency inventories |
 
           ### Highlights in `__TAG__`
+          - **1D/2D NMR Workbench Overhaul (Issue #12):** Resolves 21 real-world NMR workflow issues — including interactive integral bias/slope leveling with `.chemz` persistence, automatic first-integral calibration, peak-to-multiplet classification, cross-compound spectrum copying and multi-compound 1D overlay/projection traces, multi-file 1D/2D archive pickers, Bruker acquisition metadata (`TITLE`/`D1`/`AQ`/`NS`) readout, optional 2D auto-peak suppression and peak clearing, kinetics series plotting, experimental preview modal, and canvas zoom/pan/label ergonomics — with special thanks to [@Paivel](https://github.com/Paivel) (Pavel Sakharov) for real-world Bruker 1D/2D testing and feedback.
           - **Bidirectional Interop, Extended Chemistry & Manuscript Exports:** Native read & write for binary `.cdx`, `.cdxml`, CTfile `.mol` (V2000/V3000), and multi-record `.sdf`, plus ETKDGv3/MMFF94s 3D conformer ensembles & Boltzmann `r^-6` NOE `.xyz` export, lossless embedded `SceneIR` round-trip in SVG/PDF/PNG, offline Name/CAS + systematic IUPAC parser & 64 templates (`⇧⌘N`), organometallics & polymers/S-groups/Markush, TLC plate builder, HELM 1.0 peptide/oligonucleotide builder, deterministic curved-arrow mechanism checker, LaTeX `chemfig`/TikZ, FAIR NMReData v2.0 `.sdf`, and one-click multi-page Supporting Information PDF 1.4 & OOXML Experimental `.docx` compilers.
           - **Multi-Vendor 1D & 2D NMR + `.mzML` LC-MS/HRMS:** Zero vendor DLLs for Bruker 1D/2D (`fid`/`ser`/`1r`/`2rr`, `DTYPA 0/1/2`, `DSPFVS 10-13`, `baseopt`), Varian / Agilent 1D/2D (`fid` + `procpar`), JEOL `.jdf`, Magritek Spinsolve, NMRPipe 2D (`.ft2`/`.ft1`), JCAMP-DX (`.jdx`/`.dx`), `.csv`/`.tsv`, and HUPO-PSI `.mzML` LC-MS/HRMS. Includes 120fps 2D contour viewports (`HSQC`/`HMBC`/`COSY`/`NOESY`/`ROESY`/`TOCSY`/`DOSY`), 1D Overlay & Vertical Stacking, pseudo-2D (`T1`/`T2`/`DOSY`/kinetics), heteronuclear NMR (`19F`/`31P`/`11B`/`15N`/`29Si`), Voigt/Lorentzian/Gaussian line-shape deconvolution, Fulmer (2010) trace impurities (22 contaminants x 10 solvents), and internal/external-standard qNMR purity.
           - **Offline ¹H/¹³C Shift Prediction, Hungarian Auto-Assign & CASE Regioisomer Referee:** Deterministic offline ¹H and ¹³C shift prediction paired with exact `O(N³)` Hungarian optimal multiplet-to-atom assignment, bidirectional canvas/spectrum highlighting, multimodal offline CASE regioisomer/diastereomer ranking (HRMS + 1D + HSQC + HMBC + 3D NOESY), journal experimental drafting (`ACS`/`Nature`/`RSC`), and lossless `.chemz` persistence.

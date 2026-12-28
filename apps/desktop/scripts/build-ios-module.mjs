@@ -77,7 +77,7 @@ const manifest = {
   schemaVersion: 1,
   slug: "bondsmith",
   name: "BondSmith",
-  version: "1.3.1",
+  version: "1.3.2",
   discipline: "chemistry",
   tagline: "Publication-grade chemical CAD, 120 fps multi-vendor 1D NMR & BYO AI",
   replaces: "Legacy Chemical Drawing & NMR Suites",

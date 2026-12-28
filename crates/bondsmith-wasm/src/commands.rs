@@ -38,9 +38,9 @@ use bondsmith_engine::v05_engine::{
     attach_mzml_summary_to_engine, chem_check_mechanism_step_impl, chem_compile_si_pdf_impl,
     chem_measure_3d_geometry_impl, chem_render_tlc_svg_impl, ms_extract_eic_impl,
     ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
-    nmr_compute_qnmr_impl, nmr_export_2d_figure_impl, nmr_fit_pseudo2d_impl,
-    nmr_load_2d_spectrum_impl, nmr_pick_2d_peaks_impl, nmr_process_2d_spectrum_impl,
-    nmr_render_2d_frame_nmr2_impl,
+    nmr_clear_2d_peaks_impl, nmr_compute_qnmr_impl, nmr_export_2d_figure_impl,
+    nmr_fit_pseudo2d_impl, nmr_load_2d_spectrum_with_options_impl, nmr_pick_2d_peaks_impl,
+    nmr_process_2d_spectrum_impl, nmr_render_2d_frame_nmr2_impl,
 };
 use bondsmith_engine::v05_pure::{
     self, BuildHelmBiopolymerRequest, DeconvolveNmrRegionRequest, DetectNmrImpuritiesRequest,
@@ -121,6 +121,10 @@ pub const JSON_COMMANDS: &[&str] = &[
     "spectra_add_integral_region",
     "spectra_delete_multiplet",
     "spectra_calibrate_integral",
+    "spectra_update_integral_bias",
+    "spectra_classify_multiplet_from_peaks",
+    "spectra_get_study_1d_traces",
+    "spectra_copy_to_compound",
     "spectra_draft_experimental",
     "spectra_export_figure",
     "spectra_set_view_state",
@@ -142,6 +146,8 @@ pub const JSON_COMMANDS: &[&str] = &[
     "nmr_render_2d_frame_nmr2",
     #[cfg(not(feature = "viewer-only"))]
     "nmr_pick_2d_peaks",
+    #[cfg(not(feature = "viewer-only"))]
+    "nmr_clear_2d_peaks",
     #[cfg(not(feature = "viewer-only"))]
     "nmr_auto_assign_2d",
     #[cfg(not(feature = "viewer-only"))]
@@ -799,6 +805,46 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             let reference_h = args.req("referenceH")?;
             reply(e.calibrate_integral(&args.req::<String>("id")?, reference_h)?)
         }
+        "spectra_update_integral_bias" => {
+            let id: String = args
+                .opt("id")?
+                .or(args.opt("multipletId")?)
+                .or(args.opt("multiplet_id")?)
+                .ok_or_else(|| "missing argument `id`".to_owned())?;
+            let bias: f64 = args.req("bias")?;
+            let slope: f64 = args.req("slope")?;
+            reply(e.update_integral_bias(&id, bias, slope)?)
+        }
+        "spectra_classify_multiplet_from_peaks" => {
+            let multiplet_id: String = args
+                .opt("multipletId")?
+                .or(args.opt("multiplet_id")?)
+                .or(args.opt("id")?)
+                .ok_or_else(|| "missing argument `multipletId`".to_owned())?;
+            let peak_ppms: Vec<f64> = args
+                .opt("peakPpms")?
+                .or(args.opt("peak_ppms")?)
+                .unwrap_or_default();
+            reply(e.classify_multiplet_from_peaks(&multiplet_id, &peak_ppms)?)
+        }
+        "spectra_get_study_1d_traces" => {
+            let max_points: usize = args
+                .opt("maxPoints")?
+                .or(args.opt("max_points")?)
+                .unwrap_or(2048);
+            reply(e.get_study_1d_traces(max_points))
+        }
+        "spectra_copy_to_compound" => {
+            let spectrum_id: String = args
+                .opt("spectrumId")?
+                .or(args.opt("spectrum_id")?)
+                .ok_or_else(|| "missing argument `spectrumId`".to_owned())?;
+            let target_compound_id: String = args
+                .opt("targetCompoundId")?
+                .or(args.opt("target_compound_id")?)
+                .ok_or_else(|| "missing argument `targetCompoundId`".to_owned())?;
+            reply(e.copy_spectrum_to_compound(&spectrum_id, &target_compound_id)?)
+        }
         "spectra_draft_experimental" => reply(e.draft_experimental(&args.req::<String>("style")?)?),
         "spectra_export_figure" => {
             let request = export_request("spectrum".to_owned(), args)?;
@@ -846,8 +892,16 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         #[cfg(not(feature = "viewer-only"))]
         "nmr_load_2d_spectrum" => {
             let file = args.file()?;
+            let skip_auto_pick: bool = args
+                .opt("skipAutoPick")?
+                .or(args.opt("skip_auto_pick")?)
+                .unwrap_or(false);
             let v05 = e.v05_session();
-            let summary = nmr_load_2d_spectrum_impl(&file.path().to_string_lossy(), &v05)?;
+            let summary = nmr_load_2d_spectrum_with_options_impl(
+                &file.path().to_string_lossy(),
+                skip_auto_pick,
+                &v05,
+            )?;
             attach_2d_summary_to_engine(e, &summary);
             reply(summary)
         }
@@ -875,6 +929,11 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             let req: Pick2DPeaksRequestDto = args.opt("req")?.unwrap_or_default();
             let v05 = e.v05_session();
             reply(nmr_pick_2d_peaks_impl(&req, &v05)?)
+        }
+        #[cfg(not(feature = "viewer-only"))]
+        "nmr_clear_2d_peaks" => {
+            let v05 = e.v05_session();
+            reply(nmr_clear_2d_peaks_impl(&v05)?)
         }
         #[cfg(not(feature = "viewer-only"))]
         "nmr_auto_assign_2d" => {

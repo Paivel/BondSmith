@@ -44,6 +44,7 @@ use chem_render::{
 use nmr_dsp::impurities::{
     DEFAULT_EXCLUSION_MIN_CONFIDENCE, ImpurityMatch, detect_trace_impurities,
 };
+use nmr_dsp::multiplet::classify_multiplet_with_max_j;
 use nmr_dsp::{
     Apodization, AutoPhaseMethod, BaselineMethod, BaselineResult, DigitalFilterMode, DspRecipe1D,
     ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D, MinMaxPyramid, Multiplet1D,
@@ -122,6 +123,14 @@ pub struct SpectraLoadedDto {
     pub manual_baseline_knots_ppm: Vec<f64>,
     #[serde(default)]
     pub manual_peaks: Vec<ManualPeakDto>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub d1_s: Option<f64>,
+    #[serde(default)]
+    pub aq_s: Option<f64>,
+    #[serde(default)]
+    pub ns: Option<u32>,
     pub elapsed_ms: f64,
 }
 
@@ -400,6 +409,8 @@ pub struct NmrUndoSnapshot {
     pub multiplets: Vec<MultipletRecord>,
     pub manual_peaks: Vec<ManualPeakDto>,
     pub assignments: Vec<AssignmentLink>,
+    pub calibration_factor: Option<f64>,
+    pub integral_biases: BTreeMap<Uuid, (f64, f64)>,
     /// Populated only for structural spectrum list mutations (attach / remove spectrum).
     pub spectrum_list_state: Option<NmrSpectrumListSnapshot>,
 }
@@ -451,9 +462,30 @@ pub struct MultipletDto {
     #[serde(rename = "normalized_h", alias = "n_h")]
     pub n_h: Option<f64>,
     pub lines_hz: Vec<f64>,
+    #[serde(default)]
+    pub lines_ppm: Vec<f64>,
     pub multiplicity: String,
     pub j_hz: Vec<f64>,
     pub label: Option<String>,
+    #[serde(default)]
+    pub bias: f64,
+    #[serde(default)]
+    pub slope: f64,
+}
+
+/// Downsampled 1D NMR trace across any compound in the study (for Overlay & 2D Projections).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Study1DTraceDto {
+    pub id: String,
+    pub compound_id: String,
+    pub compound_label: String,
+    pub label: String,
+    pub nucleus: String,
+    pub sf_mhz: f64,
+    pub solvent: String,
+    pub is_active: bool,
+    pub ppm_points: Vec<f64>,
+    pub intensities: Vec<f64>,
 }
 
 /// Bidirectional structure <-> NMR multiplet assignment link exposed to `⌘3 Assign`.
@@ -1225,6 +1257,10 @@ pub struct EngineCore {
     pub bruker: Option<LoadedBrukerSession>,
     /// Active compound's 1D NMR multiplets (persisted in `.chemz` & parked per compound).
     pub multiplets: Vec<MultipletRecord>,
+    /// Active compound's 1D integral calibration scale (`normalized_h / raw_area`).
+    pub calibration_factor: Option<f64>,
+    /// Per-multiplet interactive integral baseline tilt `(bias, slope)` keyed by multiplet UUID.
+    pub integral_biases: BTreeMap<Uuid, (f64, f64)>,
     /// Active compound's manual 1D NMR peak picks (parked per compound & per spectrum).
     pub manual_peaks: Vec<ManualPeakDto>,
     /// Active compound's structure <-> NMR assignments (persisted in `.chemz` & parked per compound).
@@ -1292,6 +1328,10 @@ pub struct CompoundSlot {
     pub bruker: Option<LoadedBrukerSession>,
     #[serde(default)]
     pub multiplets: Vec<MultipletRecord>,
+    #[serde(skip)]
+    pub calibration_factor: Option<f64>,
+    #[serde(skip)]
+    pub integral_biases: BTreeMap<Uuid, (f64, f64)>,
     #[serde(default)]
     pub manual_peaks: Vec<ManualPeakDto>,
     #[serde(default)]
@@ -1552,6 +1592,8 @@ impl EngineCore {
             pipeline: Pipeline1D::new(),
             bruker: None,
             multiplets: Vec::new(),
+            calibration_factor: None,
+            integral_biases: BTreeMap::new(),
             manual_peaks: Vec::new(),
             assignments: Vec::new(),
             persisted_spectrum: None,
@@ -1565,6 +1607,8 @@ impl EngineCore {
                 redo: Vec::new(),
                 bruker: None,
                 multiplets: Vec::new(),
+                calibration_factor: None,
+                integral_biases: BTreeMap::new(),
                 manual_peaks: Vec::new(),
                 assignments: Vec::new(),
                 cached_rdkit_props: None,
@@ -2235,6 +2279,8 @@ impl EngineCore {
             multiplets: self.multiplets.clone(),
             manual_peaks: self.manual_peaks.clone(),
             assignments: self.assignments.clone(),
+            calibration_factor: self.calibration_factor,
+            integral_biases: self.integral_biases.clone(),
             spectrum_list_state,
         }
     }
@@ -2274,6 +2320,8 @@ impl EngineCore {
             active.label = self.properties.label.clone();
             active.bruker = self.bruker.clone();
             active.multiplets = self.multiplets.clone();
+            active.calibration_factor = self.calibration_factor;
+            active.integral_biases = self.integral_biases.clone();
             active.manual_peaks = self.manual_peaks.clone();
             active.assignments = self.assignments.clone();
             active.cached_rdkit_props = self.cached_rdkit_props.clone();
@@ -2334,6 +2382,8 @@ impl EngineCore {
             session.processed = processed;
         }
         self.multiplets = snap.multiplets;
+        self.calibration_factor = snap.calibration_factor;
+        self.integral_biases = snap.integral_biases;
         self.manual_peaks = snap.manual_peaks;
         self.assignments = snap.assignments;
         self.sync_nmr1_snapshot();
@@ -2351,6 +2401,8 @@ impl EngineCore {
         self.redo_stack.clear();
         self.bruker = None;
         self.multiplets.clear();
+        self.calibration_factor = None;
+        self.integral_biases.clear();
         self.manual_peaks.clear();
         self.assignments.clear();
         self.cached_rdkit_props = None;
@@ -4143,6 +4195,8 @@ impl EngineCore {
         slot.label = self.properties.label.clone();
         slot.bruker = self.bruker.take();
         slot.multiplets = std::mem::take(&mut self.multiplets);
+        slot.calibration_factor = self.calibration_factor.take();
+        slot.integral_biases = std::mem::take(&mut self.integral_biases);
         slot.manual_peaks = std::mem::take(&mut self.manual_peaks);
         slot.assignments = std::mem::take(&mut self.assignments);
         slot.cached_rdkit_props = self.cached_rdkit_props.take();
@@ -4159,6 +4213,8 @@ impl EngineCore {
         self.redo_stack = std::mem::take(&mut slot.redo);
         self.bruker = slot.bruker.take();
         self.multiplets = std::mem::take(&mut slot.multiplets);
+        self.calibration_factor = slot.calibration_factor.take();
+        self.integral_biases = std::mem::take(&mut slot.integral_biases);
         self.manual_peaks = std::mem::take(&mut slot.manual_peaks);
         self.assignments = std::mem::take(&mut slot.assignments);
         self.cached_rdkit_props = slot.cached_rdkit_props.take();
@@ -4295,6 +4351,8 @@ impl EngineCore {
             redo: Vec::new(),
             bruker: None,
             multiplets: Vec::new(),
+            calibration_factor: None,
+            integral_biases: BTreeMap::new(),
             manual_peaks: Vec::new(),
             assignments: Vec::new(),
             cached_rdkit_props: None,
@@ -4369,6 +4427,8 @@ impl EngineCore {
                 redo: Vec::new(),
                 bruker: src.bruker,
                 multiplets: src.multiplets,
+                calibration_factor: src.calibration_factor,
+                integral_biases: src.integral_biases,
                 manual_peaks: src.manual_peaks,
                 assignments,
                 cached_rdkit_props: src.cached_rdkit_props,
@@ -4781,6 +4841,8 @@ impl EngineCore {
             self.bruker = Some(sess);
             self.sync_nmr1_snapshot();
             self.persisted_spectrum = None;
+            self.calibration_factor = infer_calibration_scale(&restored_mults);
+            self.integral_biases.clear();
             self.multiplets = restored_mults;
             self.manual_peaks = restored_peaks;
             return Ok(SelectCompoundSpectrumResultDto {
@@ -5315,6 +5377,8 @@ impl EngineCore {
                 redo: Vec::new(),
                 bruker: None,
                 multiplets: Vec::new(),
+                calibration_factor: None,
+                integral_biases: BTreeMap::new(),
                 manual_peaks: Vec::new(),
                 assignments: Vec::new(),
                 cached_rdkit_props: None,
@@ -5333,6 +5397,8 @@ impl EngineCore {
             self.last_select_seq = 0;
             self.bruker = None;
             self.multiplets.clear();
+            self.calibration_factor = None;
+            self.integral_biases.clear();
             self.manual_peaks.clear();
             self.assignments.clear();
             self.cached_rdkit_props = None;
@@ -5453,6 +5519,8 @@ impl EngineCore {
                     undo: Vec::new(),
                     redo: Vec::new(),
                     bruker: slot_bruker,
+                    calibration_factor: infer_calibration_scale(&slot_multiplets),
+                    integral_biases: BTreeMap::new(),
                     multiplets: slot_multiplets,
                     manual_peaks: Vec::new(),
                     assignments: slot_assignments,
@@ -5849,6 +5917,8 @@ impl EngineCore {
                     redo: Vec::new(),
                     bruker: None,
                     multiplets: Vec::new(),
+                    calibration_factor: None,
+                    integral_biases: BTreeMap::new(),
                     manual_peaks: Vec::new(),
                     assignments: Vec::new(),
                     cached_rdkit_props: None,
@@ -6401,6 +6471,8 @@ impl EngineCore {
         self.persisted_spectrum = None;
         self.active_extra_spectrum_id = None;
         self.multiplets.clear();
+        self.calibration_factor = None;
+        self.integral_biases.clear();
         self.manual_peaks.clear();
         // Only drop assignments targeting the replaced/reloaded spectrum; preserve parked spectra.
         self.assignments.retain(|link| link.spectrum_id != active_sid);
@@ -7096,6 +7168,8 @@ impl EngineCore {
         if mark_dirty {
             self.push_nmr_undo("Auto-analyze 1D multiplets");
         }
+        self.calibration_factor = infer_calibration_scale(&records);
+        self.integral_biases.clear();
         self.multiplets = records;
         if let Some(sid) = active_sid {
             self.assignments.retain(|link| link.spectrum_id != sid);
@@ -7108,9 +7182,22 @@ impl EngineCore {
         Ok(self.get_multiplets())
     }
 
+    fn active_sf_mhz(&self) -> f64 {
+        self.bruker
+            .as_ref()
+            .map(|s| s.processed.sf_mhz)
+            .or_else(|| self.persisted_spectrum.as_ref().map(|s| s.meta.spectrometer_mhz))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(400.0)
+    }
+
     #[must_use]
     pub fn get_multiplets(&self) -> Vec<MultipletDto> {
-        self.multiplets.iter().map(multiplet_to_dto).collect()
+        let sf_mhz = self.active_sf_mhz();
+        self.multiplets
+            .iter()
+            .map(|m| multiplet_to_dto(m, sf_mhz, self.integral_biases.get(&m.id).copied()))
+            .collect()
     }
 
     /// Lists manual 1D NMR peaks on the active spectrum sorted downfield -> upfield (descending ppm).
@@ -7845,22 +7932,45 @@ impl EngineCore {
         };
 
         // Inherit existing integral calibration scale if any multiplet is already calibrated,
-        // unless this is a 13C spectrum or the region has non-positive area.
+        // unless this is a 13C spectrum. When no integral is calibrated yet on a non-13C spectrum
+        // and `raw_area.abs() > 1e-12`, automatically calibrate so the first manual integral shows
+        // `1.00` right away instead of `—` (Issue #5).
         let is_c13 = is_carbon_nucleus(&session.exp.acqus.nuc1);
-        let n_h = if is_c13 || !region.raw_area.is_finite() || region.raw_area <= 0.0 {
+        let existing_scale = self
+            .calibration_factor
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .or_else(|| infer_calibration_scale(&self.multiplets));
+        let mut auto_cal_scale: Option<f64> = None;
+        let n_h = if is_c13 || !region.raw_area.is_finite() {
             None
-        } else {
-            let existing_scale = self.multiplets.iter().find_map(|m| {
-                let nh = m.n_h.filter(|v| v.is_finite() && *v > 0.0)?;
-                (m.raw_area.is_finite() && m.raw_area > 1e-30).then(|| nh / m.raw_area)
-            });
-            existing_scale
-                .map(|s| region.raw_area * s)
+        } else if let Some(s) = existing_scale {
+            (region.raw_area > 0.0)
+                .then_some(region.raw_area * s)
                 .filter(|v| v.is_finite() && *v > 0.0)
+        } else if region.raw_area.abs() > 1e-12 {
+            let scale = 1.0 / region.raw_area.abs();
+            if scale.is_finite() && scale > 0.0 {
+                auto_cal_scale = Some(scale);
+                Some(1.0)
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         let next_label = next_unused_multiplet_label(&self.multiplets);
         self.push_nmr_undo(format!("Add integral region {hi:.2}..{lo:.2} ppm"));
+        if let Some(scale) = auto_cal_scale {
+            self.calibration_factor = Some(scale);
+            for m in &mut self.multiplets {
+                m.n_h = (m.raw_area.is_finite() && m.raw_area > 0.0)
+                    .then_some(m.raw_area * scale)
+                    .filter(|v| v.is_finite() && *v > 0.0);
+            }
+        } else if let Some(s) = existing_scale {
+            self.calibration_factor = Some(s);
+        }
         self.multiplets.push(MultipletRecord {
             id: Uuid::now_v7(),
             k_start: region.k_start,
@@ -7881,6 +7991,282 @@ impl EngineCore {
         Ok(self.get_multiplets())
     }
 
+    /// Updates the interactive integral baseline tilt `(bias, slope)` for a single multiplet,
+    /// recomputes its `raw_area` using exact linear-chord + bias/slope baseline subtraction
+    /// (`b0_adj = b0 - bias * span_y * 0.5`, `b1_adj = b1 + slope * span_y * 0.5`), and updates
+    /// its calibrated relative integral `n_h` consistently (Issue #9).
+    pub fn update_integral_bias(
+        &mut self,
+        multiplet_id: &str,
+        bias: f64,
+        slope: f64,
+    ) -> Result<Vec<MultipletDto>, String> {
+        let target = multiplet_id.trim();
+        let pos = self
+            .multiplets
+            .iter()
+            .position(|m| m.id.to_string() == target || m.label.as_deref() == Some(target))
+            .ok_or_else(|| format!("multiplet `{multiplet_id}` not found"))?;
+        let session = self
+            .bruker
+            .as_ref()
+            .ok_or_else(|| "no Bruker 1D spectrum loaded".to_owned())?;
+        let p = &session.processed;
+        let n = p.real.len();
+        if n < 2 {
+            return Err("spectrum is empty".into());
+        }
+
+        let bias_clean = if bias.is_finite() {
+            bias.clamp(-10.0, 10.0)
+        } else {
+            0.0
+        };
+        let slope_clean = if slope.is_finite() {
+            slope.clamp(-10.0, 10.0)
+        } else {
+            0.0
+        };
+
+        let is_c13 = is_carbon_nucleus(&session.exp.acqus.nuc1);
+        let old_raw = self.multiplets[pos].raw_area;
+        let old_nh = self.multiplets[pos].n_h;
+        let scale = self
+            .calibration_factor
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .or_else(|| {
+                old_nh.filter(|v| v.is_finite() && *v > 0.0).and_then(|nh| {
+                    (old_raw.is_finite() && old_raw.abs() > 1e-30).then(|| nh / old_raw.abs())
+                })
+            })
+            .or_else(|| infer_calibration_scale(&self.multiplets));
+
+        let (k_start, k_end) = if self.multiplets[pos].k_start < self.multiplets[pos].k_end
+            && self.multiplets[pos].k_end < n
+        {
+            (self.multiplets[pos].k_start, self.multiplets[pos].k_end)
+        } else {
+            let hi = self.multiplets[pos]
+                .ppm_high
+                .max(self.multiplets[pos].ppm_low);
+            let lo = self.multiplets[pos]
+                .ppm_high
+                .min(self.multiplets[pos].ppm_low);
+            let sw = p.sw_ppm.max(1e-6);
+            let ks = (((p.offset_ppm - hi) / sw) * n as f64)
+                .round()
+                .clamp(0.0, (n - 1) as f64) as usize;
+            let ke = (((p.offset_ppm - lo) / sw) * n as f64)
+                .round()
+                .clamp(ks as f64, (n - 1) as f64) as usize;
+            (ks, ke)
+        };
+
+        let new_raw_area = integrate_region_with_bias_slope(
+            &p.real,
+            p.sw_hz,
+            p.sf_mhz,
+            k_start,
+            k_end,
+            bias_clean,
+            slope_clean,
+        );
+
+        let mid = self.multiplets[pos].id;
+        self.push_nmr_undo(format!(
+            "Adjust integral bias/slope on {target} ({bias_clean:+.3}, {slope_clean:+.3})"
+        ));
+        self.integral_biases.insert(mid, (bias_clean, slope_clean));
+        self.multiplets[pos].k_start = k_start;
+        self.multiplets[pos].k_end = k_end;
+        self.multiplets[pos].raw_area = new_raw_area;
+
+        if !is_c13 {
+            if let Some(s) = scale {
+                self.calibration_factor = Some(s);
+                self.multiplets[pos].n_h = new_raw_area
+                    .is_finite()
+                    .then(|| (new_raw_area * s).max(0.0));
+                for (i, m) in self.multiplets.iter_mut().enumerate() {
+                    if i != pos && m.n_h.is_none() && m.raw_area.is_finite() && m.raw_area > 0.0 {
+                        m.n_h = Some(m.raw_area * s);
+                    }
+                }
+            } else if new_raw_area.is_finite() && new_raw_area.abs() > 1e-12 {
+                let s = 1.0 / new_raw_area.abs();
+                self.calibration_factor = Some(s);
+                self.multiplets[pos].n_h = Some(1.0);
+            }
+        }
+
+        self.mark_dirty();
+        Ok(self.get_multiplets())
+    }
+
+    /// Classifies a single multiplet's multiplicity and coupling constants `j_hz` from explicit
+    /// manual peak positions `peak_ppms` (falling back to `self.manual_peaks` inside the
+    /// multiplet's `[ppm_low, ppm_high]` window when `peak_ppms` is empty), updating ONLY that
+    /// multiplet without modifying any other integral/multiplet (Issue #14).
+    pub fn classify_multiplet_from_peaks(
+        &mut self,
+        multiplet_id: &str,
+        peak_ppms: &[f64],
+    ) -> Result<Vec<MultipletDto>, String> {
+        let target = multiplet_id.trim();
+        let pos = self
+            .multiplets
+            .iter()
+            .position(|m| m.id.to_string() == target || m.label.as_deref() == Some(target))
+            .ok_or_else(|| format!("multiplet `{multiplet_id}` not found"))?;
+
+        let sf_mhz = self.active_sf_mhz();
+        let m_hi = self.multiplets[pos]
+            .ppm_high
+            .max(self.multiplets[pos].ppm_low);
+        let m_lo = self.multiplets[pos]
+            .ppm_high
+            .min(self.multiplets[pos].ppm_low);
+
+        let mut ppms: Vec<f64> = peak_ppms.iter().copied().filter(|v| v.is_finite()).collect();
+        if ppms.is_empty() {
+            ppms = self
+                .manual_peaks
+                .iter()
+                .map(|pk| pk.ppm)
+                .filter(|&ppm| ppm.is_finite() && ppm >= m_lo - 1e-6 && ppm <= m_hi + 1e-6)
+                .collect();
+        }
+        if ppms.is_empty() {
+            ppms = self.multiplets[pos]
+                .lines_hz
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .map(|hz| hz / sf_mhz)
+                .collect();
+        }
+        ppms.sort_by(|a, b| b.total_cmp(a));
+        // Deduplicate near-identical peaks (< 1e-5 ppm).
+        let mut dedup_ppms: Vec<f64> = Vec::with_capacity(ppms.len());
+        for ppm in ppms {
+            if dedup_ppms
+                .last()
+                .is_none_or(|&prev| (prev - ppm).abs() > 1e-5)
+            {
+                dedup_ppms.push(ppm);
+            }
+        }
+        let lines_hz: Vec<f64> = dedup_ppms.iter().map(|&ppm| ppm * sf_mhz).collect();
+
+        let (j_tol, max_j_hz) = if let Some(session) = self.bruker.as_ref() {
+            let cfg = MultipletConfig::for_experiment(
+                &session.exp.acqus.nuc1,
+                &session.exp.acqus.pulprog,
+            );
+            (cfg.j_tolerance_hz, cfg.max_cluster_hz)
+        } else {
+            (0.6, 18.5)
+        };
+
+        // Sample heights from active processed spectrum (local max within +/-2 bins), falling back
+        // to matching `manual_peaks` intensity when available.
+        let mut spec_global_max = 0.0_f64;
+        let sampled_heights: Vec<f64> = if let Some(session) = self.bruker.as_ref() {
+            let p = &session.processed;
+            let n = p.real.len();
+            spec_global_max = p
+                .real
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            let sw = p.sw_ppm.max(1e-6);
+            dedup_ppms
+                .iter()
+                .map(|&ppm| {
+                    if n == 0 {
+                        return 0.0;
+                    }
+                    let idx_f =
+                        (((p.offset_ppm - ppm) / sw) * n as f64).clamp(0.0, (n - 1) as f64);
+                    let c = idx_f.round() as usize;
+                    let lo_k = c.saturating_sub(2);
+                    let hi_k = (c + 2).min(n - 1);
+                    let mut best = 0.0_f64;
+                    for &v in &p.real[lo_k..=hi_k] {
+                        if v.is_finite() && v > best {
+                            best = v;
+                        }
+                    }
+                    best
+                })
+                .collect()
+        } else {
+            dedup_ppms
+                .iter()
+                .map(|&ppm| {
+                    self.manual_peaks
+                        .iter()
+                        .find(|pk| (pk.ppm - ppm).abs() <= 1e-4)
+                        .map(|pk| pk.intensity.max(0.0))
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        };
+
+        let max_h = sampled_heights.iter().copied().fold(0.0_f64, f64::max);
+        let min_h = sampled_heights
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let has_real_shape = max_h > 1e-12
+            && (spec_global_max <= 1e-12 || max_h > 1e-4 * spec_global_max)
+            && (max_h - min_h) > 0.02 * max_h;
+
+        let (mut multiplicity, mut j_hz) = if has_real_shape {
+            classify_multiplet_with_max_j(&lines_hz, &sampled_heights, j_tol, max_j_hz)
+        } else {
+            let binom = binomial_heights(lines_hz.len());
+            classify_multiplet_with_max_j(&lines_hz, &binom, j_tol, max_j_hz)
+        };
+
+        // If user explicitly picked >= 3 evenly spaced lines (e.g. a 1:1:1 heteronuclear triplet
+        // or slightly clipped triplet whose wing ratio failed strict 1:2:1 bounds), verify with
+        // ideal Pascal heights via `classify_multiplet_with_max_j`.
+        if has_real_shape && multiplicity == "m" && lines_hz.len() >= 2 {
+            let spacings: Vec<f64> = lines_hz.windows(2).map(|w| (w[0] - w[1]).abs()).collect();
+            let s_min = spacings.iter().copied().fold(f64::INFINITY, f64::min);
+            let s_max = spacings.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if (s_max - s_min) <= j_tol {
+                let binom = binomial_heights(lines_hz.len());
+                let (b_mult, b_j) =
+                    classify_multiplet_with_max_j(&lines_hz, &binom, j_tol, max_j_hz);
+                if b_mult != "m" {
+                    multiplicity = b_mult;
+                    j_hz = b_j;
+                }
+            }
+        }
+
+        let center_ppm = if !dedup_ppms.is_empty() {
+            dedup_ppms.iter().sum::<f64>() / dedup_ppms.len() as f64
+        } else {
+            self.multiplets[pos].ppm_center
+        };
+
+        self.push_nmr_undo(format!(
+            "Classify multiplet {target} from {} peaks",
+            lines_hz.len()
+        ));
+        let m = &mut self.multiplets[pos];
+        m.multiplicity = multiplicity;
+        m.j_hz = j_hz;
+        m.ppm_center = center_ppm;
+        m.lines_hz = lines_hz;
+        self.mark_dirty();
+        Ok(self.get_multiplets())
+    }
+
     pub fn delete_multiplet(&mut self, id: &str) -> Result<Vec<MultipletDto>, String> {
         let target = id.trim();
         let pos = self
@@ -7891,6 +8277,10 @@ impl EngineCore {
         let active_sid = self.active_1d_spectrum_id().map(str::to_owned);
         self.push_nmr_undo(format!("Delete multiplet {target}"));
         let removed = self.multiplets.remove(pos);
+        self.integral_biases.remove(&removed.id);
+        if self.multiplets.is_empty() {
+            self.calibration_factor = None;
+        }
         let removed_uuid = removed.id.to_string();
         self.assignments.retain(|link| {
             if active_sid.as_deref().is_some_and(|sid| link.spectrum_id != sid) {
@@ -7962,8 +8352,374 @@ impl EngineCore {
         for (m, r) in self.multiplets.iter_mut().zip(regions) {
             m.n_h = r.normalized_h;
         }
+        self.calibration_factor = Some(scale);
         self.mark_dirty();
         Ok(self.get_multiplets())
+    }
+
+    /// Returns downsampled (`<= max_points.clamp(256, 8192)`, default `2048` when `0`) 1D NMR
+    /// traces for the active 1D spectrum AND every stored 1D spectrum across all compounds in
+    /// the study (`self.slots`, `self.extra_spectra`) for Overlay & 2D Projections
+    /// (Issues #10, #13).
+    #[must_use]
+    pub fn get_study_1d_traces(&self, max_points: usize) -> Vec<Study1DTraceDto> {
+        let limit = if max_points == 0 {
+            2048
+        } else {
+            max_points.clamp(256, 8192)
+        };
+        let mut out = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        for (i, slot) in self.slots.iter().enumerate() {
+            let is_active_slot = i == self.active_slot;
+            let compound_id = slot.id.clone();
+            let compound_label = if is_active_slot {
+                self.properties.label.clone()
+            } else {
+                slot.label.clone()
+            };
+            let (bruker_opt, extras, active_extra_id) = if is_active_slot {
+                (
+                    self.bruker.as_ref(),
+                    self.extra_spectra.as_slice(),
+                    self.active_extra_spectrum_id.as_deref(),
+                )
+            } else {
+                (
+                    slot.bruker.as_ref(),
+                    slot.extra_spectra.as_slice(),
+                    slot.active_extra_spectrum_id.as_deref(),
+                )
+            };
+
+            if let Some(sess) = bruker_opt
+                && seen_ids.insert((compound_id.clone(), sess.spectrum_id.clone()))
+            {
+                let is_active = is_active_slot && active_extra_id.is_none();
+                out.push(study_1d_trace_from_session(
+                    &sess.spectrum_id,
+                    &compound_id,
+                    &compound_label,
+                    &sess.name,
+                    sess,
+                    is_active,
+                    limit,
+                ));
+            }
+
+            for rec in extras {
+                if rec.kind != CompoundSpectrumKind::Nmr1D {
+                    continue;
+                }
+                let Some(sess) = rec.live_1d.as_ref() else {
+                    continue;
+                };
+                if seen_ids.insert((compound_id.clone(), rec.id.clone())) {
+                    let label = if rec.name.trim().is_empty() {
+                        sess.name.as_str()
+                    } else {
+                        rec.name.as_str()
+                    };
+                    out.push(study_1d_trace_from_session(
+                        &rec.id,
+                        &compound_id,
+                        &compound_label,
+                        label,
+                        sess,
+                        false,
+                        limit,
+                    ));
+                }
+            }
+        }
+
+        out
+    }
+
+    fn fresh_spectrum_id_for_study(&self, nucleus: &str) -> String {
+        let clean: String = nucleus
+            .trim()
+            .trim_matches(['<', '>'])
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let suffix = if clean.is_empty() { "1D" } else { &clean };
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("spec_{n:02}_{suffix}");
+            let used = self.slots.iter().enumerate().any(|(i, slot)| {
+                let (bruker_opt, persisted_opt, extras) = if i == self.active_slot {
+                    (
+                        self.bruker.as_ref(),
+                        self.persisted_spectrum.as_ref(),
+                        self.extra_spectra.as_slice(),
+                    )
+                } else {
+                    (
+                        slot.bruker.as_ref(),
+                        slot.persisted_spectrum.as_ref(),
+                        slot.extra_spectra.as_slice(),
+                    )
+                };
+                bruker_opt.is_some_and(|s| s.spectrum_id == candidate)
+                    || persisted_opt.is_some_and(|s| s.meta.id == candidate)
+                    || extras.iter().any(|s| s.id == candidate)
+            });
+            if !used {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Clones a spectrum (`spectrum_id`) from any compound in the study onto `target_compound_id`
+    /// (as primary slot spectrum if target has none, or into `extra_spectra` if it already has
+    /// one, with a fresh ID) so users can compare/reuse spectra across compounds without
+    /// reloading from disk (Issue #20).
+    pub fn copy_spectrum_to_compound(
+        &mut self,
+        spectrum_id: &str,
+        target_compound_id: &str,
+    ) -> Result<StudyStateDto, String> {
+        let src_id = spectrum_id.trim();
+        let target_idx = self.slot_index(target_compound_id.trim())?;
+
+        enum FoundSpectrum {
+            PrimaryBruker {
+                session: Box<LoadedBrukerSession>,
+                multiplets: Vec<MultipletRecord>,
+                manual_peaks: Vec<ManualPeakDto>,
+            },
+            PrimaryPersisted {
+                record: Box<SpectrumRecord>,
+                multiplets: Vec<MultipletRecord>,
+                manual_peaks: Vec<ManualPeakDto>,
+            },
+            Extra(Box<CompoundSpectrumRecord>),
+        }
+
+        let mut found: Option<FoundSpectrum> = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let (bruker_opt, persisted_opt, mults, peaks, extras) = if i == self.active_slot {
+                (
+                    self.bruker.as_ref(),
+                    self.persisted_spectrum.as_ref(),
+                    self.multiplets.as_slice(),
+                    self.manual_peaks.as_slice(),
+                    self.extra_spectra.as_slice(),
+                )
+            } else {
+                (
+                    slot.bruker.as_ref(),
+                    slot.persisted_spectrum.as_ref(),
+                    slot.multiplets.as_slice(),
+                    slot.manual_peaks.as_slice(),
+                    slot.extra_spectra.as_slice(),
+                )
+            };
+
+            if let Some(sess) = bruker_opt
+                && sess.spectrum_id == src_id
+            {
+                found = Some(FoundSpectrum::PrimaryBruker {
+                    session: Box::new(sess.clone()),
+                    multiplets: mults.to_vec(),
+                    manual_peaks: peaks.to_vec(),
+                });
+                break;
+            }
+            if let Some(pers) = persisted_opt
+                && pers.meta.id == src_id
+            {
+                found = Some(FoundSpectrum::PrimaryPersisted {
+                    record: Box::new(pers.clone()),
+                    multiplets: mults.to_vec(),
+                    manual_peaks: peaks.to_vec(),
+                });
+                break;
+            }
+            if let Some(rec) = extras.iter().find(|r| r.id == src_id) {
+                found = Some(FoundSpectrum::Extra(Box::new(rec.clone())));
+                break;
+            }
+        }
+
+        let Some(found) = found else {
+            return Err(format!("spectrum `{spectrum_id}` not found in study"));
+        };
+
+        let clone_fresh_mults = |src: Vec<MultipletRecord>| -> Vec<MultipletRecord> {
+            src.into_iter()
+                .map(|mut m| {
+                    m.id = Uuid::now_v7();
+                    m
+                })
+                .collect()
+        };
+        let clone_fresh_peaks = |src: Vec<ManualPeakDto>| -> Vec<ManualPeakDto> {
+            src.into_iter()
+                .map(|mut p| {
+                    p.id = format!("pk_{}", Uuid::now_v7());
+                    p
+                })
+                .collect()
+        };
+
+        let target_label = if target_idx == self.active_slot {
+            self.properties.label.clone()
+        } else {
+            self.slots[target_idx].label.clone()
+        };
+        let target_has_primary = if target_idx == self.active_slot {
+            self.bruker.is_some() || self.persisted_spectrum.is_some()
+        } else {
+            self.slots[target_idx].bruker.is_some()
+                || self.slots[target_idx].persisted_spectrum.is_some()
+        };
+
+        let spec_name: String;
+        match found {
+            FoundSpectrum::PrimaryBruker {
+                session,
+                multiplets,
+                manual_peaks,
+            } => {
+                let mut session = *session;
+                let new_id = self.fresh_spectrum_id_for_study(&session.exp.acqus.nuc1);
+                session.spectrum_id = new_id.clone();
+                spec_name = session.name.clone();
+                let fresh_mults = clone_fresh_mults(multiplets);
+                let fresh_peaks = clone_fresh_peaks(manual_peaks);
+                let cal = infer_calibration_scale(&fresh_mults);
+                if !target_has_primary {
+                    if target_idx == self.active_slot {
+                        self.bruker = Some(session);
+                        self.persisted_spectrum = None;
+                        self.multiplets = fresh_mults;
+                        self.manual_peaks = fresh_peaks;
+                        self.calibration_factor = cal;
+                        self.integral_biases.clear();
+                        self.active_extra_spectrum_id = None;
+                        self.sync_nmr1_snapshot();
+                    } else {
+                        let slot = &mut self.slots[target_idx];
+                        slot.bruker = Some(session);
+                        slot.persisted_spectrum = None;
+                        slot.multiplets = fresh_mults;
+                        slot.manual_peaks = fresh_peaks;
+                        slot.calibration_factor = cal;
+                        slot.integral_biases.clear();
+                        slot.active_extra_spectrum_id = None;
+                    }
+                } else {
+                    let rec = compound_spectrum_record_from_session(
+                        session,
+                        fresh_mults,
+                        fresh_peaks,
+                    );
+                    if target_idx == self.active_slot {
+                        self.extra_spectra.push(rec);
+                    } else {
+                        self.slots[target_idx].extra_spectra.push(rec);
+                    }
+                }
+            }
+            FoundSpectrum::PrimaryPersisted {
+                record,
+                multiplets,
+                manual_peaks,
+            } => {
+                let mut record = *record;
+                let new_id = self.fresh_spectrum_id_for_study(&record.meta.nucleus);
+                record.meta.id = new_id.clone();
+                spec_name = record.meta.id.clone();
+                let fresh_mults = clone_fresh_mults(multiplets);
+                let fresh_peaks = clone_fresh_peaks(manual_peaks);
+                record.multiplets = fresh_mults.clone();
+                let cal = infer_calibration_scale(&fresh_mults);
+                if !target_has_primary {
+                    if target_idx == self.active_slot {
+                        self.bruker = None;
+                        self.persisted_spectrum = Some(record);
+                        self.multiplets = fresh_mults;
+                        self.manual_peaks = fresh_peaks;
+                        self.calibration_factor = cal;
+                        self.integral_biases.clear();
+                        self.active_extra_spectrum_id = None;
+                        self.sync_nmr1_snapshot();
+                    } else {
+                        let slot = &mut self.slots[target_idx];
+                        slot.bruker = None;
+                        slot.persisted_spectrum = Some(record);
+                        slot.multiplets = fresh_mults;
+                        slot.manual_peaks = fresh_peaks;
+                        slot.calibration_factor = cal;
+                        slot.integral_biases.clear();
+                        slot.active_extra_spectrum_id = None;
+                    }
+                } else {
+                    let rec =
+                        compound_spectrum_record_from_persisted(record, fresh_mults, fresh_peaks);
+                    if target_idx == self.active_slot {
+                        self.extra_spectra.push(rec);
+                    } else {
+                        self.slots[target_idx].extra_spectra.push(rec);
+                    }
+                }
+            }
+            FoundSpectrum::Extra(rec) => {
+                let mut rec = *rec;
+                let new_id = self.fresh_spectrum_id_for_study(&rec.nucleus);
+                rec.id = new_id.clone();
+                spec_name = rec.name.clone();
+                let fresh_mults = clone_fresh_mults(rec.multiplets);
+                let fresh_peaks = clone_fresh_peaks(rec.manual_peaks);
+                if let Some(ref mut sess) = rec.live_1d {
+                    sess.spectrum_id = new_id.clone();
+                }
+                if let Some(ref mut pers) = rec.persisted {
+                    pers.meta.id = new_id.clone();
+                    pers.multiplets = fresh_mults.clone();
+                }
+                if rec.kind == CompoundSpectrumKind::Nmr1D
+                    && !target_has_primary
+                    && (rec.live_1d.is_some() || rec.persisted.is_some())
+                {
+                    let cal = infer_calibration_scale(&fresh_mults);
+                    if target_idx == self.active_slot {
+                        self.bruker = rec.live_1d;
+                        self.persisted_spectrum = rec.persisted;
+                        self.multiplets = fresh_mults;
+                        self.manual_peaks = fresh_peaks;
+                        self.calibration_factor = cal;
+                        self.integral_biases.clear();
+                        self.active_extra_spectrum_id = None;
+                        self.sync_nmr1_snapshot();
+                    } else {
+                        let slot = &mut self.slots[target_idx];
+                        slot.bruker = rec.live_1d;
+                        slot.persisted_spectrum = rec.persisted;
+                        slot.multiplets = fresh_mults;
+                        slot.manual_peaks = fresh_peaks;
+                        slot.calibration_factor = cal;
+                        slot.integral_biases.clear();
+                        slot.active_extra_spectrum_id = None;
+                    }
+                } else {
+                    rec.multiplets = fresh_mults;
+                    rec.manual_peaks = fresh_peaks;
+                    if target_idx == self.active_slot {
+                        self.extra_spectra.push(rec);
+                    } else {
+                        self.slots[target_idx].extra_spectra.push(rec);
+                    }
+                }
+            }
+        }
+
+        self.mark_dirty();
+        Ok(self.study_state(format!("Copied spectrum {spec_name} to {target_label}")))
     }
 
     pub fn draft_experimental(&self, style: &str) -> Result<String, String> {
@@ -9318,6 +10074,8 @@ impl EngineCore {
         self.persisted_spectrum = None;
         self.active_extra_spectrum_id = None;
         self.multiplets.clear();
+        self.calibration_factor = None;
+        self.integral_biases.clear();
         self.manual_peaks.clear();
         // Only drop assignments targeting the replaced/reloaded spectrum; preserve parked spectra.
         self.assignments.retain(|link| link.spectrum_id != active_sid);
@@ -9357,6 +10115,8 @@ impl EngineCore {
             redo: Vec::new(),
             bruker: None,
             multiplets: Vec::new(),
+            calibration_factor: None,
+            integral_biases: BTreeMap::new(),
             manual_peaks: Vec::new(),
             assignments: Vec::new(),
             cached_rdkit_props: None,
@@ -9375,6 +10135,8 @@ impl EngineCore {
         self.last_select_seq = 0;
         self.bruker = None;
         self.multiplets.clear();
+        self.calibration_factor = None;
+        self.integral_biases.clear();
         self.manual_peaks.clear();
         self.assignments.clear();
         self.cached_rdkit_props = None;
@@ -9505,6 +10267,21 @@ fn build_spectra_dto(
     let mut sorted_manual_peaks = manual_peaks.to_vec();
     sorted_manual_peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
 
+    let title = extract_session_title(session);
+    let d1_s = session
+        .exp
+        .acq_params
+        .d1_s
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| parse_d1_from_acqus_raw(&session.exp.acqus_raw));
+    let aq_s = session
+        .exp
+        .acq_params
+        .aq_s
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| parse_aq_from_acqus(acq, &session.exp.acqus_raw));
+    let ns = parse_ns_from_acqus_raw(&session.exp.acqus_raw);
+
     SpectraLoadedDto {
         loaded_path: session.public_source_path().unwrap_or_default(),
         name: session.name.clone(),
@@ -9537,7 +10314,281 @@ fn build_spectra_dto(
         window_ssb,
         manual_baseline_knots_ppm: session.manual_baseline_knots_ppm.clone(),
         manual_peaks: sorted_manual_peaks,
+        title,
+        d1_s,
+        aq_s,
+        ns,
         elapsed_ms,
+    }
+}
+
+fn infer_calibration_scale(multiplets: &[MultipletRecord]) -> Option<f64> {
+    multiplets.iter().find_map(|m| {
+        let nh = m.n_h.filter(|v| v.is_finite() && *v > 0.0)?;
+        (m.raw_area.is_finite() && m.raw_area.abs() > 1e-30).then(|| nh / m.raw_area.abs())
+    })
+}
+
+/// Computes linear-chord + interactive `(bias, slope)` baseline-subtracted raw area over
+/// `spec[lo..=hi]`, matching `nmr_dsp::integrate_region(..., true)` exactly when `bias == 0`
+/// and `slope == 0`.
+fn integrate_region_with_bias_slope(
+    spec: &[f64],
+    sw_hz: f64,
+    sf_mhz: f64,
+    k_start: usize,
+    k_end: usize,
+    bias: f64,
+    slope: f64,
+) -> f64 {
+    let n = spec.len();
+    let sw_ppm = sw_hz / sf_mhz;
+    if n == 0
+        || !(sw_hz.is_finite() && sw_hz > 0.0)
+        || !(sf_mhz.is_finite() && sf_mhz > 0.0)
+        || !(sw_ppm.is_finite() && sw_ppm > 0.0)
+    {
+        return 0.0;
+    }
+    let lo = k_start.min(k_end).min(n - 1);
+    let hi = k_start.max(k_end).min(n - 1);
+    if lo == hi {
+        return 0.0;
+    }
+    let ppm_per_bin = sw_ppm / n as f64;
+    let y_lo = if spec[lo].is_finite() { spec[lo] } else { 0.0 };
+    let y_hi = if spec[hi].is_finite() { spec[hi] } else { 0.0 };
+
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &v in &spec[lo..=hi] {
+        if v.is_finite() {
+            if v < min_y {
+                min_y = v;
+            }
+            if v > max_y {
+                max_y = v;
+            }
+        }
+    }
+    let region_range = if min_y.is_finite() && max_y.is_finite() {
+        (max_y - min_y).max(0.0)
+    } else {
+        0.0
+    };
+    let spec_max_abs = spec
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    let span_y = region_range.max(0.05 * spec_max_abs).max(1e-9);
+
+    let b0 = y_lo;
+    let b1 = y_hi - y_lo;
+    let b0_adj = b0 - bias * span_y * 0.5;
+    let b1_adj = b1 + slope * span_y * 0.5;
+
+    let count = hi - lo;
+    let inv_count = 1.0 / count as f64;
+    let mut prev = y_lo - b0_adj;
+    let mut sum = 0.0_f64;
+    for k in 1..=count {
+        let u = k as f64 * inv_count;
+        let y = spec[lo + k];
+        let y_clean = if y.is_finite() { y } else { 0.0 };
+        let cur = y_clean - (b0_adj + b1_adj * u);
+        sum += 0.5 * (prev + cur);
+        prev = cur;
+    }
+    let raw_area = sum * ppm_per_bin;
+    if raw_area.is_finite() { raw_area } else { 0.0 }
+}
+
+fn binomial_heights(n: usize) -> Vec<f64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut c = 1.0_f64;
+    for k in 0..n {
+        if k > 0 {
+            c = c * (n - k) as f64 / k as f64;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn clean_title_text(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(lines.join(" · "))
+}
+
+fn extract_session_title(session: &LoadedBrukerSession) -> Option<String> {
+    // 1. Embedded Bruker `pdata/<n>/title` inside `raw_files`.
+    for (k, bytes) in &session.raw_files {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("pdata/") && lower.ends_with("/title") {
+            let text = String::from_utf8_lossy(bytes);
+            if let Some(clean) = clean_title_text(&text) {
+                return Some(clean);
+            }
+        }
+    }
+    // 2. Live Bruker `pdata/1/title` (or resolved `pdata/<n>/title`) on disk.
+    for base in [&session.exp.dir, &session.path] {
+        let direct = base.join("pdata").join("1").join("title");
+        if direct.is_file()
+            && let Ok(meta) = std::fs::symlink_metadata(&direct)
+            && !meta.file_type().is_symlink()
+            && meta.len() <= 64 * 1024
+            && let Ok(bytes) = std::fs::read(&direct)
+            && let Some(clean) = clean_title_text(&String::from_utf8_lossy(&bytes))
+        {
+            return Some(clean);
+        }
+        if let Some((_, pdir)) = spectra_io::resolve_pdata_dir(base, None)
+            && let Some(title_path) = spectra_io::find_file_case_insensitive(&pdir, "title")
+            && let Ok(meta) = std::fs::symlink_metadata(&title_path)
+            && !meta.file_type().is_symlink()
+            && meta.len() <= 64 * 1024
+            && let Ok(bytes) = std::fs::read(&title_path)
+            && let Some(clean) = clean_title_text(&String::from_utf8_lossy(&bytes))
+        {
+            return Some(clean);
+        }
+    }
+    // 3. JCAMP / Varian / Bruker `##TITLE=` header (ignoring boilerplate TopSpin headers).
+    if let Some(t) = session.exp.acqus_raw.get_str("TITLE") {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("Parameter file,") {
+            return Some(trimmed.to_owned());
+        }
+    }
+    // 4. Fallback to session display name.
+    (!session.name.trim().is_empty()).then(|| session.name.trim().to_owned())
+}
+
+fn parse_d1_from_acqus_raw(raw: &spectra_io::jcamp::ParamSet) -> Option<f64> {
+    if let Some(spectra_io::jcamp::ParamValue::Array(items)) = raw.get("D")
+        && let Some(v) = items
+            .get(1)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        return Some(v);
+    }
+    raw.get_f64("D1").filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn parse_aq_from_acqus(
+    acq: &spectra_io::bruker::AcquisitionParams,
+    raw: &spectra_io::jcamp::ParamSet,
+) -> Option<f64> {
+    if let Some(v) = raw.get_f64("AQ").filter(|v| v.is_finite() && *v > 0.0) {
+        return Some(v);
+    }
+    (acq.td >= 2 && acq.sw_hz.is_finite() && acq.sw_hz > 0.0)
+        .then(|| acq.td as f64 / (2.0 * acq.sw_hz))
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_ns_from_acqus_raw(raw: &spectra_io::jcamp::ParamSet) -> Option<u32> {
+    raw.get_f64("NS")
+        .filter(|v| v.is_finite() && *v >= 1.0 && *v <= u32::MAX as f64)
+        .map(|v| v.round() as u32)
+}
+
+fn study_1d_trace_from_session(
+    id: &str,
+    compound_id: &str,
+    compound_label: &str,
+    label: &str,
+    session: &LoadedBrukerSession,
+    is_active: bool,
+    max_points: usize,
+) -> Study1DTraceDto {
+    let p = &session.processed;
+    let n = p.real.len();
+    let (ppm_points, intensities) = if n == 0 {
+        (Vec::new(), Vec::new())
+    } else if n <= max_points {
+        let ppms = (0..n).map(|k| p.ppm_at(k as f64)).collect();
+        let ys = p
+            .real
+            .iter()
+            .copied()
+            .map(|v| if v.is_finite() { v } else { 0.0 })
+            .collect();
+        (ppms, ys)
+    } else {
+        // Peak-preserving min/max bucket decimation (<= max_points, descending ppm).
+        let bins = (max_points / 2).max(1);
+        let mut ppms = Vec::with_capacity(bins * 2);
+        let mut ys = Vec::with_capacity(bins * 2);
+        for b in 0..bins {
+            let start = b * n / bins;
+            let end = ((b + 1) * n / bins).max(start + 1).min(n);
+            let mut min_idx = start;
+            let mut max_idx = start;
+            let mut min_val = f64::INFINITY;
+            let mut max_val = f64::NEG_INFINITY;
+            for k in start..end {
+                let v = p.real[k];
+                let v_clean = if v.is_finite() { v } else { 0.0 };
+                if v_clean < min_val {
+                    min_val = v_clean;
+                    min_idx = k;
+                }
+                if v_clean > max_val {
+                    max_val = v_clean;
+                    max_idx = k;
+                }
+            }
+            if min_idx == max_idx {
+                ppms.push(p.ppm_at(min_idx as f64));
+                ys.push(min_val);
+            } else if min_idx < max_idx {
+                ppms.push(p.ppm_at(min_idx as f64));
+                ys.push(min_val);
+                ppms.push(p.ppm_at(max_idx as f64));
+                ys.push(max_val);
+            } else {
+                ppms.push(p.ppm_at(max_idx as f64));
+                ys.push(max_val);
+                ppms.push(p.ppm_at(min_idx as f64));
+                ys.push(min_val);
+            }
+        }
+        (ppms, ys)
+    };
+
+    let nucleus = {
+        let raw = session.exp.acqus.nuc1.trim().trim_matches(['<', '>']);
+        if raw.is_empty() {
+            "1H".to_owned()
+        } else {
+            raw.to_owned()
+        }
+    };
+    Study1DTraceDto {
+        id: id.to_owned(),
+        compound_id: compound_id.to_owned(),
+        compound_label: compound_label.to_owned(),
+        label: label.to_owned(),
+        nucleus,
+        sf_mhz: p.sf_mhz,
+        solvent: session.exp.acqus.solvent.clone(),
+        is_active,
+        ppm_points,
+        intensities,
     }
 }
 
@@ -10826,6 +11877,9 @@ fn collect_bruker_raw_files(exp_dir: &Path) -> BTreeMap<String, Vec<u8>> {
             if let Some(procs) = spectra_io::find_file_case_insensitive(&pdir, "procs") {
                 let _ = try_read(&format!("pdata/{procno}/procs"), procs);
             }
+            if let Some(title) = spectra_io::find_file_case_insensitive(&pdir, "title") {
+                let _ = try_read(&format!("pdata/{procno}/title"), title);
+            }
             // Always include `1r` alongside `procs` when within the cap so `resolve_pdata_dir`
             // finds `procs` on `.chemz` reopen (preserving `SF`/`OFFSET` calibration with 0 drift).
             if let Some(r1) = spectra_io::find_file_case_insensitive(&pdir, "1r") {
@@ -11187,7 +12241,22 @@ fn restore_bruker_session_from_record(
     })
 }
 
-fn multiplet_to_dto(m: &MultipletRecord) -> MultipletDto {
+fn multiplet_to_dto(
+    m: &MultipletRecord,
+    sf_mhz: f64,
+    bias_slope: Option<(f64, f64)>,
+) -> MultipletDto {
+    let lines_ppm = if sf_mhz.is_finite() && sf_mhz > 0.0 {
+        m.lines_hz
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|hz| hz / sf_mhz)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (bias, slope) = bias_slope.unwrap_or((0.0, 0.0));
     MultipletDto {
         id: m.id.to_string(),
         k_start: m.k_start,
@@ -11198,9 +12267,12 @@ fn multiplet_to_dto(m: &MultipletRecord) -> MultipletDto {
         raw_area: m.raw_area,
         n_h: m.n_h,
         lines_hz: m.lines_hz.clone(),
+        lines_ppm,
         multiplicity: m.multiplicity.clone(),
         j_hz: m.j_hz.clone(),
         label: m.label.clone(),
+        bias,
+        slope,
     }
 }
 
@@ -12317,9 +13389,12 @@ mod tests {
             raw_area: 100.0,
             n_h: Some(3.0),
             lines_hz: vec![3630.0],
+            lines_ppm: vec![7.26],
             multiplicity: "s".into(),
             j_hz: vec![],
             label: Some("M1".into()),
+            bias: 0.0,
+            slope: 0.0,
         };
         let json_val = serde_json::to_value(&dto).unwrap();
         assert_eq!(json_val["normalized_h"], 3.0);
@@ -15547,5 +16622,283 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn issue12_backend_manual_integral_autocal_bias_slope_classify_lines_ppm_acq_meta_traces_and_copy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-issue12-backend-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Build a synthetic 500 MHz 1H spectrum with a doublet (7.0 Hz) at 7.20 ppm and
+        //    a triplet (7.0 Hz, 1:2:1) at 4.00 ppm.
+        let n = 4096usize;
+        let sf = 500.0_f64;
+        let ppm_hi = 10.0_f64;
+        let ppm_lo = 0.0_f64;
+        let j_ppm = 7.0 / sf; // 0.014 ppm
+        let lw = 0.002_f64;
+        let mut ppm_axis = Vec::with_capacity(n);
+        let mut intensities = Vec::with_capacity(n);
+        for k in 0..n {
+            let ppm = ppm_hi - (k as f64 / (n - 1) as f64) * (ppm_hi - ppm_lo);
+            ppm_axis.push(ppm);
+            let lorentz = |center: f64, amp: f64| -> f64 {
+                let d = (ppm - center) / lw;
+                amp / (1.0 + d * d)
+            };
+            let y = lorentz(7.20 + 0.5 * j_ppm, 100.0)
+                + lorentz(7.20 - 0.5 * j_ppm, 100.0)
+                + lorentz(4.00 + j_ppm, 60.0)
+                + lorentz(4.00, 120.0)
+                + lorentz(4.00 - j_ppm, 60.0);
+            intensities.push(y);
+        }
+        let jdx_path = tmp.join("synth_500mhz.jdx");
+        std::fs::write(
+            &jdx_path,
+            "##TITLE= Synth 500 MHz Test\n\
+             ##$D1= 2.5\n\
+             ##$AQ= 3.2768\n\
+             ##$NS= 16\n\
+             ##$PULPROG= <zg30>\n\
+             ##END=\n",
+        )
+        .unwrap();
+
+        let spec_1h = crate::multi_spectra_import::ImportedSpectrum1D {
+            vendor: crate::multi_spectra_import::DetectedVendorFormat::JcampDx,
+            title: "Synth 500 MHz Test".to_owned(),
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: sf,
+            solvent: Some("CDCl3".to_owned()),
+            ppm_axis,
+            intensities,
+            is_frequency_domain: true,
+            raw_fid_re: None,
+            raw_fid_im: None,
+            sweep_width_hz: Some(sf * 10.0),
+            o1p_ppm: Some(5.0),
+            pulprog: Some("zg30".to_owned()),
+            te_kelvin: Some(298.15),
+            source_label: "JCAMP-DX · synth_500mhz.jdx".to_owned(),
+        };
+
+        let mut e = EngineCore::new();
+        let res = e
+            .install_imported_spectrum_1d(&spec_1h, &jdx_path, None, true)
+            .expect("install 500 MHz 1H");
+
+        // Issue #8: Acquisition metadata populated on SpectraLoadedDto.
+        assert_eq!(res.loaded.title.as_deref(), Some("Synth 500 MHz Test"));
+        assert_eq!(res.loaded.pulprog, "zg30");
+        assert!((res.loaded.d1_s.unwrap() - 2.5).abs() < 1e-6);
+        assert!((res.loaded.aq_s.unwrap() - 3.2768).abs() < 1e-6);
+        assert_eq!(res.loaded.ns, Some(16));
+
+        // Issue #5: First manual integral auto-calibrates to 1.00 right away!
+        let m_after_1 = e
+            .add_integral_region(7.35, 7.05)
+            .expect("add 1st manual integral");
+        assert_eq!(m_after_1.len(), 1);
+        let id_doublet = m_after_1[0].id.clone();
+        assert!(
+            (m_after_1[0].n_h.expect("first manual integral calibrated") - 1.0).abs() < 1e-6,
+            "first manual integral must auto-calibrate to 1.00, got {:?}",
+            m_after_1[0].n_h
+        );
+
+        // Second manual integral inherits calibration scale (~1.2x area for 60+120+60 vs 100+100).
+        let m_after_2 = e
+            .add_integral_region(4.15, 3.85)
+            .expect("add 2nd manual integral");
+        assert_eq!(m_after_2.len(), 2);
+        let m_triplet = m_after_2
+            .iter()
+            .find(|m| m.id != id_doublet)
+            .expect("triplet region");
+        let id_triplet = m_triplet.id.clone();
+        assert!(
+            m_triplet.n_h.is_some_and(|v| v > 0.5 && v < 2.0),
+            "second manual integral should scale cleanly, got {:?}",
+            m_triplet.n_h
+        );
+
+        // Issue #9: Dragging bias and slope changes raw_area and relative_integral (`n_h`),
+        // and resetting (0, 0) restores exact original area & 1.00 integral!
+        let orig_doublet_nh = m_after_1[0].n_h.unwrap();
+        let biased = e
+            .update_integral_bias(&id_doublet, 0.25, 0.0)
+            .expect("apply bias");
+        let biased_doublet = biased.iter().find(|m| m.id == id_doublet).unwrap();
+        assert!(
+            (biased_doublet.n_h.unwrap() - orig_doublet_nh).abs() > 0.05,
+            "positive bias must change relative_integral: orig={orig_doublet_nh}, biased={:?}",
+            biased_doublet.n_h
+        );
+        assert!((biased_doublet.bias - 0.25).abs() < 1e-9);
+
+        let sloped = e
+            .update_integral_bias(&id_doublet, 0.0, 0.40)
+            .expect("apply slope");
+        let sloped_doublet = sloped.iter().find(|m| m.id == id_doublet).unwrap();
+        assert!(
+            (sloped_doublet.n_h.unwrap() - orig_doublet_nh).abs() > 0.05,
+            "positive slope must change relative_integral: orig={orig_doublet_nh}, sloped={:?}",
+            sloped_doublet.n_h
+        );
+        assert!((sloped_doublet.slope - 0.40).abs() < 1e-9);
+
+        let reset = e
+            .update_integral_bias(&id_doublet, 0.0, 0.0)
+            .expect("reset bias/slope");
+        let reset_doublet = reset.iter().find(|m| m.id == id_doublet).unwrap();
+        assert!(
+            (reset_doublet.n_h.unwrap() - orig_doublet_nh).abs() < 1e-6,
+            "resetting (0, 0) must restore original integral: orig={orig_doublet_nh}, got={:?}",
+            reset_doublet.n_h
+        );
+
+        // Issue #14 & #18: Manual peak classification -> doublet (7.0 Hz) & triplet (7.0 Hz),
+        // exposing `lines_ppm` and leaving other multiplets untouched!
+        let d_peaks = [7.20 + 0.5 * j_ppm, 7.20 - 0.5 * j_ppm];
+        let after_d = e
+            .classify_multiplet_from_peaks(&id_doublet, &d_peaks)
+            .expect("classify doublet");
+        assert_eq!(after_d.len(), 2, "must not wipe other multiplets");
+        let d_dto = after_d.iter().find(|m| m.id == id_doublet).unwrap();
+        assert_eq!(d_dto.multiplicity, "d");
+        assert_eq!(d_dto.j_hz.len(), 1);
+        assert!(
+            (d_dto.j_hz[0] - 7.0).abs() < 0.05,
+            "expected J ≈ 7.0 Hz, got {:?}",
+            d_dto.j_hz
+        );
+        assert_eq!(d_dto.lines_ppm.len(), 2);
+        assert!((d_dto.lines_ppm[0] - d_peaks[0]).abs() < 1e-6);
+        assert!((d_dto.lines_ppm[1] - d_peaks[1]).abs() < 1e-6);
+
+        let t_peaks = [4.00 + j_ppm, 4.00, 4.00 - j_ppm];
+        let after_t = e
+            .classify_multiplet_from_peaks(&id_triplet, &t_peaks)
+            .expect("classify triplet");
+        assert_eq!(after_t.len(), 2, "must not wipe other multiplets");
+        let t_dto = after_t.iter().find(|m| m.id == id_triplet).unwrap();
+        assert_eq!(t_dto.multiplicity, "t");
+        assert_eq!(t_dto.j_hz.len(), 1);
+        assert!(
+            (t_dto.j_hz[0] - 7.0).abs() < 0.05,
+            "expected J ≈ 7.0 Hz, got {:?}",
+            t_dto.j_hz
+        );
+        assert_eq!(t_dto.lines_ppm.len(), 3);
+        // Verify doublet remained intact!
+        let d_still = after_t.iter().find(|m| m.id == id_doublet).unwrap();
+        assert_eq!(d_still.multiplicity, "d");
+
+        // Issue #8 (Bruker pdata/1/title + acqus NS/D1/AQ):
+        let bdir = tmp.join("bruker_meta_1h");
+        std::fs::create_dir_all(bdir.join("pdata").join("1")).unwrap();
+        std::fs::write(
+            bdir.join("pdata").join("1").join("title"),
+            "Sample 42a - CDCl3\n500 MHz 1H\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bdir.join("acqus"),
+            "##TITLE= Parameter file, TopSpin 4.1\n\
+             ##$TD= 512\n\
+             ##$DTYPA= 2\n\
+             ##$BYTORDA= 0\n\
+             ##$NC= 0\n\
+             ##$SW= 10.0\n\
+             ##$SW_h= 5000.0\n\
+             ##$SFO1= 500.0\n\
+             ##$BF1= 500.0\n\
+             ##$O1= 2500.0\n\
+             ##$DIGMOD= 0\n\
+             ##$DSPFVS= 0\n\
+             ##$DECIM= 0\n\
+             ##$AQ_mod= 3\n\
+             ##$NUC1= <1H>\n\
+             ##$SOLVENT= <CDCl3>\n\
+             ##$PULPROG= <zg30>\n\
+             ##$NS= 32\n\
+             ##$D= (0..3)\n\
+             0 1.5 0 0\n\
+             ##END=\n",
+        )
+        .unwrap();
+        let mut fid = Vec::with_capacity(512 * 8);
+        for k in 0..256usize {
+            let t = k as f64 / 5000.0;
+            let amp = (-10.0 * t).exp();
+            let ph = 2.0 * std::f64::consts::PI * 500.0 * t;
+            fid.extend_from_slice(&(amp * ph.cos()).to_le_bytes());
+            fid.extend_from_slice(&(amp * ph.sin()).to_le_bytes());
+        }
+        std::fs::write(bdir.join("fid"), &fid).unwrap();
+
+        let b_dto = e
+            .open_bruker_1d(bdir.to_str().unwrap())
+            .expect("open synthetic Bruker 1D");
+        assert_eq!(
+            b_dto.title.as_deref(),
+            Some("Sample 42a - CDCl3 · 500 MHz 1H")
+        );
+        assert_eq!(b_dto.pulprog, "zg30");
+        assert!((b_dto.d1_s.unwrap() - 1.5).abs() < 1e-6);
+        assert!((b_dto.aq_s.unwrap() - (512.0 / 10000.0)).abs() < 1e-6);
+        assert_eq!(b_dto.ns, Some(32));
+
+        // Issue #10, #13, #20: Study-wide 1D traces & copy_spectrum_to_compound!
+        let traces_before = e.get_study_1d_traces(512);
+        // Active compound now has the active Bruker 1D AND the parked JCAMP 1D in extra_spectra!
+        assert_eq!(traces_before.len(), 2);
+        assert!(traces_before.iter().any(|t| t.is_active));
+        assert!(traces_before.iter().all(|t| t.ppm_points.len() <= 512));
+        let active_spec_id = traces_before
+            .iter()
+            .find(|t| t.is_active)
+            .unwrap()
+            .id
+            .clone();
+
+        // Create a 2nd compound (blank) and copy the active spectrum onto it -> becomes primary!
+        let c2_state = e.new_compound();
+        let c2_id = c2_state.active_id.clone();
+        assert!(c2_state.spectra.is_none());
+
+        let after_copy_primary = e
+            .copy_spectrum_to_compound(&active_spec_id, &c2_id)
+            .expect("copy spectrum onto blank compound 2");
+        assert!(
+            after_copy_primary.spectra.is_some(),
+            "copying onto a blank compound must install it as primary slot spectrum"
+        );
+        let c2_specs = e.list_compound_spectra(Some(&c2_id)).unwrap();
+        assert_eq!(c2_specs.len(), 1);
+        assert_ne!(
+            c2_specs[0].id, active_spec_id,
+            "copied spectrum must receive a fresh spectrum ID"
+        );
+
+        // Copy again onto compound 2 (which already has a primary) -> goes into extra_spectra!
+        e.copy_spectrum_to_compound(&active_spec_id, &c2_id)
+            .expect("copy second spectrum into compound 2 extra_spectra");
+        let c2_specs_after = e.list_compound_spectra(Some(&c2_id)).unwrap();
+        assert_eq!(c2_specs_after.len(), 2);
+
+        // Study-wide traces now return all 4 1D spectra across both compounds!
+        let traces_all = e.get_study_1d_traces(1024);
+        assert_eq!(traces_all.len(), 4);
+        assert_eq!(traces_all.iter().filter(|t| t.is_active).count(), 1);
+        assert!(traces_all.iter().all(|t| t.ppm_points.len() <= 1024));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

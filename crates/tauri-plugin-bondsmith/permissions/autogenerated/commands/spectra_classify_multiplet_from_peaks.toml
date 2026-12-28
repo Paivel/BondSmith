@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-classify-multiplet-from-peaks"
+description = "Enables the spectra_classify_multiplet_from_peaks command without any pre-configured scope."
+commands.allow = ["spectra_classify_multiplet_from_peaks"]
+
+[[permission]]
+identifier = "deny-spectra-classify-multiplet-from-peaks"
+description = "Denies the spectra_classify_multiplet_from_peaks command without any pre-configured scope."
+commands.deny = ["spectra_classify_multiplet_from_peaks"]

@@ -52,7 +52,7 @@ describe("nmrHtmlExporter & external URL safety", () => {
 
     const html = exporter.generateAirgappedNmrHtml({
       title: `Title ${xssPayload}`,
-      bondsmithVersion: "1.3.1",
+      bondsmithVersion: "1.3.2",
       compounds: [
         {
           id: "c_xss",
@@ -118,7 +118,7 @@ describe("nmrHtmlExporter & external URL safety", () => {
     });
 
     // Explicit version is emitted
-    assert.match(html, /BondSmith v1\.3\.1/);
+    assert.match(html, /BondSmith v1\.3\.2/);
 
     // No innerHTML assignments anywhere in the emitted viewer script
     assert.equal(html.includes(".innerHTML"), false, "emitted viewer script must not use innerHTML");

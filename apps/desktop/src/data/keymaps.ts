@@ -268,6 +268,9 @@ const SPECTRA_BINDINGS: Record<string, KeyBinding> = {
   r: { scope: "Spectra", chord: "r", action: "spectra.manual_ref", description: "Manual Shift Reference (click peak)" },
   m: { scope: "Spectra", chord: "m", action: "spectra.analyze_multiplets", description: "Auto-Pick Peaks & Multiplets" },
   i: { scope: "Spectra", chord: "i", action: "spectra.integrate_mode", description: "Integrate Region Drag Mode" },
+  k: { scope: "Spectra", chord: "k", action: "spectra.manual_peak", description: "Manual Peak Picking (sticky)", keywords: "manual peak pick click add delete" },
+  "Shift+M": { scope: "Spectra", chord: "Shift+M", action: "spectra.toggle_2d_markers", description: "Toggle 2D Cross-Peak Markers", keywords: "2d cross peak markers hide show" },
+  "Shift+E": { scope: "Spectra", chord: "Shift+E", action: "spectra.preview_experimental", description: "Preview & Copy Experimental Text", keywords: "experimental text copy journal multiplet report" },
 };
 
 export function isEditableElement(target: EventTarget | null): boolean {
@@ -288,17 +291,23 @@ export function normalizeChord(e: KeyboardEvent): string {
   const mod = isMac ? e.metaKey : e.ctrlKey;
 
   let key = e.key;
+  const keyCodeMatch = /^Key([A-Z])$/.exec(e.code);
+  const digitCodeMatch = /^Digit([0-9])$/.exec(e.code);
   if (e.code === "Space" || key === " ") {
     key = "Space";
   } else if (e.code === "Equal" && mod) {
     key = "=";
   } else if (e.code === "Minus" && mod) {
     key = "-";
-  } else if (e.code.startsWith("Digit") && (e.shiftKey || mod || e.altKey)) {
-    key = e.code.slice(5);
-  } else if ((mod || e.altKey) && /^Key[A-Z]$/.test(e.code)) {
-    // macOS Option rewrites e.key ("c" -> "ç", "C" -> "Ç"): match ⌥ / ⌘ chords by physical e.code.
-    key = e.code.slice(3);
+  } else if (e.code === "Backslash" && mod) {
+    key = "\\";
+  } else if (digitCodeMatch) {
+    // Normalize physical digits independent of keyboard layout (Cyrillic/Greek/Hebrew/Korean/AZERTY).
+    key = digitCodeMatch[1]!;
+  } else if (keyCodeMatch) {
+    // Normalize physical letters independent of keyboard layout and macOS Option rewrites.
+    const letter = keyCodeMatch[1]!;
+    key = mod || e.altKey || e.shiftKey ? letter.toUpperCase() : letter.toLowerCase();
   } else if (key.length === 1 && /^[a-zA-Z]$/.test(key)) {
     key = mod || e.altKey || e.shiftKey ? key.toUpperCase() : key.toLowerCase();
   }

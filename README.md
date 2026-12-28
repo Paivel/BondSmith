@@ -14,13 +14,13 @@
 
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/bondsmith-commercial-poster.png" />
-    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.3.1 demo: Home Task Hub, ACS/RSC/Nature chemical drawing, 648,553-record offline Open Lookup, 1D/2D NMR, live-thinking AI copilot, and 90-second JACS Supporting Information" width="100%" />
+    <img src="assets/bondsmith-commercial.webp" alt="BondSmith v1.3.2 demo: Home Task Hub, ACS/RSC/Nature chemical drawing, 648,553-record offline Open Lookup, 1D/2D NMR, live-thinking AI copilot, and 90-second JACS Supporting Information" width="100%" />
   </picture>
 
   <p>
     <img src="https://img.shields.io/badge/license-MIT-c81e32?style=flat-square&labelColor=111318" alt="License: MIT" />
     <img src="https://img.shields.io/badge/copyleft-0%25%20GPL%2FLGPL%2FODbL-272c36?style=flat-square&labelColor=111318" alt="No GPL, LGPL, or ODbL code" />
-    <img src="https://img.shields.io/badge/v1.3.1-NMR%20%2B%20Open%20Lookup%20%2B%20Live%20AI-c81e32?style=flat-square&labelColor=111318" alt="Version 1.3.1" />
+    <img src="https://img.shields.io/badge/v1.3.2-NMR%20%2B%20Open%20Lookup%20%2B%20Live%20AI-c81e32?style=flat-square&labelColor=111318" alt="Version 1.3.2" />
   </p>
   <p>
     <sub><a href="https://jameshyojaelee.github.io/BondSmith/guide/">Guide book</a> · <a href="https://jameshyojaelee.github.io/BondSmith/download/">All downloads</a> · <a href="https://github.com/jameshyojaelee/BondSmith/releases">Releases</a> · <a href="https://openscienceinfra.com">Open Science Infra</a></sub>
@@ -108,6 +108,10 @@ If you use BondSmith in your research, please cite it:
 > Lee, J. H., & BondSmith Contributors. *BondSmith* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25662206
 
 This DOI covers all versions. To cite the exact version you used, take its DOI from the [Zenodo page](https://doi.org/10.5281/zenodo.25662206).
+
+## Acknowledgments
+
+Special thanks to [@Paivel](https://github.com/Paivel) (Pavel Sakharov) for thorough real-world 1D/2D Bruker NMR testing and detailed feedback in [Issue #12](https://github.com/jameshyojaelee/BondSmith/issues/12).
 
 ## License
 

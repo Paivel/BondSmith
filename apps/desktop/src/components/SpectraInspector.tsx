@@ -10,10 +10,13 @@ import {
   multipletDisplayLabel,
   multipletNormalizedH,
   type BrukerExperiment,
+  type CompoundSummary,
   type DevBmrbFixture,
   type ExperimentalStyle,
+  type ManualPeakDto,
   type MultipletDto,
   type SpectraExportFigureRequest,
+  type Study1DTraceDto,
 } from "../ipc/client";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
 import {
@@ -174,6 +177,23 @@ export interface External1DProjectionOption {
   readonly isSigned?: boolean;
 }
 
+export interface SpectraAcqMeta {
+  readonly title?: string | null;
+  readonly pulprog?: string | null;
+  readonly d1_s?: number | null;
+  readonly aq_s?: number | null;
+  readonly ns?: number | null;
+}
+
+export interface OverlayTraceTransformItem {
+  readonly id: string;
+  readonly label: string;
+  readonly color: string;
+  readonly visible: boolean;
+  readonly ppmOffset: number;
+  readonly scaleY: number;
+}
+
 export interface SpectraInspectorProps {
   readonly state: SpectraState;
   readonly multiplets: readonly MultipletDto[];
@@ -191,11 +211,24 @@ export interface SpectraInspectorProps {
   readonly onLoadBrukerFolder: (folderPath: string) => void;
   readonly onPickBrukerFolder: () => void;
   readonly onPickBrukerFile: () => void;
+  readonly onPickBrukerFiles?: () => void;
+  readonly onLoad2DFolder?: () => void;
+  readonly onOpen2DFile?: () => void;
   readonly experiments: readonly BrukerExperiment[];
   readonly onSelectExperiment: (exp: BrukerExperiment) => void;
+  readonly acqMeta?: SpectraAcqMeta | null;
   readonly stackMode?: SpectraStackMode;
   readonly onChangeStackMode?: (mode: SpectraStackMode) => void;
   readonly overlayItems?: readonly SpectraOverlayItem[];
+  readonly overlayTransformItems?: readonly OverlayTraceTransformItem[];
+  readonly study1DTraces?: readonly Study1DTraceDto[];
+  readonly overlayLocked?: boolean;
+  readonly onAddStudyTraceToOverlay?: (traceId: string) => void;
+  readonly onUpdateOverlayTransform?: (
+    traceId: string,
+    patch: { readonly ppmOffset?: number; readonly scaleY?: number },
+  ) => void;
+  readonly onToggleOverlayLock?: () => void;
   readonly onToggleOverlayVisible?: (id: string) => void;
   readonly onRemoveOverlay?: (id: string) => void;
   readonly onAddOverlaySpectrum?: () => void;
@@ -219,10 +252,16 @@ export interface SpectraInspectorProps {
   readonly onClearBaselineKnots?: () => void;
   // v0.5-v1.0 Manual Peak & Multiplet Editing
   readonly manualPeakMode?: boolean;
+  readonly manualPeaks?: readonly ManualPeakDto[];
   readonly onToggleManualPeakMode?: (active: boolean) => void;
   readonly onEditMultiplet?: (id: string, patch: MultipletEditPatch) => void;
   readonly onMergeMultiplets?: (ids: readonly string[]) => void;
   readonly onSplitMultiplet?: (id: string, splitPpm?: number) => void;
+  readonly onClassifyMultipletFromPeaks?: (
+    multipletId: string,
+    peakPpms: readonly number[],
+  ) => void;
+  readonly onPreviewExperimental?: () => void;
   // v0.5-v1.0 Fulmer Trace Impurities
   readonly impurities?: readonly TraceImpurityDto[];
   readonly showImpurityBadges?: boolean;
@@ -249,10 +288,20 @@ export interface SpectraInspectorProps {
   readonly contourPolarity?: ContourPolarityMode;
   readonly onChangeContourPolarity?: (polarity: ContourPolarityMode) => void;
   readonly onPick2DCrossPeaks?: () => void;
+  readonly onClearAll2DPeaks?: () => void;
+  readonly show2DMarkers?: boolean;
+  readonly onToggleShow2DMarkers?: (show: boolean) => void;
+  readonly autoPick2DOnOpen?: boolean;
+  readonly onToggleAutoPick2DOnOpen?: (enabled: boolean) => void;
   readonly onJoint1D2DAutoAssign?: () => void;
   readonly crossPeaks2D?: readonly CrossPeak2DDto[];
   readonly onFocusCrossPeak2D?: (peak: CrossPeak2DDto) => void;
   readonly onDeleteCrossPeak2D?: (id: string) => void;
+  // Issue #13: Copy Spectrum Across Compounds & Reaction Kinetics Series
+  readonly studyCompounds?: readonly CompoundSummary[];
+  readonly activeCompoundId?: string | null;
+  readonly onCopySpectrumToCompound?: (targetCompoundId: string) => void;
+  readonly onOpenKineticsSeries?: () => void;
   // Phase 0A/1/2: 2D Processing, NUS IST-S, F1 Folding & Docked External 1D Projections
   readonly process2DParams?: Partial<Process2DParams>;
   readonly process2DBusy?: boolean;
@@ -718,11 +767,21 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onLoadBrukerFolder,
   onPickBrukerFolder,
   onPickBrukerFile,
+  onPickBrukerFiles,
+  onLoad2DFolder,
+  onOpen2DFile,
   experiments,
   onSelectExperiment,
+  acqMeta,
   stackMode,
   onChangeStackMode,
   overlayItems,
+  overlayTransformItems,
+  study1DTraces,
+  overlayLocked = false,
+  onAddStudyTraceToOverlay,
+  onUpdateOverlayTransform,
+  onToggleOverlayLock,
   onToggleOverlayVisible,
   onRemoveOverlay,
   onAddOverlaySpectrum,
@@ -744,10 +803,13 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onAddBaselineKnot,
   onClearBaselineKnots,
   manualPeakMode,
+  manualPeaks,
   onToggleManualPeakMode,
   onEditMultiplet,
   onMergeMultiplets,
   onSplitMultiplet,
+  onClassifyMultipletFromPeaks,
+  onPreviewExperimental,
   impurities,
   showImpurityBadges,
   onToggleImpurityBadges,
@@ -770,10 +832,19 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   contourPolarity,
   onChangeContourPolarity,
   onPick2DCrossPeaks,
+  onClearAll2DPeaks,
+  show2DMarkers = true,
+  onToggleShow2DMarkers,
+  autoPick2DOnOpen = true,
+  onToggleAutoPick2DOnOpen,
   onJoint1D2DAutoAssign,
   crossPeaks2D,
   onFocusCrossPeak2D,
   onDeleteCrossPeak2D,
+  studyCompounds,
+  activeCompoundId,
+  onCopySpectrumToCompound,
+  onOpenKineticsSeries,
   process2DParams,
   process2DBusy = false,
   onRun2DProcess,
@@ -802,6 +873,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const [calId, setCalId] = useState<string | null>(null);
   const [calVal, setCalVal] = useState<string>("1.0");
   const [localStackSpacing, setLocalStackSpacing] = useState<number>(35);
+  const [copyTargetCompoundId, setCopyTargetCompoundId] = useState<string>("");
 
   // Processing & apodization local fallbacks (controlled props override when passed)
   const [localWindow, setLocalWindow] = useState<ApodizationWindowKind>("EM");
@@ -1103,13 +1175,39 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               ? "1D NMR Input"
               : "Bruker 1D FID Input"}
         </div>
-        <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
-          Open Bruker Folder…
-        </button>
-        <button type="button" className="secondary-btn wide" onClick={onPickBrukerFile}>
-          Open ZIP / File…
-        </button>
-        {onOpenMultiVendorFile && (
+        {is2DMode ? (
+          <>
+            <button
+              type="button"
+              className="primary-btn wide"
+              onClick={onLoad2DFolder ?? onPickBrukerFolder}
+            >
+              Load 2D Folder…
+            </button>
+            <button
+              type="button"
+              className="secondary-btn wide"
+              onClick={onOpen2DFile ?? onPickBrukerFile}
+            >
+              Open 2D ZIP / File…
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
+              Open Bruker Folder…
+            </button>
+            <button
+              type="button"
+              className="secondary-btn wide"
+              onClick={onPickBrukerFiles ?? onPickBrukerFile}
+              title="Open one or multiple Bruker .zip archives, FIDs, or 1D spectrum files"
+            >
+              {onPickBrukerFiles ? "Open ZIP / Files…" : "Open ZIP / File…"}
+            </button>
+          </>
+        )}
+        {onOpenMultiVendorFile && !is2DMode && (
           <button
             type="button"
             className="secondary-btn wide"
@@ -1119,6 +1217,68 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             Open JCAMP / Varian / CSV
           </button>
         )}
+        {!is2DMode && (onOpen2DFile || onOpenKineticsSeries) && (
+          <div className="inspector-row-actions" style={{ marginTop: 4 }}>
+            {onOpen2DFile && (
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+                onClick={onOpen2DFile}
+                title="Open a 2D Bruker .zip archive or .ft2 file"
+              >
+                Open 2D ZIP / File…
+              </button>
+            )}
+            {onOpenKineticsSeries && (
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+                onClick={onOpenKineticsSeries}
+                title="Stack 1D timepoint spectra and fit 1st-order reaction kinetics"
+              >
+                Series &amp; Kinetics…
+              </button>
+            )}
+          </div>
+        )}
+        {studyCompounds && studyCompounds.length >= 2 && onCopySpectrumToCompound && (() => {
+          const otherCompounds = studyCompounds.filter((c) => c.id !== activeCompoundId);
+          if (otherCompounds.length === 0) return null;
+          const selectedTarget =
+            otherCompounds.some((c) => c.id === copyTargetCompoundId)
+              ? copyTargetCompoundId
+              : otherCompounds[0]!.id;
+          return (
+            <div className="bs-spec-field" style={{ marginTop: 6 }}>
+              <span className="bs-spec-label">Copy Spectrum to Compound</span>
+              <div style={{ display: "flex", gap: 4 }}>
+                <select
+                  className="solvent-select"
+                  style={{ flex: 1, minWidth: 0 }}
+                  aria-label="Target compound for spectrum copy"
+                  value={selectedTarget}
+                  onChange={(e) => setCopyTargetCompoundId(e.target.value)}
+                >
+                  {otherCompounds.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  style={{ fontSize: 10.5, padding: "4px 8px", flexShrink: 0 }}
+                  onClick={() => onCopySpectrumToCompound(selectedTarget)}
+                >
+                  Copy
+                </button>
+              </div>
+            </div>
+          );
+        })()}
         <p className="panel-hint">
           {onOpenMultiVendorFile
             ? "Or drop a Bruker folder, .zip, .jdx/.dx, Varian .fid, .csv/.tsv, or 1r anywhere in the window."
@@ -1223,6 +1383,36 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
           })}
         </div>
       </section>
+
+      {/* Acquisition Parameters (1D mode) */}
+      {!is2DMode && (
+        <section className="inspector-section" aria-label="Acquisition parameters">
+          <div className="panel-section-title">Acquisition Parameters</div>
+          <dl className="prop-grid">
+            {acqMeta?.title && (
+              <>
+                <dt>Title</dt>
+                <dd style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={acqMeta.title}>
+                  {acqMeta.title}
+                </dd>
+              </>
+            )}
+            <dt>Pulse Program</dt>
+            <dd className="mono">{acqMeta?.pulprog || state.pulprog || "—"}</dd>
+            <dt>Solvent</dt>
+            <dd className="mono">{state.solventName || "—"}</dd>
+            <dt>Frequency</dt>
+            <dd className="mono">{state.spectrometerMhz.toFixed(2)} MHz</dd>
+            <dt>D1 / AQ</dt>
+            <dd className="mono">
+              {acqMeta?.d1_s != null ? `${acqMeta.d1_s.toFixed(2)} s` : "—"} /{" "}
+              {acqMeta?.aq_s != null ? `${acqMeta.aq_s.toFixed(2)} s` : "—"}
+            </dd>
+            <dt>Scans (NS)</dt>
+            <dd className="mono">{acqMeta?.ns != null ? String(acqMeta.ns) : "—"}</dd>
+          </dl>
+        </section>
+      )}
 
       {/* 2D Contour & Cross-Peaks Controls (when viewing a 2D spectrum) */}
       {is2DMode && (
@@ -1335,6 +1525,18 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               >
                 Pick 2D Cross-Peaks
               </button>
+              {onClearAll2DPeaks && (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  style={{ fontSize: 10.5, padding: "4px 8px" }}
+                  disabled={crossPeakList.length === 0}
+                  title="Clear all 2D cross-peak markers"
+                  onClick={() => onClearAll2DPeaks()}
+                >
+                  Clear All
+                </button>
+              )}
               <button
                 type="button"
                 className="primary-btn"
@@ -1345,6 +1547,31 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 Joint 1D+2D Auto-Assign
               </button>
             </div>
+
+            {(onToggleShow2DMarkers || onToggleAutoPick2DOnOpen) && (
+              <div className="bs-spec-grid-2" style={{ marginTop: 4 }}>
+                {onToggleShow2DMarkers && (
+                  <label className="inspector-checkbox" style={{ fontSize: 10.5 }} title="Toggle 2D cross-peak markers (Shift+M)">
+                    <input
+                      type="checkbox"
+                      checked={show2DMarkers}
+                      onChange={(e) => onToggleShow2DMarkers(e.target.checked)}
+                    />
+                    <span>Show markers (⇧M)</span>
+                  </label>
+                )}
+                {onToggleAutoPick2DOnOpen && (
+                  <label className="inspector-checkbox" style={{ fontSize: 10.5 }} title="Automatically pick 2D cross-peaks when opening a 2D spectrum">
+                    <input
+                      type="checkbox"
+                      checked={autoPick2DOnOpen}
+                      onChange={(e) => onToggleAutoPick2DOnOpen(e.target.checked)}
+                    />
+                    <span>Auto-pick on open</span>
+                  </label>
+                )}
+              </div>
+            )}
           </div>
 
           {crossPeakList.length > 0 && (
@@ -1394,7 +1621,25 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
       {/* Stack & Overlay */}
       {onChangeStackMode && (
         <section className="inspector-section" aria-label="Spectrum stack and overlay">
-          <div className="panel-section-title">Stack &amp; Overlay</div>
+          <div className="bs-spec-row" style={{ marginBottom: 6 }}>
+            <div className="panel-section-title" style={{ marginBottom: 0 }}>
+              Stack &amp; Overlay
+            </div>
+            {onToggleOverlayLock && (
+              <label
+                className="inspector-checkbox"
+                style={{ fontSize: 10 }}
+                title="Keep overlaid traces when loading or switching the primary 1D spectrum"
+              >
+                <input
+                  type="checkbox"
+                  checked={overlayLocked}
+                  onChange={() => onToggleOverlayLock()}
+                />
+                <span>Keep overlays when switching</span>
+              </label>
+            )}
+          </div>
           <div className="inspector-stack-bar-wrap">
             <SpectraStackBar
               traces={overlayItems ?? []}
@@ -1412,6 +1657,118 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               className="inspector-stack-bar"
             />
           </div>
+
+          {onAddStudyTraceToOverlay && (
+            <div className="bs-spec-field" style={{ marginTop: 8 }}>
+              <span className="bs-spec-label">Overlay Open Study Spectrum</span>
+              <select
+                className="solvent-select"
+                aria-label="Overlay open study 1D spectrum"
+                value=""
+                disabled={!study1DTraces || study1DTraces.length === 0}
+                onChange={(e) => {
+                  const tid = e.target.value;
+                  if (tid) onAddStudyTraceToOverlay(tid);
+                }}
+              >
+                <option value="">
+                  {study1DTraces && study1DTraces.length > 0
+                    ? `Pick from ${study1DTraces.length} open study 1D trace${study1DTraces.length === 1 ? "" : "s"}…`
+                    : "No other study 1D spectra open yet"}
+                </option>
+                {(study1DTraces ?? []).map((tr) => (
+                  <option key={tr.id} value={tr.id}>
+                    {tr.compound_label} · {tr.label} ({tr.nucleus} {tr.sf_mhz.toFixed(0)} MHz
+                    {tr.is_active ? " · active" : ""})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {overlayTransformItems && overlayTransformItems.length > 0 && onUpdateOverlayTransform && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+              {overlayTransformItems.map((tr) => (
+                <div key={tr.id} className="bs-spec-subcard" style={{ padding: "6px 7px", gap: 5 }}>
+                  <div className="bs-spec-row">
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        minWidth: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={tr.label}
+                    >
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 999,
+                          background: tr.color,
+                          flexShrink: 0,
+                        }}
+                      />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{tr.label}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="mini-link-btn"
+                      title="Reset shift and gain"
+                      onClick={() => onUpdateOverlayTransform(tr.id, { ppmOffset: 0, scaleY: 1 })}
+                    >
+                      Reset
+                    </button>
+                  </div>
+                  <div className="bs-spec-grid-2">
+                    <label className="bs-spec-field">
+                      <span className="bs-spec-label">Δppm shift</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        className="mono-input"
+                        style={{ padding: "2px 5px", fontSize: 10.5 }}
+                        aria-label={`Shift ${tr.label} in ppm`}
+                        value={tr.ppmOffset}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v)) {
+                            onUpdateOverlayTransform(tr.id, { ppmOffset: v });
+                          }
+                        }}
+                      />
+                    </label>
+                    <label className="bs-spec-field">
+                      <span className="bs-spec-label">
+                        <span>Gain ×</span>
+                        <span className="mono">{tr.scaleY.toFixed(1)}×</span>
+                      </span>
+                      <input
+                        type="range"
+                        className="bs-spec-range"
+                        min={0.1}
+                        max={10}
+                        step={0.1}
+                        aria-label={`Vertical gain for ${tr.label}`}
+                        value={Math.max(0.1, Math.min(10, tr.scaleY))}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v)) {
+                            onUpdateOverlayTransform(tr.id, { scaleY: v });
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -1979,21 +2336,33 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
           <div className="panel-section-title" style={{ marginBottom: 0 }}>
             Peaks &amp; Multiplets ({multiplets.length})
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={effectiveManualPeak}
-            className={`bs-spec-toggle-btn ${effectiveManualPeak ? "is-active" : ""}`}
-            style={{ padding: "2px 7px", fontSize: 10 }}
-            title="Toggle manual peak add/delete mode on the spectrum canvas"
-            onClick={() => {
-              const next = !effectiveManualPeak;
-              setLocalManualPeakMode(next);
-              onToggleManualPeakMode?.(next);
-            }}
-          >
-            {effectiveManualPeak ? "Manual Peak: ON" : "Manual Peak"}
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            {onPreviewExperimental && (
+              <button
+                type="button"
+                className="mini-link-btn"
+                title="Open editable Experimental NMR text preview (Shift+E)"
+                onClick={onPreviewExperimental}
+              >
+                Exp. Text (⇧E)
+              </button>
+            )}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={effectiveManualPeak}
+              className={`bs-spec-toggle-btn ${effectiveManualPeak ? "is-active" : ""}`}
+              style={{ padding: "2px 7px", fontSize: 10 }}
+              title="Toggle manual peak add/delete mode on the spectrum canvas (K)"
+              onClick={() => {
+                const next = !effectiveManualPeak;
+                setLocalManualPeakMode(next);
+                onToggleManualPeakMode?.(next);
+              }}
+            >
+              {effectiveManualPeak ? "Manual Peak: ON" : "Manual Peak"}
+            </button>
+          </div>
         </div>
 
         <div className="multiplet-action-row">
@@ -2116,8 +2485,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                             <input
                               autoFocus
                               type="number"
-                              step="0.5"
-                              min="0.1"
+                              step="any"
+                              min="0.01"
                               className="mono-input"
                               style={{ width: 48, padding: "2px 4px" }}
                               value={calVal}
@@ -2144,6 +2513,29 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                             {normH != null ? `${normH.toFixed(1)}H` : "-"}
                           </button>
                         ))}
+                      {onClassifyMultipletFromPeaks && (() => {
+                        const lo = Math.min(m.ppm_low, m.ppm_high);
+                        const hi = Math.max(m.ppm_low, m.ppm_high);
+                        const peaksInWindow = (manualPeaks ?? [])
+                          .map((pk) => pk.ppm)
+                          .filter((ppm) => ppm >= lo && ppm <= hi)
+                          .sort((a, b) => b - a);
+                        return (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            title={
+                              peaksInWindow.length > 0
+                                ? `Calculate multiplicity & J from ${peaksInWindow.length} manual peak${peaksInWindow.length === 1 ? "" : "s"} in ${lo.toFixed(2)}–${hi.toFixed(2)} ppm`
+                                : `Pick manual peaks (K) inside ${lo.toFixed(2)}–${hi.toFixed(2)} ppm to calculate multiplicity & J`
+                            }
+                            aria-label={`Calculate J for ${displayLabel}`}
+                            onClick={() => onClassifyMultipletFromPeaks(m.id, peaksInWindow)}
+                          >
+                            Calc J{peaksInWindow.length > 0 ? ` (${peaksInWindow.length})` : ""}
+                          </button>
+                        );
+                      })()}
                       {onEditMultiplet && (
                         <button
                           type="button"
@@ -2697,14 +3089,27 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              className="secondary-btn wide"
-              style={{ marginTop: 6 }}
-              onClick={() => onCopyExperimental(expStyle)}
-            >
-              Copy Experimental ({expStyle.toUpperCase()})
-            </button>
+            <div className="inspector-row-actions" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ flex: 1 }}
+                onClick={() => onCopyExperimental(expStyle)}
+              >
+                Copy ({expStyle.toUpperCase()})
+              </button>
+              {onPreviewExperimental && (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  style={{ flex: 1 }}
+                  title="Preview and edit experimental NMR text before copying (Shift+E)"
+                  onClick={onPreviewExperimental}
+                >
+                  Preview &amp; Edit (⇧E)
+                </button>
+              )}
+            </div>
 
             <div className="inset-row" style={{ marginTop: 8 }}>
               <span className="panel-subtitle">Zoom inset (optional ppm)</span>

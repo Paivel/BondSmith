@@ -16,7 +16,7 @@ use crate::backend::{
     CompoundPropertiesDto, CompoundSpectrumSummaryDto, DevBmrbFixture, EditMultipletSpec,
     EditPreviewDto, EditReceipt, EngineCore, LayoutAnnotationOptionsReceipt, ManualPeakDto,
     MultipletDto, SelectCompoundSpectrumResultDto, SpectraFrameRequest, SpectraLoadedDto,
-    StudyStateDto, UpdateRecipeRequest,
+    Study1DTraceDto, StudyStateDto, UpdateRecipeRequest,
 };
 use bondsmith_engine::v12_ops::{
     CompoundRenumberUpdateDto, ExportOverleafStyRequestDto, ExportOverleafStyResultDto,
@@ -794,6 +794,58 @@ pub fn spectra_calibrate_integral(
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
     engine.calibrate_integral(&id, reference_h)
+}
+
+#[tauri::command]
+pub fn spectra_update_integral_bias(
+    id: String,
+    bias: f64,
+    slope: f64,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.update_integral_bias(&id, bias, slope)
+}
+
+#[tauri::command]
+pub fn spectra_classify_multiplet_from_peaks(
+    multiplet_id: String,
+    peak_ppms: Vec<f64>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.classify_multiplet_from_peaks(&multiplet_id, &peak_ppms)
+}
+
+#[tauri::command]
+pub fn spectra_get_study_1d_traces(
+    max_points: Option<usize>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<Study1DTraceDto>, String> {
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    Ok(engine.get_study_1d_traces(max_points.unwrap_or(2048)))
+}
+
+#[tauri::command]
+pub fn spectra_copy_to_compound(
+    spectrum_id: String,
+    target_compound_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.copy_spectrum_to_compound(&spectrum_id, &target_compound_id)
 }
 
 #[tauri::command(async)]

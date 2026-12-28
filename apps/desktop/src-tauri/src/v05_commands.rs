@@ -28,16 +28,18 @@ use crate::v05_dto::{
 };
 
 // =============================================================================
-// 1. 2D NMR Commands (6)
+// 1. 2D NMR Commands (7)
 // =============================================================================
 
 #[tauri::command(async)]
 pub fn nmr_load_2d_spectrum(
     path: String,
+    skip_auto_pick: Option<bool>,
     state: State<'_, DesktopState>,
     v05: State<'_, V05SessionState>,
 ) -> Result<Spectrum2DSummaryDto, String> {
-    let summary = nmr_load_2d_spectrum_impl(&path, &v05)?;
+    let summary =
+        nmr_load_2d_spectrum_with_options_impl(&path, skip_auto_pick.unwrap_or(false), &v05)?;
     if let Ok(mut engine) = state.engine.lock() {
         attach_2d_summary_to_engine(&mut engine, &summary);
     }
@@ -72,6 +74,13 @@ pub fn nmr_pick_2d_peaks(
     v05: State<'_, V05SessionState>,
 ) -> Result<Pick2DPeaksResultDto, String> {
     nmr_pick_2d_peaks_impl(&req, &v05)
+}
+
+#[tauri::command]
+pub fn nmr_clear_2d_peaks(
+    v05: State<'_, V05SessionState>,
+) -> Result<Spectrum2DSummaryDto, String> {
+    nmr_clear_2d_peaks_impl(&v05)
 }
 
 #[tauri::command(async)]

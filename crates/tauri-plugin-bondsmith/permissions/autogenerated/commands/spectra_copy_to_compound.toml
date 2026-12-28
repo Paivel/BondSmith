@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-copy-to-compound"
+description = "Enables the spectra_copy_to_compound command without any pre-configured scope."
+commands.allow = ["spectra_copy_to_compound"]
+
+[[permission]]
+identifier = "deny-spectra-copy-to-compound"
+description = "Denies the spectra_copy_to_compound command without any pre-configured scope."
+commands.deny = ["spectra_copy_to_compound"]
