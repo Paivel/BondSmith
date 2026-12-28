@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-new-empty"
+description = "Enables the study_new_empty command without any pre-configured scope."
+commands.allow = ["study_new_empty"]
+
+[[permission]]
+identifier = "deny-study-new-empty"
+description = "Denies the study_new_empty command without any pre-configured scope."
+commands.deny = ["study_new_empty"]

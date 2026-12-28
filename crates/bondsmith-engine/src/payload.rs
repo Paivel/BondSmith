@@ -328,13 +328,22 @@ pub fn export_bytes(
 
 /// Serializes the whole study as `.chemz` bytes for the share sheet.
 pub fn study_bytes(engine: &mut EngineCore) -> Result<ExportPayloadBytesDto, String> {
+    study_bytes_with_options(engine, true)
+}
+
+/// Serializes the whole study as `.chemz` bytes with explicit control over raw 2D blob inclusion.
+pub fn study_bytes_with_options(
+    engine: &mut EngineCore,
+    include_raw_2d: bool,
+) -> Result<ExportPayloadBytesDto, String> {
     let started = Instant::now();
     let name = Path::new(&engine.document_name())
         .with_extension("chemz")
         .to_string_lossy()
         .into_owned();
     let (path_before, dirty_before) = (engine.document_path.clone(), engine.dirty);
-    let bytes = bytes_via_temp_file(&name, |path| engine.save_document(path));
+    let bytes =
+        bytes_via_temp_file(&name, |path| engine.save_study_with_options(path, include_raw_2d));
     engine.document_path = path_before;
     engine.dirty = dirty_before;
     Ok(ExportPayloadBytesDto::new(name, "chemz", &bytes?, started))

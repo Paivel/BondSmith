@@ -192,9 +192,13 @@ pub fn phase_and_bin_viewport_with_baseline(
     let mut global_max = f64::NEG_INFINITY;
 
     if span <= num_bins {
-        // Zoomed-in path: <= 1 spectral point per bin; evaluate each bin directly.
-        for b in 0..num_bins {
-            let idx = k_start + (b * span) / num_bins;
+        // Zoomed-in path: <= 1 spectral point per bin.
+        // Precompute exact phased (and baseline-subtracted) values at the `span` raw samples
+        // so `global_min`/`global_max` include every exact raw peak (never clipping on zoom)
+        // and evaluate piecewise-linear segments between adjacent samples to avoid staircases.
+        let mut vals = Vec::with_capacity(span);
+        for offset in 0..span {
+            let idx = k_start + offset;
             let theta = -(ph0 + ph1 * (idx as f64 * inv_n - params.pivot_frac));
             let (s, c) = theta.sin_cos();
             let z = spec[idx];
@@ -205,10 +209,37 @@ pub fn phase_and_bin_viewport_with_baseline(
             if v > global_max {
                 global_max = v;
             }
+            vals.push(v);
+        }
+
+        if span >= 2 {
+            let denom = (num_bins - 1).max(1) as f64;
+            let max_off = (span - 1) as f64;
+            for b in 0..num_bins {
+                let pos = (b as f64 / denom) * max_off;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let i0 = (pos.floor() as usize).min(span - 1);
+                let i1 = (i0 + 1).min(span - 1);
+                let frac = pos - (i0 as f64);
+                let v = vals[i0] * (1.0 - frac) + vals[i1] * frac;
+                if v < global_min {
+                    global_min = v;
+                }
+                if v > global_max {
+                    global_max = v;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let vf = v as f32;
+                out_min_max[2 * b] = vf;
+                out_min_max[2 * b + 1] = vf;
+            }
+        } else {
             #[allow(clippy::cast_possible_truncation)]
-            let vf = v as f32;
-            out_min_max[2 * b] = vf;
-            out_min_max[2 * b + 1] = vf;
+            let vf = vals[0] as f32;
+            for b in 0..num_bins {
+                out_min_max[2 * b] = vf;
+                out_min_max[2 * b + 1] = vf;
+            }
         }
     } else {
         // High-throughput min-max envelope path: fused single pass over `spec[k_start..k_end]`!
@@ -296,29 +327,70 @@ pub fn bin_real_viewport(
     let mut gmin = f64::INFINITY;
     let mut gmax = f64::NEG_INFINITY;
 
-    for b in 0..num_bins {
-        let lo = k_start + (b * span) / num_bins;
-        let hi = (k_start + ((b + 1) * span) / num_bins).max(lo + 1).min(k_end);
-        let mut mn = f64::INFINITY;
-        let mut mx = f64::NEG_INFINITY;
-        for &v in &real[lo..hi] {
-            if v < mn {
-                mn = v;
+    if span <= num_bins {
+        // Include every exact raw sample in [k_start..k_end) so vertical scaling never clips a peak.
+        for &rv in &real[k_start..k_end] {
+            if rv < gmin {
+                gmin = rv;
             }
-            if v > mx {
-                mx = v;
+            if rv > gmax {
+                gmax = rv;
             }
         }
-        if mn < gmin {
-            gmin = mn;
+        if span >= 2 {
+            let denom = (num_bins - 1).max(1) as f64;
+            let max_off = (span - 1) as f64;
+            for b in 0..num_bins {
+                let pos = (b as f64 / denom) * max_off;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let rel0 = (pos.floor() as usize).min(span - 1);
+                let rel1 = (rel0 + 1).min(span - 1);
+                let frac = pos - (rel0 as f64);
+                let v = real[k_start + rel0] * (1.0 - frac) + real[k_start + rel1] * frac;
+                if v < gmin {
+                    gmin = v;
+                }
+                if v > gmax {
+                    gmax = v;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let vf = v as f32;
+                out_min_max[2 * b] = vf;
+                out_min_max[2 * b + 1] = vf;
+            }
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let vf = real[k_start] as f32;
+            for b in 0..num_bins {
+                out_min_max[2 * b] = vf;
+                out_min_max[2 * b + 1] = vf;
+            }
         }
-        if mx > gmax {
-            gmax = mx;
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            out_min_max[2 * b] = mn as f32;
-            out_min_max[2 * b + 1] = mx as f32;
+    } else {
+        for b in 0..num_bins {
+            let lo = k_start + (b * span) / num_bins;
+            let hi = (k_start + ((b + 1) * span) / num_bins).max(lo + 1).min(k_end);
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for &v in &real[lo..hi] {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            if mn < gmin {
+                gmin = mn;
+            }
+            if mx > gmax {
+                gmax = mx;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                out_min_max[2 * b] = mn as f32;
+                out_min_max[2 * b + 1] = mx as f32;
+            }
         }
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -1501,5 +1573,91 @@ mod tests {
         let z = Complex64::from_polar(5.0, 30.0_f64.to_radians());
         let r = phase_real(&[z], PhaseParams { ph0_deg: 30.0, ph1_deg: 0.0, pivot_frac: 0.0 });
         assert!((r[0] - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zoomed_in_viewport_binning_interpolates_linearly_without_staircases() {
+        // 20-point triangle peak: rises linearly 0..10 (values 0.0..=10.0), falls 10..20 (10.0..=1.0).
+        let span = 20usize;
+        let real: Vec<f64> = (0..span)
+            .map(|i| if i <= 10 { i as f64 } else { (20 - i) as f64 })
+            .collect();
+        let spec: Vec<Complex64> = real.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+        let baseline = vec![0.5_f64; span];
+
+        let num_bins = 200usize;
+        let mut bins_real = vec![0.0_f32; num_bins * 2];
+        let mut bins_phase = vec![0.0_f32; num_bins * 2];
+        let mut bins_bl = vec![0.0_f32; num_bins * 2];
+
+        let (rmin, rmax) = bin_real_viewport(&real, 0, span, &mut bins_real);
+        let (pmin, pmax) =
+            phase_and_bin_viewport(&spec, 0, span, PhaseParams::default(), &mut bins_phase);
+        let (bmin, bmax) = phase_and_bin_viewport_with_baseline(
+            &spec,
+            Some(&baseline),
+            0,
+            span,
+            PhaseParams::default(),
+            &mut bins_bl,
+        );
+
+        // Exact global min/max must include the raw triangle peak (10.0) without clipping.
+        assert!((rmin - 0.0).abs() < 1e-5 && (rmax - 10.0).abs() < 1e-5);
+        assert!((pmin - 0.0).abs() < 1e-5 && (pmax - 10.0).abs() < 1e-5);
+        assert!((bmin - (-0.5)).abs() < 1e-5 && (bmax - 9.5).abs() < 1e-5);
+
+        // Every bin has min == max, matches exact piecewise-linear interpolation, and has zero flat
+        // staircase plateaus on the rising or falling flanks.
+        for b in 0..num_bins {
+            let pos = (b as f64 / (num_bins - 1) as f64) * ((span - 1) as f64);
+            let i0 = (pos.floor() as usize).min(span - 1);
+            let i1 = (i0 + 1).min(span - 1);
+            let frac = pos - i0 as f64;
+            let expected = (real[i0] * (1.0 - frac) + real[i1] * frac) as f32;
+
+            assert_eq!(bins_real[2 * b], bins_real[2 * b + 1]);
+            assert_eq!(bins_phase[2 * b], bins_phase[2 * b + 1]);
+            assert_eq!(bins_bl[2 * b], bins_bl[2 * b + 1]);
+            assert!((bins_real[2 * b] - expected).abs() < 1e-5);
+            assert!((bins_phase[2 * b] - expected).abs() < 1e-5);
+            assert!((bins_bl[2 * b] - (expected - 0.5)).abs() < 1e-5);
+
+            if b > 0 {
+                // No two adjacent bins should have identical values anywhere on the triangle flanks.
+                let prev = bins_real[2 * (b - 1)];
+                let cur = bins_real[2 * b];
+                assert!(
+                    (cur - prev).abs() > 1e-4,
+                    "staircase plateau detected between bins {} and {}: {prev} vs {cur}",
+                    b - 1,
+                    b
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zoomed_out_viewport_binning_preserves_sharp_single_point_peaks() {
+        let n = 1024usize;
+        let mut real = vec![0.0_f64; n];
+        real[513] = 42.5;
+        real[777] = -17.25;
+        let spec: Vec<Complex64> = real.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+
+        let num_bins = 64usize;
+        let mut bins_real = vec![0.0_f32; num_bins * 2];
+        let mut bins_phase = vec![0.0_f32; num_bins * 2];
+
+        let (rmin, rmax) = bin_real_viewport(&real, 0, n, &mut bins_real);
+        let (pmin, pmax) =
+            phase_and_bin_viewport(&spec, 0, n, PhaseParams::default(), &mut bins_phase);
+
+        assert!((rmax - 42.5).abs() < 1e-5 && (rmin - (-17.25)).abs() < 1e-5);
+        assert!((pmax - 42.5).abs() < 1e-5 && (pmin - (-17.25)).abs() < 1e-5);
+        assert!(bins_real.iter().any(|&v| (v - 42.5).abs() < 1e-5));
+        assert!(bins_real.iter().any(|&v| (v - (-17.25)).abs() < 1e-5));
+        assert!(bins_phase.iter().any(|&v| (v - 42.5).abs() < 1e-5));
+        assert!(bins_phase.iter().any(|&v| (v - (-17.25)).abs() < 1e-5));
     }
 }

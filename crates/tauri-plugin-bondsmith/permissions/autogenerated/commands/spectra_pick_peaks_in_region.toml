@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-pick-peaks-in-region"
+description = "Enables the spectra_pick_peaks_in_region command without any pre-configured scope."
+commands.allow = ["spectra_pick_peaks_in_region"]
+
+[[permission]]
+identifier = "deny-spectra-pick-peaks-in-region"
+description = "Denies the spectra_pick_peaks_in_region command without any pre-configured scope."
+commands.deny = ["spectra_pick_peaks_in_region"]

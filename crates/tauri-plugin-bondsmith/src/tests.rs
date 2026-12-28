@@ -72,6 +72,7 @@ const DESKTOP_ONLY: &[&str] = &[
     "spectra_pick_files_dialog",
     "spectra_pick_mzml_dialog",
     "study_open_dialog",
+    "study_save_compound_dialog",
     "study_save_dialog",
     "write_autosave_snapshot",
 ];

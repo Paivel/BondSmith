@@ -40,7 +40,7 @@ use bondsmith_engine::v05_engine::{
     ms_load_mzml_impl, ms_match_hrms_envelope_impl, nmr_auto_assign_2d_impl,
     nmr_clear_2d_peaks_impl, nmr_compute_qnmr_impl, nmr_export_2d_figure_impl,
     nmr_fit_pseudo2d_impl, nmr_load_2d_spectrum_with_options_impl, nmr_pick_2d_peaks_impl,
-    nmr_process_2d_spectrum_impl, nmr_render_2d_frame_nmr2_impl,
+    nmr_process_2d_spectrum_impl, nmr_render_2d_frame_nmr2_impl, nmr_set_2d_linear_prediction_impl,
 };
 use bondsmith_engine::v05_pure::{
     self, BuildHelmBiopolymerRequest, DeconvolveNmrRegionRequest, DetectNmrImpuritiesRequest,
@@ -96,6 +96,8 @@ pub const JSON_COMMANDS: &[&str] = &[
     "document_is_dirty",
     "document_mark_clean",
     "study_state",
+    "study_new_empty",
+    "study_save_compound",
     "study_open_path",
     "study_export_bytes",
     "study_open_lab_example",
@@ -125,6 +127,10 @@ pub const JSON_COMMANDS: &[&str] = &[
     "spectra_classify_multiplet_from_peaks",
     "spectra_get_study_1d_traces",
     "spectra_copy_to_compound",
+    "spectra_pick_peaks_in_region",
+    "spectra_set_linear_prediction",
+    "spectra_scan_nmr_path",
+    "spectra_open_detected_nmr",
     "spectra_draft_experimental",
     "spectra_export_figure",
     "spectra_set_view_state",
@@ -142,6 +148,8 @@ pub const JSON_COMMANDS: &[&str] = &[
     "nmr_load_2d_spectrum",
     #[cfg(not(feature = "viewer-only"))]
     "nmr_process_2d_spectrum",
+    #[cfg(not(feature = "viewer-only"))]
+    "nmr_set_2d_linear_prediction",
     #[cfg(not(feature = "viewer-only"))]
     "nmr_render_2d_frame_nmr2",
     #[cfg(not(feature = "viewer-only"))]
@@ -748,13 +756,35 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             Ok(Value::Null)
         }
         "study_state" => reply(e.study_state("")),
+        "study_new_empty" => {
+            let state = e.new_empty_study();
+            clear_wasm_study_session(e);
+            reply(state)
+        }
+        "study_save_compound" => {
+            let raw_path: String = args.req("path")?;
+            let path = bondsmith_engine::v05_dto::validate_path_syntax(&raw_path)?;
+            let compound_id: Option<String> =
+                args.opt("compoundId")?.or(args.opt("compound_id")?);
+            let include_raw_2d: bool = args
+                .opt("includeRaw2d")?
+                .or(args.opt("include_raw_2d")?)
+                .unwrap_or(true);
+            reply(e.save_single_compound(&path, compound_id.as_deref(), include_raw_2d)?)
+        }
         "study_open_path" => {
             let file = args.file()?;
             let study = payload::open_study(e, file.path())?;
             clear_wasm_study_session(e);
             reply(study)
         }
-        "study_export_bytes" => reply(payload::study_bytes(e)?),
+        "study_export_bytes" => {
+            let include_raw_2d = args
+                .opt("includeRaw2d")?
+                .or(args.opt("include_raw_2d")?)
+                .unwrap_or(true);
+            reply(payload::study_bytes_with_options(e, include_raw_2d)?)
+        }
         "study_open_lab_example" => {
             let res = e.open_lab_example(&args.req::<String>("exampleId")?)?;
             clear_wasm_study_session(e);
@@ -845,6 +875,53 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .ok_or_else(|| "missing argument `targetCompoundId`".to_owned())?;
             reply(e.copy_spectrum_to_compound(&spectrum_id, &target_compound_id)?)
         }
+        "spectra_pick_peaks_in_region" => {
+            let ppm_high: f64 = args
+                .opt("ppmHigh")?
+                .or(args.opt("ppm_high")?)
+                .ok_or_else(|| "missing argument `ppmHigh`".to_owned())?;
+            let ppm_low: f64 = args
+                .opt("ppmLow")?
+                .or(args.opt("ppm_low")?)
+                .ok_or_else(|| "missing argument `ppmLow`".to_owned())?;
+            let y_threshold: f64 = args
+                .opt("yThreshold")?
+                .or(args.opt("y_threshold")?)
+                .ok_or_else(|| "missing argument `yThreshold`".to_owned())?;
+            reply(e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold)?)
+        }
+        "spectra_set_linear_prediction" => {
+            let mode: String = args.req("mode")?;
+            let order: usize = args.opt("order")?.unwrap_or(16);
+            let forward_points: usize = args
+                .opt("forwardPoints")?
+                .or(args.opt("forward_points")?)
+                .unwrap_or(0);
+            let backward_points: usize = args
+                .opt("backwardPoints")?
+                .or(args.opt("backward_points")?)
+                .unwrap_or(0);
+            reply(e.set_linear_prediction(&mode, order, forward_points, backward_points)?)
+        }
+        "spectra_scan_nmr_path" => {
+            let file = args.file()?;
+            reply(EngineCore::scan_nmr_path(&file.path().to_string_lossy())?)
+        }
+        "spectra_open_detected_nmr" => {
+            let file = args.file()?;
+            let selected_ids: Option<Vec<String>> = args
+                .opt("selectedIds")?
+                .or(args.opt("selected_ids")?);
+            let skip_auto_pick_2d: bool = args
+                .opt("skipAutoPick2d")?
+                .or(args.opt("skip_auto_pick_2d")?)
+                .unwrap_or(false);
+            reply(e.open_detected_nmr(
+                &file.path().to_string_lossy(),
+                selected_ids.as_deref(),
+                skip_auto_pick_2d,
+            )?)
+        }
         "spectra_draft_experimental" => reply(e.draft_experimental(&args.req::<String>("style")?)?),
         "spectra_export_figure" => {
             let request = export_request("spectrum".to_owned(), args)?;
@@ -913,6 +990,14 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .unwrap_or_default();
             let v05 = e.v05_session();
             reply(nmr_process_2d_spectrum_impl(&recipe, &v05)?)
+        }
+        #[cfg(not(feature = "viewer-only"))]
+        "nmr_set_2d_linear_prediction" => {
+            let enabled: bool = args.req("enabled")?;
+            let order: usize = args.opt("order")?.unwrap_or(16);
+            let points: usize = args.opt("points")?.unwrap_or(0);
+            let v05 = e.v05_session();
+            reply(nmr_set_2d_linear_prediction_impl(enabled, order, points, &v05)?)
         }
         #[cfg(not(feature = "viewer-only"))]
         "nmr_render_2d_frame_nmr2" => {
@@ -1559,5 +1644,77 @@ mod tests {
             !active_mzml_slot_path().exists(),
             "study reset must clean active mzML slot"
         );
+    }
+
+    #[test]
+    fn issue13_wasm_commands_execute_natively() {
+        let mut engine = EngineCore::new();
+
+        // 1. study_new_empty
+        let empty: Value =
+            serde_json::from_str(&run_json(&mut engine, "study_new_empty", "{}").unwrap()).unwrap();
+        assert_eq!(empty["active_id"], "cmpd_001");
+        assert_eq!(empty["compounds"][0]["label"], "Compound 1");
+        assert_eq!(empty["compounds"][0]["atoms"], 0);
+        assert!(empty["spectra_by_compound"]["cmpd_001"].as_array().unwrap().is_empty());
+
+        // 2. Load a synthetic 1D JCAMP spectrum via bytesBase64 -> pick_peaks_in_region + LP
+        let mut xy = String::from(
+            "##TITLE=WASM Issue13 Test\n##JCAMP-DX=5.00\n##DATA TYPE=NMR SPECTRUM\n\
+             ##.OBSERVE NUCLEUS=^1H\n##.OBSERVE FREQUENCY=500.0\n##XUNITS=PPM\n##YUNITS=ARBITRARY UNITS\n\
+             ##FIRSTX=10.0\n##LASTX=0.0\n##NPOINTS=201\n##XYPOINTS=(XY..XY)\n",
+        );
+        for i in 0..=200usize {
+            let x = 10.0 - i as f64 * 0.05;
+            let y = 100.0 / (1.0 + ((x - 7.0) / 0.08).powi(2))
+                + 15.0 / (1.0 + ((x - 3.0) / 0.08).powi(2));
+            xy.push_str(&format!("{x:.4} {y:.4}\n"));
+        }
+        xy.push_str("##END=\n");
+
+        let import_args = json!({
+            "path": "wasm_test.jdx",
+            "bytesBase64": BASE64.encode(xy.as_bytes()),
+        })
+        .to_string();
+        run_json(&mut engine, "spectra_import_path", &import_args).expect("import jcamp in wasm");
+
+        let picked: Value = serde_json::from_str(
+            &run_json(
+                &mut engine,
+                "spectra_pick_peaks_in_region",
+                r#"{"ppmHigh":8.0,"ppmLow":6.0,"yThreshold":50.0}"#,
+            )
+            .expect("spectra_pick_peaks_in_region"),
+        )
+        .unwrap();
+        assert_eq!(picked.as_array().unwrap().len(), 1);
+
+        let lp: Value = serde_json::from_str(
+            &run_json(
+                &mut engine,
+                "spectra_set_linear_prediction",
+                r#"{"mode":"forward","order":8,"forwardPoints":16,"backwardPoints":0}"#,
+            )
+            .expect("spectra_set_linear_prediction"),
+        )
+        .unwrap();
+        assert_eq!(lp["lp_mode"], "forward");
+        assert_eq!(lp["lp_order"], 8);
+        assert_eq!(lp["lp_forward_points"], 16);
+
+        // 3. scan_nmr_path via bytesBase64
+        let scan_args = json!({
+            "path": "wasm_scan.jdx",
+            "bytesBase64": BASE64.encode(xy.as_bytes()),
+        })
+        .to_string();
+        let scanned: Value = serde_json::from_str(
+            &run_json(&mut engine, "spectra_scan_nmr_path", &scan_args)
+                .expect("spectra_scan_nmr_path"),
+        )
+        .unwrap();
+        assert_eq!(scanned.as_array().unwrap().len(), 1);
+        assert_eq!(scanned[0]["dimension"], "1d");
     }
 }

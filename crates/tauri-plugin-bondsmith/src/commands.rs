@@ -15,19 +15,20 @@ use tauri::ipc::{InvokeResponseBody, Response};
 use crate::RuntimeCapabilities;
 use crate::backend::{
     ActionReceipt, AssignmentLinkDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
-    EditPreviewDto, EditReceipt, EngineCore, MultipletDto, PreparedBrukerImport,
-    SpectraFrameRequest, SpectraLoadedDto, Study1DTraceDto, StudyStateDto, UpdateRecipeRequest,
-    prepare_bruker_import_confined,
+    EditPreviewDto, EditReceipt, EngineCore, ManualPeakDto, MultipletDto, PreparedBrukerImport,
+    SpectraFrameRequest, SpectraLoadedDto, Study1DTraceDto, StudySaveReceiptDto, StudyStateDto,
+    UpdateRecipeRequest, prepare_bruker_import_confined,
 };
 use crate::draw_ops::{self, DrawOp, ReactionDiffReport};
 use crate::v05_dto::{
     AutoAssign2DRequestDto, CompileSiPdfRequestDto, CompileSiPdfResultDto,
-    Export2DFigureRequestDto, Export2DFigureResultDto, ExtractEicRequestDto, ExtractEicResultDto,
-    Geometry3DMeasurementDto, HrmsMatchReportDto, JointAssignmentReportDto, MatchHrmsRequestDto,
-    Measure3DGeometryRequestDto, MechanismCheckRequestDto, MechanismStepResultDto, MzmlSummaryDto,
-    Nmr2FrameResponseDto, Pick2DPeaksRequestDto, Pick2DPeaksResultDto, Process2DSpectrumRequestDto,
-    Pseudo2DRequestDto, Pseudo2DResultDto, QnmrRequestDto, Render2DFrameRequestDto,
-    RenderTlcSvgResultDto, Spectrum2DSummaryDto, TlcPlateInputDto,
+    DiscoveredNmrExperimentDto, Export2DFigureRequestDto, Export2DFigureResultDto,
+    ExtractEicRequestDto, ExtractEicResultDto, Geometry3DMeasurementDto, HrmsMatchReportDto,
+    JointAssignmentReportDto, MatchHrmsRequestDto, Measure3DGeometryRequestDto,
+    MechanismCheckRequestDto, MechanismStepResultDto, MzmlSummaryDto, Nmr2FrameResponseDto,
+    OpenDetectedNmrResultDto, Pick2DPeaksRequestDto, Pick2DPeaksResultDto,
+    Process2DSpectrumRequestDto, Pseudo2DRequestDto, Pseudo2DResultDto, QnmrRequestDto,
+    Render2DFrameRequestDto, RenderTlcSvgResultDto, Spectrum2DSummaryDto, TlcPlateInputDto,
 };
 use crate::v05_engine::{
     HrmsCanvasFallback, StudyExportSnapshot, attach_2d_summary_to_engine,
@@ -37,6 +38,7 @@ use crate::v05_engine::{
     nmr_clear_2d_peaks_impl, nmr_compute_qnmr_impl, nmr_export_2d_figure_impl,
     nmr_fit_pseudo2d_impl, nmr_load_2d_spectrum_with_options_impl, nmr_pick_2d_peaks_impl,
     nmr_process_2d_spectrum_impl, nmr_render_2d_frame_nmr2_impl,
+    nmr_set_2d_linear_prediction_impl,
 };
 use crate::v12_ops::{
     CompoundRenumberUpdateDto, ExportOverleafStyRequestDto, ExportOverleafStyResultDto,
@@ -436,9 +438,13 @@ pub fn export_structure_with_options(
 // =============================================================================
 
 #[tauri::command(async)]
-pub fn document_save(path: String, state: BondSmith<'_>) -> Result<ActionReceipt, String> {
+pub fn document_save(
+    path: String,
+    include_raw_2d: Option<bool>,
+    state: BondSmith<'_>,
+) -> Result<StudySaveReceiptDto, String> {
     let path = resolve_document_save_path(&state, &path)?;
-    state.with_engine(|e| e.save_document(&path))
+    state.with_engine(|e| e.save_study_with_options(&path, include_raw_2d.unwrap_or(true)))
 }
 
 fn clear_study_session_and_snapshots(state: &BondSmithState, engine: &EngineCore) {
@@ -477,6 +483,32 @@ pub fn study_state(state: BondSmith<'_>) -> Result<StudyStateDto, String> {
     state.with_engine(|e| Ok(e.study_state("")))
 }
 
+#[tauri::command]
+pub fn study_new_empty(state: BondSmith<'_>) -> Result<StudyStateDto, String> {
+    state.with_engine(|e| {
+        let study = e.new_empty_study();
+        clear_study_session_and_snapshots(&state, e);
+        Ok(study)
+    })
+}
+
+#[tauri::command(async)]
+pub fn study_save_compound(
+    path: String,
+    compound_id: Option<String>,
+    include_raw_2d: Option<bool>,
+    state: BondSmith<'_>,
+) -> Result<StudySaveReceiptDto, String> {
+    let path = resolve_document_save_path(&state, &path)?;
+    state.with_engine(|e| {
+        e.save_single_compound(
+            &path,
+            compound_id.as_deref(),
+            include_raw_2d.unwrap_or(true),
+        )
+    })
+}
+
 /// Opens a file picked with `plugin:osi-platform|pick_files` as the current study.
 #[tauri::command(async)]
 pub fn study_open_path(path: String, state: BondSmith<'_>) -> Result<StudyStateDto, String> {
@@ -491,8 +523,11 @@ pub fn study_open_path(path: String, state: BondSmith<'_>) -> Result<StudyStateD
 /// The whole study as `.chemz` bytes. The client's `saveAs` flag has no meaning here: the share
 /// sheet always asks for a destination.
 #[tauri::command(async)]
-pub fn study_export_bytes(state: BondSmith<'_>) -> Result<ExportPayloadBytesDto, String> {
-    state.with_engine(payload::study_bytes)
+pub fn study_export_bytes(
+    include_raw_2d: Option<bool>,
+    state: BondSmith<'_>,
+) -> Result<ExportPayloadBytesDto, String> {
+    state.with_engine(|e| payload::study_bytes_with_options(e, include_raw_2d.unwrap_or(true)))
 }
 
 #[tauri::command(async)]
@@ -997,6 +1032,56 @@ pub fn spectra_copy_to_compound(
     state: BondSmith<'_>,
 ) -> Result<StudyStateDto, String> {
     state.with_engine(|e| e.copy_spectrum_to_compound(&spectrum_id, &target_compound_id))
+}
+
+#[tauri::command]
+pub fn spectra_pick_peaks_in_region(
+    ppm_high: f64,
+    ppm_low: f64,
+    y_threshold: f64,
+    state: BondSmith<'_>,
+) -> Result<Vec<ManualPeakDto>, String> {
+    state.with_engine(|e| e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold))
+}
+
+#[tauri::command(async)]
+pub fn spectra_set_linear_prediction(
+    mode: String,
+    order: usize,
+    forward_points: usize,
+    backward_points: usize,
+    state: BondSmith<'_>,
+) -> Result<SpectraLoadedDto, String> {
+    state.with_engine(|e| {
+        e.set_linear_prediction(&mode, order, forward_points, backward_points)
+    })
+}
+
+#[tauri::command(async)]
+pub fn spectra_scan_nmr_path(
+    path: String,
+    state: BondSmith<'_>,
+) -> Result<Vec<DiscoveredNmrExperimentDto>, String> {
+    let resolved = state.resolve_document_path(&path)?;
+    EngineCore::scan_nmr_path(&resolved.to_string_lossy())
+}
+
+#[tauri::command(async)]
+pub fn spectra_open_detected_nmr(
+    path: String,
+    selected_ids: Option<Vec<String>>,
+    skip_auto_pick_2d: Option<bool>,
+    state: BondSmith<'_>,
+) -> Result<OpenDetectedNmrResultDto, String> {
+    let resolved = state.resolve_document_path(&path)?;
+    let path_str = resolved.to_string_lossy().into_owned();
+    state.with_engine(|e| {
+        e.open_detected_nmr(
+            &path_str,
+            selected_ids.as_deref(),
+            skip_auto_pick_2d.unwrap_or(false),
+        )
+    })
 }
 
 /// Journal-style experimental text. The caller copies it with `write_clipboard_multi_uti`, so
@@ -1643,6 +1728,17 @@ pub fn nmr_process_2d_spectrum(
 ) -> Result<Spectrum2DSummaryDto, String> {
     let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
     nmr_process_2d_spectrum_impl(&recipe, &v05)
+}
+
+#[tauri::command(async)]
+pub fn nmr_set_2d_linear_prediction(
+    enabled: bool,
+    order: usize,
+    points: usize,
+    state: BondSmith<'_>,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let v05 = state.with_engine(|e| Ok(e.v05_session()))?;
+    nmr_set_2d_linear_prediction_impl(enabled, order, points, &v05)
 }
 
 #[tauri::command]

@@ -45,9 +45,9 @@ pub use osi::{
     OSI_MOLECULE_SCHEMA_VERSION, OSI_PANEL_SVG_CONTRACT, OsiMoleculeV1, OsiStoichiometrySummary,
 };
 pub use package::{
-    MAX_PREVIEW_SVG_BYTES, PackageError, convert_chem_dir_to_chemz, convert_chemz_to_chem_dir,
-    is_valid_sha256_hex, load_chem_dir, load_chemz, save_chem_dir, save_chemz, sha256_hex,
-    to_canonical_json_string,
+    MAX_PREVIEW_SVG_BYTES, MAX_RAW_2D_BLOB_BYTES, PackageError, convert_chem_dir_to_chemz,
+    convert_chemz_to_chem_dir, is_valid_sha256_hex, load_chem_dir, load_chemz, save_chem_dir,
+    save_chemz, sha256_hex, to_canonical_json_string,
 };
 pub use scene::{
     AtomBadge, BondOrder, BondStereo, DEFAULT_STYLE_ID, DoubleBondOffset, MAX_COORD_PT,
@@ -64,8 +64,8 @@ pub use style::{
 };
 pub use study::{
     ApodizationFunction, BaselineMethod, BaselineParams, Compound, CompoundMetadata,
-    DigitalFilterMode, DspRecipe, MultipletRecord, PhaseParams, RawDataPolicy, SolventReference,
-    SpectrumMeta, SpectrumRecord, Study, StudyManifest, StyleDocument,
+    DigitalFilterMode, DspRecipe, MultipletRecord, PersistedManualPeak, PhaseParams, RawDataPolicy,
+    SolventReference, SpectrumMeta, SpectrumRecord, Study, StudyManifest, StyleDocument,
 };
 
 #[cfg(test)]
@@ -186,9 +186,13 @@ mod tests {
                 vendor: "bruker".to_owned(),
                 raw_ref: Some("raw/10/fid".to_owned()),
                 raw_sha256: raw_digest,
+                folder_name: None,
+                title: None,
+                raw_blob_key: None,
             },
             recipe: DspRecipe::default(),
             multiplets: Vec::new(),
+            manual_peaks: Vec::new(),
             raw_files: std::collections::BTreeMap::new(),
         };
         compound.spectra.insert("spec_01_1H".to_owned(), spec);
@@ -952,5 +956,126 @@ mod tests {
         assert!(json.contains("\"curved_fishhook\""));
         let decoded: SceneGraph = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, g);
+    }
+
+    #[test]
+    fn issue13_manual_peaks_metadata_lp_and_raw_2d_blobs_round_trip_chemz_and_dir() {
+        let root = temp_test_dir("issue13_rt");
+        let chemz_path = root.join("issue13_study.chemz");
+        let chem_dir = root.join("issue13_study.chem");
+
+        let mut study = sample_study();
+        let cmpd = study.compounds.get_mut("cmpd_001").unwrap();
+        let spec_1d = cmpd.spectra.get_mut("spec_01_1H").unwrap();
+        spec_1d.meta.folder_name = Some("10".to_owned());
+        spec_1d.meta.title = Some("4a crude 1H CDCl3".to_owned());
+        spec_1d.recipe.lp_mode = Some("BackwardAndForward".to_owned());
+        spec_1d.recipe.lp_order = Some(24);
+        spec_1d.recipe.lp_forward_points = Some(512);
+        spec_1d.recipe.lp_backward_points = Some(4);
+        spec_1d.manual_peaks = vec![
+            PersistedManualPeak {
+                id: "mp_1".to_owned(),
+                ppm: 7.26,
+                intensity: 1234.5,
+                label: Some("CDCl3".to_owned()),
+            },
+            PersistedManualPeak {
+                id: "mp_2".to_owned(),
+                ppm: 3.84,
+                intensity: 890.25,
+                label: None,
+            },
+        ];
+
+        let recipe_2d = DspRecipe {
+            f1_lp_enabled: Some(true),
+            f1_lp_order: Some(16),
+            f1_lp_points: Some(64),
+            ..DspRecipe::default()
+        };
+        let spec_2d = SpectrumRecord {
+            meta: SpectrumMeta {
+                id: "spec_02_HSQC".to_owned(),
+                nucleus: "1H-13C".to_owned(),
+                spectrometer_mhz: 500.13,
+                solvent: Some("CDCl3".to_owned()),
+                pulse_program: Some("hsqcedetgp".to_owned()),
+                vendor: "bruker".to_owned(),
+                raw_ref: Some("raw/20/ser".to_owned()),
+                raw_sha256: sha256_hex(b"synthetic-2d-ser"),
+                folder_name: Some("20".to_owned()),
+                title: Some("4a edited HSQC".to_owned()),
+                raw_blob_key: Some("spec_02_HSQC.ser.bin".to_owned()),
+            },
+            recipe: recipe_2d,
+            multiplets: Vec::new(),
+            manual_peaks: Vec::new(),
+            raw_files: std::collections::BTreeMap::new(),
+        };
+        cmpd.spectra.insert("spec_02_HSQC".to_owned(), spec_2d);
+
+        let blob_payload = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+        study
+            .raw_2d_blobs
+            .insert("spec_02_HSQC.ser.bin".to_owned(), blob_payload.clone());
+
+        // Round-trip through .chemz
+        save_chemz(&study, &chemz_path).expect("save .chemz");
+        let loaded_zip = load_chemz(&chemz_path).expect("load .chemz");
+
+        let s1 = &loaded_zip.compounds["cmpd_001"].spectra["spec_01_1H"];
+        assert_eq!(s1.meta.folder_name.as_deref(), Some("10"));
+        assert_eq!(s1.meta.title.as_deref(), Some("4a crude 1H CDCl3"));
+        assert_eq!(s1.recipe.lp_mode.as_deref(), Some("BackwardAndForward"));
+        assert_eq!(s1.recipe.lp_order, Some(24));
+        assert_eq!(s1.recipe.lp_forward_points, Some(512));
+        assert_eq!(s1.recipe.lp_backward_points, Some(4));
+        assert_eq!(s1.manual_peaks.len(), 2);
+        assert_eq!(s1.manual_peaks[0].id, "mp_1");
+        assert_eq!(s1.manual_peaks[0].ppm, 7.26);
+        assert_eq!(s1.manual_peaks[0].intensity, 1234.5);
+        assert_eq!(s1.manual_peaks[0].label.as_deref(), Some("CDCl3"));
+        assert_eq!(s1.manual_peaks[1].label, None);
+
+        let s2 = &loaded_zip.compounds["cmpd_001"].spectra["spec_02_HSQC"];
+        assert_eq!(s2.meta.folder_name.as_deref(), Some("20"));
+        assert_eq!(s2.meta.title.as_deref(), Some("4a edited HSQC"));
+        assert_eq!(s2.meta.raw_blob_key.as_deref(), Some("spec_02_HSQC.ser.bin"));
+        assert_eq!(s2.recipe.f1_lp_enabled, Some(true));
+        assert_eq!(s2.recipe.f1_lp_order, Some(16));
+        assert_eq!(s2.recipe.f1_lp_points, Some(64));
+
+        assert_eq!(
+            loaded_zip.raw_2d_blobs.get("spec_02_HSQC.ser.bin"),
+            Some(&blob_payload)
+        );
+
+        // Round-trip through .chem/ directory
+        save_chem_dir(&study, &chem_dir).expect("save .chem/");
+        assert!(chem_dir.join("spectra_2d_raw/spec_02_HSQC.ser.bin").is_file());
+        assert!(
+            chem_dir
+                .join("compounds/cmpd_001/spectra/spec_01_1H/manual_peaks.json")
+                .is_file()
+        );
+        let loaded_dir = load_chem_dir(&chem_dir).expect("load .chem/");
+        assert_eq!(loaded_dir.raw_2d_blobs, study.raw_2d_blobs);
+        assert_eq!(loaded_dir.compounds, study.compounds);
+
+        // Reject unsafe raw_2d_blobs keys
+        for bad_key in ["", ".", "..", "a..b", "sub/file.bin", "sub\\file.bin", "has space.bin"] {
+            let mut bad = study.clone();
+            bad.raw_2d_blobs.clear();
+            bad.raw_2d_blobs.insert(bad_key.to_owned(), vec![1, 2, 3]);
+            let err = save_chemz(&bad, &root.join("bad_key.chemz"))
+                .expect_err("unsafe raw_2d_blob key must be rejected");
+            assert!(
+                matches!(err, PackageError::UnsafeArchiveEntry(_)),
+                "key `{bad_key}` produced unexpected error: {err:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2044,7 +2044,9 @@ button:disabled {
   bottom: calc(100% + 8px);
   right: 0;
   z-index: 18;
-  width: min(308px, calc(100vw - 24px));
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(440px, 65vh);
+  overflow-y: auto;
   padding: 11px 12px;
   border-radius: 12px;
   background: var(--bg-elevated);
@@ -2055,6 +2057,17 @@ button:disabled {
   gap: 10px;
   color: var(--ink-primary);
   font-size: 11.5px;
+}
+
+.spectra-display-tabs {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.spectra-display-tabs .spectra-seg-btn {
+  text-align: center;
+  justify-content: center;
 }
 
 .spectra-display-head {
@@ -11242,4 +11255,436 @@ html.osi-mobile-host .ai-drawer-foot {
     background: #ffffff !important;
     color: #000000 !important;
   }
+}
+
+/* Issue #13: Normal-flow Spectra Top Toolbar (never overlaps .spectra-badge-bar) */
+.spectra-top-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+  z-index: 4;
+}
+
+.spectra-top-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.spectra-canvas-slot {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.spectra-folder-title-badge {
+  max-width: min(360px, 42vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spectra-title-truncate {
+  font-weight: 450;
+  color: var(--ink-secondary);
+}
+
+/* TitleBar File popover */
+.file-popover {
+  left: 0;
+  right: auto;
+  min-width: 230px;
+}
+
+.popover-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  color: var(--ink-primary);
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.popover-checkbox-row:hover {
+  background: var(--bg-hover);
+}
+
+.popover-checkbox-row input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+/* Draw empty-state quick sample action */
+.draw-empty-sample-cta {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  background: var(--bg-glass);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 4px 14px rgba(var(--shadow-rgb), 0.1);
+}
+
+/* Spectra-Only collapsible left Spectra Navigator */
+.spectra-nav {
+  width: 232px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 8px;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.spectra-nav.is-collapsed {
+  width: 36px;
+  padding: 8px 4px;
+  align-items: center;
+}
+
+.spectra-nav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.spectra-nav-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.spectra-nav-collapse-btn,
+.spectra-nav-rail-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.spectra-nav-collapse-btn:hover,
+.spectra-nav-rail-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.spectra-nav-open-row {
+  display: flex;
+  gap: 5px;
+}
+
+.spectra-nav-open-row .primary-btn {
+  flex: 1;
+  font-size: 11px;
+  padding: 5px 8px;
+}
+
+.spectra-nav-open-row .secondary-btn {
+  font-size: 11px;
+  padding: 5px 8px;
+}
+
+.spectra-nav-groups {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.spectra-nav-group {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.spectra-nav-group.is-active {
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+
+.spectra-nav-group-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.spectra-nav-group-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  padding: 2px;
+}
+
+.spectra-nav-tab-num {
+  font-size: 10px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.spectra-nav-tab-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spectra-nav-tab-count {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  color: var(--ink-secondary);
+}
+
+.spectra-nav-empty {
+  padding: 7px 8px;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.spectra-nav-pages {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px;
+}
+
+.spectra-nav-page {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-primary);
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.spectra-nav-page:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.spectra-nav-page.is-active {
+  background: var(--bg-active);
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+
+.spectra-nav-page-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.spectra-nav-page-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spectra-nav-page-sub {
+  font-size: 10px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 26px;
+}
+
+/* Unified 1D/2D Experiment Picker Modal */
+.nmr-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(10, 12, 16, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.nmr-picker-modal {
+  width: min(680px, 100%);
+  max-height: min(82vh, 620px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 20px 54px rgba(var(--shadow-rgb), 0.34);
+  color: var(--ink-primary);
+}
+
+.nmr-picker-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.nmr-picker-sub {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  margin-top: 2px;
+}
+
+.nmr-picker-quickbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nmr-picker-quickbar .secondary-btn {
+  font-size: 11px;
+  padding: 4px 9px;
+}
+
+.nmr-picker-list {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px;
+}
+
+.nmr-picker-row {
+  display: grid;
+  grid-template-columns: 18px 34px minmax(84px, 120px) minmax(52px, 78px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.nmr-picker-row:hover {
+  border-color: var(--border-strong);
+}
+
+.nmr-picker-row.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.45);
+  background: var(--bg-active);
+}
+
+.nmr-dim-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  min-width: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.nmr-dim-badge.is-1d {
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--info-ink);
+}
+
+.nmr-dim-badge.is-2d {
+  background: rgba(124, 58, 237, 0.16);
+  color: #7c3aed;
+}
+
+:root[data-theme="dark"] .nmr-dim-badge.is-2d {
+  color: #c4b5fd;
+}
+
+.nmr-dim-badge.is-ms {
+  background: var(--lint-warning-bg);
+  color: var(--lint-warning);
+}
+
+.nmr-picker-exp {
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nmr-picker-kind {
+  font-weight: 600;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nmr-picker-title {
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nmr-picker-meta {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.nmr-picker-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
 }

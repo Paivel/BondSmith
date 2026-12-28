@@ -306,6 +306,28 @@ export interface SpectraInspectorProps {
   readonly process2DParams?: Partial<Process2DParams>;
   readonly process2DBusy?: boolean;
   readonly onRun2DProcess?: (params: Process2DParams) => void | Promise<void>;
+  readonly lp1DParams?: {
+    readonly mode: string;
+    readonly order: number;
+    readonly forwardPoints: number;
+    readonly backwardPoints: number;
+  };
+  readonly onApply1DLinearPrediction?: (
+    mode: string,
+    order: number,
+    forwardPoints: number,
+    backwardPoints: number,
+  ) => void | Promise<void>;
+  readonly lp2DParams?: {
+    readonly enabled: boolean;
+    readonly order: number;
+    readonly points: number;
+  };
+  readonly onApply2DLinearPrediction?: (
+    enabled: boolean,
+    order: number,
+    points: number,
+  ) => void | Promise<void>;
   readonly external1DOptions?: readonly External1DProjectionOption[];
   readonly selectedExternalF2Id?: string | null;
   readonly selectedExternalF1Id?: string | null;
@@ -768,8 +790,6 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onPickBrukerFolder,
   onPickBrukerFile,
   onPickBrukerFiles,
-  onLoad2DFolder,
-  onOpen2DFile,
   experiments,
   onSelectExperiment,
   acqMeta,
@@ -848,6 +868,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   process2DParams,
   process2DBusy = false,
   onRun2DProcess,
+  lp1DParams,
+  onApply1DLinearPrediction,
+  lp2DParams,
+  onApply2DLinearPrediction,
   external1DOptions,
   selectedExternalF2Id,
   selectedExternalF1Id,
@@ -873,6 +897,32 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const [calId, setCalId] = useState<string | null>(null);
   const [calVal, setCalVal] = useState<string>("1.0");
   const [localStackSpacing, setLocalStackSpacing] = useState<number>(35);
+  const [lp1DOpen, setLp1DOpen] = useState<boolean>(false);
+  const [lp1DMode, setLp1DMode] = useState<string>(lp1DParams?.mode ?? "off");
+  const [lp1DOrder, setLp1DOrder] = useState<number>(lp1DParams?.order ?? 16);
+  const [lp1DForwardPts, setLp1DForwardPts] = useState<number>(lp1DParams?.forwardPoints ?? 256);
+  const [lp1DBackwardPts, setLp1DBackwardPts] = useState<number>(lp1DParams?.backwardPoints ?? 3);
+  const [lp1DBusy, setLp1DBusy] = useState<boolean>(false);
+
+  const [lp2DEnabled, setLp2DEnabled] = useState<boolean>(lp2DParams?.enabled ?? false);
+  const [lp2DOrder, setLp2DOrder] = useState<number>(lp2DParams?.order ?? 8);
+  const [lp2DPoints, setLp2DPoints] = useState<number>(lp2DParams?.points ?? 64);
+  const [lp2DBusy, setLp2DBusy] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!lp1DParams) return;
+    setLp1DMode(lp1DParams.mode || "off");
+    if (Number.isFinite(lp1DParams.order)) setLp1DOrder(lp1DParams.order);
+    if (Number.isFinite(lp1DParams.forwardPoints)) setLp1DForwardPts(lp1DParams.forwardPoints);
+    if (Number.isFinite(lp1DParams.backwardPoints)) setLp1DBackwardPts(lp1DParams.backwardPoints);
+  }, [lp1DParams?.mode, lp1DParams?.order, lp1DParams?.forwardPoints, lp1DParams?.backwardPoints]);
+
+  useEffect(() => {
+    if (!lp2DParams) return;
+    setLp2DEnabled(Boolean(lp2DParams.enabled));
+    if (Number.isFinite(lp2DParams.order)) setLp2DOrder(lp2DParams.order);
+    if (Number.isFinite(lp2DParams.points)) setLp2DPoints(lp2DParams.points);
+  }, [lp2DParams?.enabled, lp2DParams?.order, lp2DParams?.points]);
   const [copyTargetCompoundId, setCopyTargetCompoundId] = useState<string>("");
 
   // Processing & apodization local fallbacks (controlled props override when passed)
@@ -1170,43 +1220,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
       <section className="inspector-section">
         <div className="panel-section-title">
           {is2DMode
-            ? `2D NMR Input${experiment2D ? ` (${experiment2D})` : ""}`
-            : onOpenMultiVendorFile
-              ? "1D NMR Input"
-              : "Bruker 1D FID Input"}
+            ? `NMR Input${experiment2D ? ` (${experiment2D})` : ""}`
+            : "NMR Input (Auto-Detect 1D & 2D)"}
         </div>
-        {is2DMode ? (
-          <>
-            <button
-              type="button"
-              className="primary-btn wide"
-              onClick={onLoad2DFolder ?? onPickBrukerFolder}
-            >
-              Load 2D Folder…
-            </button>
-            <button
-              type="button"
-              className="secondary-btn wide"
-              onClick={onOpen2DFile ?? onPickBrukerFile}
-            >
-              Open 2D ZIP / File…
-            </button>
-          </>
-        ) : (
-          <>
-            <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
-              Open Bruker Folder…
-            </button>
-            <button
-              type="button"
-              className="secondary-btn wide"
-              onClick={onPickBrukerFiles ?? onPickBrukerFile}
-              title="Open one or multiple Bruker .zip archives, FIDs, or 1D spectrum files"
-            >
-              {onPickBrukerFiles ? "Open ZIP / Files…" : "Open ZIP / File…"}
-            </button>
-          </>
-        )}
+        <button type="button" className="primary-btn wide" onClick={onPickBrukerFolder}>
+          Open NMR Folder…
+        </button>
+        <button
+          type="button"
+          className="secondary-btn wide"
+          onClick={onPickBrukerFiles ?? onPickBrukerFile}
+          title="Auto-detect 1D & 2D spectra from ZIP archives, Bruker files, JCAMP-DX, Varian, JEOL, or CSV"
+        >
+          Open NMR ZIP / File…
+        </button>
         {onOpenMultiVendorFile && !is2DMode && (
           <button
             type="button"
@@ -1214,33 +1241,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             onClick={onOpenMultiVendorFile}
             title="Open JCAMP-DX (.jdx / .dx / .jcamp), Varian (.fid), JEOL (.jdf), Magritek, CSV/TSV, or Bruker spectrum"
           >
-            Open JCAMP / Varian / CSV
+            Open JCAMP / Varian / CSV…
           </button>
         )}
-        {!is2DMode && (onOpen2DFile || onOpenKineticsSeries) && (
+        {!is2DMode && onOpenKineticsSeries && (
           <div className="inspector-row-actions" style={{ marginTop: 4 }}>
-            {onOpen2DFile && (
-              <button
-                type="button"
-                className="secondary-btn"
-                style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
-                onClick={onOpen2DFile}
-                title="Open a 2D Bruker .zip archive or .ft2 file"
-              >
-                Open 2D ZIP / File…
-              </button>
-            )}
-            {onOpenKineticsSeries && (
-              <button
-                type="button"
-                className="secondary-btn"
-                style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
-                onClick={onOpenKineticsSeries}
-                title="Stack 1D timepoint spectra and fit 1st-order reaction kinetics"
-              >
-                Series &amp; Kinetics…
-              </button>
-            )}
+            <button
+              type="button"
+              className="secondary-btn"
+              style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+              onClick={onOpenKineticsSeries}
+              title="Stack 1D timepoint spectra and fit 1st-order reaction kinetics"
+            >
+              Series &amp; Kinetics…
+            </button>
           </div>
         )}
         {studyCompounds && studyCompounds.length >= 2 && onCopySpectrumToCompound && (() => {
@@ -1676,12 +1690,20 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                     ? `Pick from ${study1DTraces.length} open study 1D trace${study1DTraces.length === 1 ? "" : "s"}…`
                     : "No other study 1D spectra open yet"}
                 </option>
-                {(study1DTraces ?? []).map((tr) => (
-                  <option key={tr.id} value={tr.id}>
-                    {tr.compound_label} · {tr.label} ({tr.nucleus} {tr.sf_mhz.toFixed(0)} MHz
-                    {tr.is_active ? " · active" : ""})
-                  </option>
-                ))}
+                {(study1DTraces ?? []).map((tr) => {
+                  const uniqueTraceKey = tr.id.includes("::")
+                    ? tr.id
+                    : `${tr.compound_id}::${tr.spectrum_id ?? tr.id}`;
+                  const folderOrLabel = tr.folder_name || tr.label;
+                  const titlePart = tr.title ? ` — ${tr.title}` : "";
+                  return (
+                    <option key={uniqueTraceKey} value={uniqueTraceKey}>
+                      {tr.compound_label} · {folderOrLabel}
+                      {titlePart} ({tr.nucleus} {tr.sf_mhz.toFixed(0)} MHz
+                      {tr.is_active ? " · active" : ""})
+                    </option>
+                  );
+                })}
               </select>
             </div>
           )}
@@ -2041,6 +2063,74 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               {process2DBusy ? "Processing 2D Matrix…" : "Apply 2D Processing"}
             </button>
 
+            {/* F1 Forward Linear Prediction (2D indirect dimension) */}
+            {onApply2DLinearPrediction && (
+              <div className="bs-spec-subcard" style={{ marginTop: 6, padding: "7px 8px", gap: 6 }}>
+                <div className="bs-spec-row">
+                  <span className="bs-spec-label" style={{ fontWeight: 600 }}>
+                    F1 Forward Linear Prediction
+                  </span>
+                  <label className="inspector-checkbox" style={{ fontSize: 10.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={lp2DEnabled}
+                      onChange={(e) => setLp2DEnabled(e.target.checked)}
+                    />
+                    <span>Enable F1 LP</span>
+                  </label>
+                </div>
+                <div className="bs-spec-grid-2">
+                  <label className="bs-spec-field">
+                    <span className="bs-spec-label">Order</span>
+                    <input
+                      type="number"
+                      min={4}
+                      max={64}
+                      step={1}
+                      className="mono-input"
+                      aria-label="2D F1 linear prediction order"
+                      value={lp2DOrder}
+                      disabled={!lp2DEnabled}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setLp2DOrder(Math.max(4, Math.min(64, Math.round(v))));
+                      }}
+                    />
+                  </label>
+                  <label className="bs-spec-field">
+                    <span className="bs-spec-label">Extra F1 pts</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1024}
+                      step={8}
+                      className="mono-input"
+                      aria-label="2D F1 linear prediction extra points"
+                      value={lp2DPoints}
+                      disabled={!lp2DEnabled}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setLp2DPoints(Math.max(0, Math.min(1024, Math.round(v))));
+                      }}
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-btn wide"
+                  disabled={lp2DBusy}
+                  onClick={() => {
+                    setLp2DBusy(true);
+                    void Promise.resolve(
+                      onApply2DLinearPrediction(lp2DEnabled, lp2DOrder, lp2DPoints),
+                    ).finally(() => setLp2DBusy(false));
+                  }}
+                >
+                  {lp2DBusy ? "Applying F1 LP…" : "Apply F1 LP"}
+                </button>
+              </div>
+            )}
+
             {/* Docked External High-Res 1D F2 / F1 Projection Selectors */}
             <div className="bs-spec-field" style={{ marginTop: 4 }}>
               <span className="bs-spec-label">Docked F2 (Top) 1D Trace</span>
@@ -2199,6 +2289,132 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               ))}
             </div>
           </div>
+
+          {/* 1D Linear Prediction (LP) collapsible subcard */}
+          {onApply1DLinearPrediction && (
+            <div className="bs-spec-subcard" style={{ padding: "6px 8px", gap: 6 }}>
+              <button
+                type="button"
+                className="bs-spec-row"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  padding: 0,
+                  width: "100%",
+                  cursor: "pointer",
+                  color: "inherit",
+                  textAlign: "left",
+                }}
+                aria-expanded={lp1DOpen}
+                onClick={() => setLp1DOpen((v) => !v)}
+              >
+                <span className="bs-spec-label" style={{ fontWeight: 600 }}>
+                  Linear Prediction (LP)
+                </span>
+                <span className="mono" style={{ fontSize: 10, opacity: 0.8 }}>
+                  {lp1DMode === "off" ? "Off" : lp1DMode} {lp1DOpen ? "▾" : "▸"}
+                </span>
+              </button>
+              {lp1DOpen && (
+                <>
+                  <label className="bs-spec-field">
+                    <span className="bs-spec-label">Mode</span>
+                    <select
+                      className="solvent-select"
+                      aria-label="1D Linear Prediction mode"
+                      value={lp1DMode}
+                      onChange={(e) => {
+                        const nextMode = e.target.value;
+                        setLp1DMode(nextMode);
+                        if ((nextMode === "forward" || nextMode === "both") && lp1DForwardPts === 0) {
+                          setLp1DForwardPts(256);
+                        }
+                        if ((nextMode === "backward" || nextMode === "both") && lp1DBackwardPts === 0) {
+                          setLp1DBackwardPts(3);
+                        }
+                      }}
+                    >
+                      <option value="off">Off</option>
+                      <option value="forward">Forward (truncated FID)</option>
+                      <option value="backward">Backward (first-point repair)</option>
+                      <option value="both">Backward + Forward</option>
+                    </select>
+                  </label>
+                  <div className="bs-spec-grid-2">
+                    <label className="bs-spec-field">
+                      <span className="bs-spec-label">Order (4–64)</span>
+                      <input
+                        type="number"
+                        min={4}
+                        max={64}
+                        step={1}
+                        className="mono-input"
+                        aria-label="1D LP order"
+                        value={lp1DOrder}
+                        disabled={lp1DMode === "off"}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v)) setLp1DOrder(Math.max(4, Math.min(64, Math.round(v))));
+                        }}
+                      />
+                    </label>
+                    <label className="bs-spec-field">
+                      <span className="bs-spec-label">Forward pts</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={4096}
+                        step={16}
+                        className="mono-input"
+                        aria-label="1D LP forward points"
+                        value={lp1DForwardPts}
+                        disabled={lp1DMode !== "forward" && lp1DMode !== "both"}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v)) setLp1DForwardPts(Math.max(0, Math.min(4096, Math.round(v))));
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <label className="bs-spec-field">
+                    <span className="bs-spec-label">Backward pts (0–64)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={64}
+                      step={1}
+                      className="mono-input"
+                      aria-label="1D LP backward points"
+                      value={lp1DBackwardPts}
+                      disabled={lp1DMode !== "backward" && lp1DMode !== "both"}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) setLp1DBackwardPts(Math.max(0, Math.min(64, Math.round(v))));
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="secondary-btn wide"
+                    disabled={lp1DBusy}
+                    onClick={() => {
+                      setLp1DBusy(true);
+                      void Promise.resolve(
+                        onApply1DLinearPrediction(
+                          lp1DMode,
+                          lp1DOrder,
+                          lp1DMode === "forward" || lp1DMode === "both" ? lp1DForwardPts : 0,
+                          lp1DMode === "backward" || lp1DMode === "both" ? lp1DBackwardPts : 0,
+                        ),
+                      ).finally(() => setLp1DBusy(false));
+                    }}
+                  >
+                    {lp1DBusy ? "Applying LP…" : "Apply LP"}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
 
           <div className="bs-spec-field">
             <span className="bs-spec-label">PH1 Pivot (ppm)</span>

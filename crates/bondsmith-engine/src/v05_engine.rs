@@ -102,6 +102,7 @@ use uuid::Uuid;
 
 use crate::backend::{
     CompoundSpectrumKind, CompoundSpectrumRecord, EngineCore, LoadedBrukerSession,
+    derive_folder_name,
 };
 use crate::draw_ops;
 use crate::multi_spectra_import::{DetectedVendorFormat, ImportedSpectrum1D};
@@ -162,6 +163,9 @@ pub struct Loaded2DSession {
     pub source_path: PathBuf,
     pub format: String,
     pub title: String,
+    pub folder_name: Option<String>,
+    pub raw_2d_blob: Option<Vec<u8>>,
+    pub raw_2d_ext: Option<String>,
     pub experiment_type: String,
     pub pulprog: String,
     pub f2_nucleus: String,
@@ -176,6 +180,9 @@ pub struct Loaded2DSession {
     pub cross_peaks: Vec<CrossPeak2DDto>,
     pub warnings: Vec<String>,
 }
+
+/// Maximum size of a single packaged raw 2D blob (`64 MiB`).
+pub const MAX_PACKAGED_2D_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum `.mzML` file size (64 MiB) whose raw bytes are retained in memory on
 /// [`LoadedMzmlSession`] so downstream PDA homogeneity analysis works even if the temporary
@@ -365,9 +372,13 @@ fn spectrum_record_metadata_only(
             vendor: "bruker".to_owned(),
             raw_ref: session.public_source_path(),
             raw_sha256,
+            folder_name: session.folder_name.clone(),
+            title: session.title.clone(),
+            raw_blob_key: None,
         },
         recipe: DspRecipe::default(),
         multiplets: multiplets.to_vec(),
+        manual_peaks: Vec::new(),
         raw_files: BTreeMap::new(),
     }
 }
@@ -816,6 +827,184 @@ fn pick_default_2d_peaks(
     .unwrap_or_default()
 }
 
+/// Reads a Bruker `pdata/<n>/title` file if present, returning cleaned single-line text.
+fn read_bruker_2d_title(dir: &Path) -> Option<String> {
+    let candidates = [
+        dir.join("pdata").join("1").join("title"),
+        dir.join("title"),
+    ];
+    for p in candidates {
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() <= 64 * 1024
+            && let Ok(bytes) = fs::read(&p)
+        {
+            let decoded = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = decoded
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !lines.is_empty() {
+                return Some(lines.join(" · "));
+            }
+        }
+    }
+    None
+}
+
+/// Packages a 2D NMR dataset source (directory, `.zip`, or `.ft2`) into an in-memory blob
+/// (`(bytes, ext)`) capped at [`MAX_PACKAGED_2D_BLOB_BYTES`] (`64 MiB`) for portable `.chemz`
+/// persistence.
+#[must_use]
+pub fn package_2d_source_blob(path: &Path) -> Option<(Vec<u8>, String)> {
+    use std::io::{Read as _, Write as _};
+
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_file() {
+        if meta.len() as usize > MAX_PACKAGED_2D_BLOB_BYTES {
+            return None;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "ft2".to_owned());
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        fs::File::open(path)
+            .ok()?
+            .take(MAX_PACKAGED_2D_BLOB_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.is_empty() || buf.len() > MAX_PACKAGED_2D_BLOB_BYTES {
+            return None;
+        }
+        return Some((buf, ext));
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let root_wanted = [
+        "ser", "fid", "acqus", "acqu2s", "acqu", "acqu2", "procs", "proc2s", "title", "nuslist",
+        "vclist", "vdlist", "fq1list", "procpar", "text", "log",
+    ];
+    if let Ok(rd) = fs::read_dir(path) {
+        let mut names: Vec<(String, PathBuf)> = rd
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                let m = fs::symlink_metadata(&p).ok()?;
+                if m.file_type().is_symlink() || !m.is_file() {
+                    return None;
+                }
+                let fname = e.file_name().to_str()?.to_owned();
+                if root_wanted.iter().any(|w| fname.eq_ignore_ascii_case(w)) {
+                    Some((fname, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.extend(names);
+    }
+
+    let pdata_wanted = ["2rr", "2ri", "2ir", "2ii", "procs", "proc2s", "title", "outd"];
+    if let Some(pdata_dir) = find_file_case_insensitive(path, "pdata")
+        .or_else(|| {
+            let p = path.join("pdata");
+            p.is_dir().then_some(p)
+        })
+        .filter(|p| {
+            fs::symlink_metadata(p)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        })
+        && let Ok(p_rd) = fs::read_dir(&pdata_dir)
+    {
+        let mut procnos: Vec<(String, PathBuf)> = p_rd
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                let m = fs::symlink_metadata(&p).ok()?;
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return None;
+                }
+                let n = e.file_name().to_str()?.to_owned();
+                n.chars().all(|c| c.is_ascii_digit()).then_some((n, p))
+            })
+            .collect();
+        procnos.sort_by(|a, b| a.0.cmp(&b.0));
+        // Prioritize procno "1", then any remaining procno up to budget.
+        for (procno, proc_dir) in procnos.into_iter().take(2) {
+            if let Ok(sub_rd) = fs::read_dir(&proc_dir) {
+                let mut sub_files: Vec<(String, PathBuf)> = sub_rd
+                    .filter_map(Result::ok)
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let m = fs::symlink_metadata(&p).ok()?;
+                        if m.file_type().is_symlink() || !m.is_file() {
+                            return None;
+                        }
+                        let fname = e.file_name().to_str()?.to_owned();
+                        if pdata_wanted.iter().any(|w| fname.eq_ignore_ascii_case(w)) {
+                            Some((format!("pdata/{procno}/{fname}"), p))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                sub_files.sort_by(|a, b| a.0.cmp(&b.0));
+                entries.extend(sub_files);
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default());
+    let mut total_uncompressed = 0usize;
+    for (rel, full_path) in entries {
+        let Ok(file_meta) = fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            continue;
+        }
+        let len = file_meta.len() as usize;
+        if total_uncompressed.saturating_add(len) > MAX_PACKAGED_2D_BLOB_BYTES {
+            return None;
+        }
+        let Ok(bytes) = fs::read(&full_path) else {
+            continue;
+        };
+        total_uncompressed = total_uncompressed.saturating_add(bytes.len());
+        if total_uncompressed > MAX_PACKAGED_2D_BLOB_BYTES {
+            return None;
+        }
+        writer.start_file(&rel, opts).ok()?;
+        writer.write_all(&bytes).ok()?;
+    }
+    let finished = writer.finish().ok()?.into_inner();
+    if finished.is_empty() || finished.len() > MAX_PACKAGED_2D_BLOB_BYTES {
+        return None;
+    }
+    Some((finished, "zip".to_owned()))
+}
+
 pub fn build_2d_summary(session: &Loaded2DSession, elapsed_ms: f64) -> Spectrum2DSummaryDto {
     let (f2_min_ppm, f2_max_ppm) = axis_bounds(&session.processed.f2_ppm_axis);
     let (f1_min_ppm, f1_max_ppm) = axis_bounds(&session.processed.f1_ppm_axis);
@@ -846,6 +1035,8 @@ pub fn build_2d_summary(session: &Loaded2DSession, elapsed_ms: f64) -> Spectrum2
         id: session.dataset_id.clone(),
         loaded_path: session.source_path.to_string_lossy().into_owned(),
         name: session.title.clone(),
+        folder_name: session.folder_name.clone(),
+        title: (!session.title.trim().is_empty()).then(|| session.title.clone()),
         experiment: session.experiment_type.clone(),
         vendor: session.format.clone(),
         f2_nucleus: session.f2_nucleus.clone(),
@@ -869,6 +1060,9 @@ pub fn build_2d_summary(session: &Loaded2DSession, elapsed_ms: f64) -> Spectrum2
         f1_projection,
         cross_peaks: session.cross_peaks.clone(),
         recipe: DspRecipe2DDto::from(&session.recipe),
+        f1_lp_enabled: session.recipe.f1_lp_enabled,
+        f1_lp_order: session.recipe.f1_lp_order,
+        f1_lp_points: session.recipe.f1_lp_points,
         warnings: session.warnings.clone(),
         elapsed_ms,
     }
@@ -904,9 +1098,37 @@ pub fn attach_2d_summary_to_engine(engine: &mut EngineCore, summary: &Spectrum2D
             .map(|r| r.id.clone())
     }).flatten();
     let id = existing_id.unwrap_or_else(|| summary.id.clone());
+    let (raw_2d_blob, raw_2d_ext, session_folder_name) = engine
+        .v05
+        .inner
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.active_2d.as_ref().and_then(|s| {
+                (s.dataset_id == summary.id).then(|| {
+                    (
+                        s.raw_2d_blob.clone(),
+                        s.raw_2d_ext.clone(),
+                        s.folder_name.clone(),
+                    )
+                })
+            })
+        })
+        .unwrap_or((None, None, None));
+    let folder_name = summary
+        .folder_name
+        .clone()
+        .or(session_folder_name)
+        .or_else(|| (!loaded_path.is_empty()).then_some(loaded_path).and_then(derive_folder_name));
+    let title = summary
+        .title
+        .clone()
+        .or_else(|| (!summary.name.trim().is_empty()).then(|| summary.name.clone()));
     let record = CompoundSpectrumRecord {
         id: id.clone(),
         name: summary.name.clone(),
+        folder_name,
+        title,
         kind: CompoundSpectrumKind::Nmr2D,
         nucleus,
         experiment: Some(summary.experiment.clone()),
@@ -919,6 +1141,9 @@ pub fn attach_2d_summary_to_engine(engine: &mut EngineCore, summary: &Spectrum2D
         multiplets: Vec::new(),
         manual_peaks: Vec::new(),
         live_1d: None,
+        raw_2d_blob,
+        raw_2d_ext,
+        raw_blob_key: None,
     };
     let _ = engine.attach_compound_spectrum(record);
     engine.active_extra_spectrum_id = Some(id);
@@ -944,6 +1169,10 @@ pub fn attach_mzml_summary_to_engine(engine: &mut EngineCore, summary: &MzmlSumm
     let record = CompoundSpectrumRecord {
         id: id.clone(),
         name: summary.name.clone(),
+        folder_name: (!loaded_path.is_empty())
+            .then_some(loaded_path)
+            .and_then(derive_folder_name),
+        title: (!summary.name.trim().is_empty()).then(|| summary.name.clone()),
         kind: CompoundSpectrumKind::LcMs,
         nucleus: "LC-MS".to_owned(),
         experiment: Some("LC-MS".to_owned()),
@@ -956,6 +1185,9 @@ pub fn attach_mzml_summary_to_engine(engine: &mut EngineCore, summary: &MzmlSumm
         multiplets: Vec::new(),
         manual_peaks: Vec::new(),
         live_1d: None,
+        raw_2d_blob: None,
+        raw_2d_ext: None,
+        raw_blob_key: None,
     };
     let _ = engine.attach_compound_spectrum(record);
     engine.active_extra_spectrum_id = Some(id);
@@ -1083,8 +1315,13 @@ fn load_bruker_2d_into_session(
     } else {
         pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc)
     };
+    let bruker_title = read_bruker_2d_title(&source_path);
+    let folder_name = derive_folder_name(&source_path.to_string_lossy());
+    let packaged = package_2d_source_blob(&source_path);
     let title = title_override
         .filter(|t| !t.trim().is_empty())
+        .or(bruker_title)
+        .or_else(|| folder_name.clone())
         .unwrap_or_else(|| {
             source_path
                 .file_name()
@@ -1097,6 +1334,9 @@ fn load_bruker_2d_into_session(
         source_path,
         format: "bruker_2d".to_owned(),
         title,
+        folder_name,
+        raw_2d_blob: packaged.as_ref().map(|(b, _)| b.clone()),
+        raw_2d_ext: packaged.map(|(_, e)| e),
         experiment_type: exp_label,
         pulprog,
         f2_nucleus: f2_nuc,
@@ -1112,7 +1352,10 @@ fn load_bruker_2d_into_session(
         warnings: b2d.warnings,
     };
     let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
+    let snap = Arc::new(session.clone());
     guard.active_2d = Some(session);
+    drop(guard);
+    v05.sync_nmr2_snapshot(Some(snap));
     Ok(summary)
 }
 
@@ -1200,8 +1443,11 @@ fn load_varian_2d_into_session(
     } else {
         pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc)
     };
+    let folder_name = derive_folder_name(&source_path.to_string_lossy());
+    let packaged = package_2d_source_blob(&source_path);
     let title = title_override
         .filter(|t| !t.trim().is_empty())
+        .or_else(|| folder_name.clone())
         .unwrap_or_else(|| {
             source_path
                 .file_name()
@@ -1214,6 +1460,9 @@ fn load_varian_2d_into_session(
         source_path,
         format: "varian_2d".to_owned(),
         title,
+        folder_name,
+        raw_2d_blob: packaged.as_ref().map(|(b, _)| b.clone()),
+        raw_2d_ext: packaged.map(|(_, e)| e),
         experiment_type: exp_label,
         pulprog,
         f2_nucleus: f2_nuc,
@@ -1229,7 +1478,10 @@ fn load_varian_2d_into_session(
         warnings: partial_warning.into_iter().collect(),
     };
     let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
+    let snap = Arc::new(session.clone());
     guard.active_2d = Some(session);
+    drop(guard);
+    v05.sync_nmr2_snapshot(Some(snap));
     Ok(summary)
 }
 
@@ -1264,8 +1516,11 @@ fn load_nmrpipe_2d_into_session(
     } else {
         pick_default_2d_peaks(&processed, &exp_label, &f2_nuc, &f1_nuc)
     };
+    let folder_name = derive_folder_name(&source_path.to_string_lossy());
+    let packaged = package_2d_source_blob(&source_path);
     let title = title_override
         .filter(|t| !t.trim().is_empty())
+        .or_else(|| folder_name.clone())
         .unwrap_or_else(|| {
             source_path
                 .file_stem()
@@ -1279,6 +1534,9 @@ fn load_nmrpipe_2d_into_session(
         source_path,
         format: "nmrpipe_2d".to_owned(),
         title,
+        folder_name,
+        raw_2d_blob: packaged.as_ref().map(|(b, _)| b.clone()),
+        raw_2d_ext: packaged.map(|(_, e)| e),
         experiment_type: exp_label,
         pulprog: String::new(),
         f2_nucleus: f2_nuc,
@@ -1298,7 +1556,10 @@ fn load_nmrpipe_2d_into_session(
         .lock()
         .map_err(|_| "v05 session lock poisoned".to_owned())?;
     let summary = build_2d_summary(&session, started.elapsed().as_secs_f64() * 1000.0);
+    let snap = Arc::new(session.clone());
     guard.active_2d = Some(session);
+    drop(guard);
+    v05.sync_nmr2_snapshot(Some(snap));
     Ok(summary)
 }
 
@@ -1465,11 +1726,174 @@ pub fn nmr_process_2d_spectrum_impl(
     session.processed = processed;
     session.pyramid = pyramid;
     session.cross_peaks = cross_peaks;
-
-    Ok(build_2d_summary(
+    let summary = build_2d_summary(
         session,
         started.elapsed().as_secs_f64() * 1000.0,
-    ))
+    );
+    let snap = Arc::new(session.clone());
+    drop(guard);
+    v05.sync_nmr2_snapshot(Some(snap));
+    Ok(summary)
+}
+
+/// Configures F1 Burg AR Linear Prediction on the active 2D NMR spectrum and reprocesses it.
+///
+/// Returns an error if no 2D spectrum is loaded or if the loaded 2D spectrum is already
+/// frequency-domain processed (`2rr`/`.ft2`) with no raw time-domain `ser`/FID matrix.
+pub fn nmr_set_2d_linear_prediction_impl(
+    enabled: bool,
+    order: usize,
+    points: usize,
+    v05: &V05SessionState,
+) -> Result<Spectrum2DSummaryDto, String> {
+    let started = Instant::now();
+    let eff_order = if order == 0 {
+        nmr_dsp::DEFAULT_LP_ORDER
+    } else {
+        order.clamp(1, nmr_dsp::MAX_LP_2D_ORDER)
+    };
+    let eff_points = if enabled {
+        points.min(nmr_dsp::MAX_LP_2D_F1_POINTS)
+    } else {
+        0
+    };
+
+    let mut guard = v05
+        .inner
+        .lock()
+        .map_err(|_| "v05 session lock poisoned".to_owned())?;
+    let (raw, mut recipe, exp_type, f2_nuc, f1_nuc) = {
+        let session = guard
+            .active_2d
+            .as_ref()
+            .ok_or_else(|| "no 2D NMR spectrum loaded".to_owned())?;
+        let raw = session.raw.clone().ok_or_else(|| {
+            "2D linear prediction requires raw time-domain 2D data (ser/FID); loaded dataset is frequency-domain processed"
+                .to_owned()
+        })?;
+        (
+            raw,
+            session.recipe.clone(),
+            session.experiment_type.clone(),
+            session.f2_nucleus.clone(),
+            session.f1_nucleus.clone(),
+        )
+    };
+    recipe.f1_lp_enabled = enabled;
+    recipe.f1_lp_order = eff_order;
+    recipe.f1_lp_points = eff_points;
+
+    let processed = guard
+        .pipeline_2d
+        .process(&raw, &recipe)
+        .map_err(|e| format!("2D linear prediction processing failed: {e}"))?;
+    let pyramid = Arc::new(
+        TilePyramid2D::build(&processed.real, processed.rows_f1, processed.cols_f2)
+            .map_err(|e| format!("2D tile pyramid build failed: {e}"))?,
+    );
+    let cross_peaks = pick_default_2d_peaks(&processed, &exp_type, &f2_nuc, &f1_nuc);
+
+    let session = guard
+        .active_2d
+        .as_mut()
+        .ok_or_else(|| "no 2D NMR spectrum loaded".to_owned())?;
+    session.recipe = recipe;
+    session.processed = processed;
+    session.pyramid = pyramid;
+    session.cross_peaks = cross_peaks;
+
+    let summary = build_2d_summary(session, started.elapsed().as_secs_f64() * 1000.0);
+    let snap = Arc::new(session.clone());
+    drop(guard);
+    v05.sync_nmr2_snapshot(Some(snap));
+    Ok(summary)
+}
+
+/// Restores a 2D NMR dataset from an embedded `.chemz` raw binary blob (`.zip` or `.ft2`) into
+/// `v05` using a private temporary directory that is deleted immediately after loading, without
+/// exposing the temp path in `loaded_path`.
+pub fn nmr_load_2d_from_blob_impl(
+    blob: &[u8],
+    ext: &str,
+    folder_name: Option<String>,
+    title: Option<String>,
+    skip_auto_pick: bool,
+    v05: &V05SessionState,
+) -> Result<Spectrum2DSummaryDto, String> {
+    if blob.is_empty() {
+        return Err("embedded 2D raw blob is empty".to_owned());
+    }
+    if blob.len() > MAX_PACKAGED_2D_BLOB_BYTES {
+        return Err(format!(
+            "embedded 2D raw blob exceeds {} MiB limit",
+            MAX_PACKAGED_2D_BLOB_BYTES / (1024 * 1024)
+        ));
+    }
+    let clean_ext = ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let safe_ext = match clean_ext.as_str() {
+        "zip" | "ft2" | "dat" => clean_ext.as_str(),
+        _ => "zip",
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "bondsmith-chemz-2d-{}-{}",
+        std::process::id(),
+        Uuid::now_v7().simple()
+    ));
+    #[allow(unused_mut)]
+    let mut dir_builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir_builder.mode(0o700);
+    }
+    dir_builder
+        .create(&tmp_dir)
+        .map_err(|e| format!("failed to create temp 2D dir: {e}"))?;
+    let tmp_file = tmp_dir.join(format!("embedded_2d.{safe_ext}"));
+    let write_res = fs::write(&tmp_file, blob);
+    if let Err(e) = write_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("failed to stage embedded 2D blob: {e}"));
+    }
+
+    let load_res = nmr_load_2d_spectrum_with_options_impl(
+        &tmp_file.to_string_lossy(),
+        skip_auto_pick,
+        v05,
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let mut summary = load_res?;
+    // Sanitize temp path & restore clean folder_name/title/blob on active_2d session.
+    summary.loaded_path.clear();
+    if let Some(ref f) = folder_name {
+        summary.folder_name = Some(f.clone());
+    }
+    if let Some(ref t) = title
+        && !t.trim().is_empty()
+    {
+        summary.title = Some(t.clone());
+        summary.name = t.clone();
+    }
+    if let Ok(mut guard) = v05.inner.lock()
+        && let Some(ref mut sess) = guard.active_2d
+    {
+        sess.source_path = PathBuf::new();
+        sess.folder_name = summary.folder_name.clone();
+        if let Some(ref t) = summary.title {
+            sess.title = t.clone();
+        }
+        sess.raw_2d_blob = Some(blob.to_vec());
+        sess.raw_2d_ext = Some(safe_ext.to_owned());
+        let snap = Arc::new(sess.clone());
+        drop(guard);
+        v05.sync_nmr2_snapshot(Some(snap));
+    }
+    Ok(summary)
 }
 
 #[derive(Debug, Default)]
@@ -2739,6 +3163,8 @@ fn build_batch_live_session_from_arrays(
         path: input.path.to_path_buf(),
         from_archive: false,
         name: input.title.to_owned(),
+        folder_name: derive_folder_name(&input.path.to_string_lossy()),
+        title: (!input.title.trim().is_empty()).then(|| input.title.to_owned()),
         spectrum_id: input.spectrum_id.to_owned(),
         exp,
         recipe,
@@ -2795,6 +3221,8 @@ fn process_batch_target(
                 path: dir.clone(),
                 from_archive: false,
                 name: name.clone(),
+                folder_name: derive_folder_name(&dir.to_string_lossy()),
+                title: None,
                 spectrum_id: spectrum_id.to_owned(),
                 exp,
                 recipe,
@@ -2944,6 +3372,8 @@ fn process_batch_target(
                 path: dir.clone(),
                 from_archive: false,
                 name: name.clone(),
+                folder_name: derive_folder_name(&dir.to_string_lossy()),
+                title: None,
                 spectrum_id: spectrum_id.to_owned(),
                 exp: compat,
                 recipe,
@@ -3661,6 +4091,8 @@ pub fn nmr_batch_process_folder_with_records(
                     .push(CompoundSpectrumRecord {
                         id: id.clone(),
                         name: spec.name.clone(),
+                        folder_name: derive_folder_name(&path_str),
+                        title: (!spec.name.trim().is_empty()).then(|| spec.name.clone()),
                         kind: if is_2d_target {
                             CompoundSpectrumKind::Nmr2D
                         } else {
@@ -3677,6 +4109,9 @@ pub fn nmr_batch_process_folder_with_records(
                         multiplets: Vec::new(),
                         manual_peaks: Vec::new(),
                         live_1d: spec.live_session,
+                        raw_2d_blob: None,
+                        raw_2d_ext: None,
+                        raw_blob_key: None,
                     });
 
                 items_with_sample.push((

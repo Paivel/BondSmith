@@ -12986,6 +12986,9 @@ mod loop11_schema_tests {
                     vendor: "bruker".to_owned(),
                     raw_ref: None,
                     raw_sha256: sha256_hex(b"fid-1h-test"),
+                    folder_name: None,
+                    title: None,
+                    raw_blob_key: None,
                 },
                 recipe: DspRecipe::default(),
                 multiplets: vec![MultipletRecord {
@@ -13002,6 +13005,7 @@ mod loop11_schema_tests {
                     j_hz: vec![8.4, 5.4],
                     label: Some("H2,6".to_owned()),
                 }],
+                manual_peaks: Vec::new(),
                 raw_files: BTreeMap::new(),
             },
         );
@@ -13017,6 +13021,9 @@ mod loop11_schema_tests {
                     vendor: "bruker".to_owned(),
                     raw_ref: None,
                     raw_sha256: sha256_hex(b"fid-13c-test"),
+                    folder_name: None,
+                    title: None,
+                    raw_blob_key: None,
                 },
                 recipe: DspRecipe::default(),
                 multiplets: vec![MultipletRecord {
@@ -13033,6 +13040,7 @@ mod loop11_schema_tests {
                     j_hz: vec![245.0],
                     label: Some("C-F".to_owned()),
                 }],
+                manual_peaks: Vec::new(),
                 raw_files: BTreeMap::new(),
             },
         );

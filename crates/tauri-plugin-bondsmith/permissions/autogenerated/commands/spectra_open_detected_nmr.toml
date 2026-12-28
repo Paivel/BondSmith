@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-open-detected-nmr"
+description = "Enables the spectra_open_detected_nmr command without any pre-configured scope."
+commands.allow = ["spectra_open_detected_nmr"]
+
+[[permission]]
+identifier = "deny-spectra-open-detected-nmr"
+description = "Denies the spectra_open_detected_nmr command without any pre-configured scope."
+commands.deny = ["spectra_open_detected_nmr"]

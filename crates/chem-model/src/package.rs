@@ -23,12 +23,19 @@ use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 use crate::ids::AssignmentLink;
 use crate::scene::{SceneError, SceneGraph};
 use crate::study::{
-    ApodizationFunction, Compound, CompoundMetadata, DspRecipe, MultipletRecord, RawDataPolicy,
-    SpectrumMeta, SpectrumRecord, Study, StudyManifest, StyleDocument,
+    ApodizationFunction, Compound, CompoundMetadata, DspRecipe, MultipletRecord,
+    PersistedManualPeak, RawDataPolicy, SpectrumMeta, SpectrumRecord, Study, StudyManifest,
+    StyleDocument,
 };
 
 /// Hard size ceiling for cached `.chem/preview.svg` (`< 30 KB`).
 pub const MAX_PREVIEW_SVG_BYTES: usize = 30 * 1024;
+
+/// Maximum size of a single raw 2D binary blob stored under `spectra_2d_raw/<key>` (`128 MiB`).
+pub const MAX_RAW_2D_BLOB_BYTES: usize = 128 * 1024 * 1024;
+
+/// Directory prefix inside `.chem/` and `.chemz` archives for persisted raw 2D blobs.
+const RAW_2D_BLOBS_PREFIX: &str = "spectra_2d_raw/";
 
 /// Maximum inflated size of a single `.chemz` / `.chem/` entry (scene/meta JSON are KB-sized;
 /// 64 MiB is orders of magnitude of headroom while stopping decompression/disk bombs).
@@ -246,6 +253,39 @@ fn validate_safe_id(kind: &'static str, id: &str) -> Result<(), PackageError> {
     Ok(())
 }
 
+/// Validates a `spectra_2d_raw/<key>` blob key: non-empty, ASCII alphanumeric + `_` + `-` + `.`,
+/// no `..`, not `.`, no `/`, no `\`.
+fn validate_raw_2d_blob_key(key: &str) -> Result<(), PackageError> {
+    if key.is_empty()
+        || key.len() > 128
+        || key == "."
+        || key.contains("..")
+        || key.contains('/')
+        || key.contains('\\')
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(PackageError::UnsafeArchiveEntry(format!(
+            "invalid raw_2d_blob key `{key}`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_manual_peaks_floats(
+    cid: &str,
+    sid: &str,
+    manual_peaks: &[PersistedManualPeak],
+) -> Result<(), PackageError> {
+    let pfx = format!("compounds/{cid}/spectra/{sid}/manual_peaks.json");
+    for (idx, p) in manual_peaks.iter().enumerate() {
+        check_finite_f64(p.ppm, &format!("{pfx}[{idx}].ppm"))?;
+        check_finite_f64(p.intensity, &format!("{pfx}[{idx}].intensity"))?;
+    }
+    Ok(())
+}
+
 fn check_finite_f64(val: f64, field: &str) -> Result<(), PackageError> {
     if !val.is_finite() {
         return Err(PackageError::Validation(format!(
@@ -421,6 +461,7 @@ fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, Packa
             validate_spectrum_meta_floats(cid, sid, &spec.meta)?;
             validate_dsp_recipe_floats(cid, sid, &spec.recipe)?;
             validate_multiplets_floats(cid, sid, &spec.multiplets)?;
+            validate_manual_peaks_floats(cid, sid, &spec.manual_peaks)?;
 
             insert_json(
                 &mut files,
@@ -437,6 +478,13 @@ fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, Packa
                 &format!("compounds/{cid}/spectra/{sid}/multiplets.json"),
                 &spec.multiplets,
             )?;
+            if !spec.manual_peaks.is_empty() {
+                insert_json(
+                    &mut files,
+                    &format!("compounds/{cid}/spectra/{sid}/manual_peaks.json"),
+                    &spec.manual_peaks,
+                )?;
+            }
 
             let embed_raw = match study.manifest.raw_data_policy {
                 RawDataPolicy::LinkedOnly => false,
@@ -461,6 +509,17 @@ fn build_package_files(study: &Study) -> Result<BTreeMap<String, Vec<u8>>, Packa
                 }
             }
         }
+    }
+
+    for (key, blob_bytes) in &study.raw_2d_blobs {
+        validate_raw_2d_blob_key(key)?;
+        if blob_bytes.len() > MAX_RAW_2D_BLOB_BYTES {
+            return Err(PackageError::Validation(format!(
+                "raw 2D blob `{key}` exceeds the {MAX_RAW_2D_BLOB_BYTES}-byte limit ({} bytes)",
+                blob_bytes.len()
+            )));
+        }
+        files.insert(format!("{RAW_2D_BLOBS_PREFIX}{key}"), blob_bytes.clone());
     }
 
     // Reject file/directory prefix collisions (e.g. `"a"` and `"a/b"`), which would fail on
@@ -673,6 +732,17 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
                     )));
                 }
             }
+            let manual_peaks: Vec<PersistedManualPeak> = if files
+                .contains_key(&format!("compounds/{cid}/spectra/{sid}/manual_peaks.json"))
+            {
+                parse_json_entry(
+                    files,
+                    &format!("compounds/{cid}/spectra/{sid}/manual_peaks.json"),
+                )?
+            } else {
+                Vec::new()
+            };
+            validate_manual_peaks_floats(&cid, &sid, &manual_peaks)?;
             let raw_prefix = format!("compounds/{cid}/spectra/{sid}/raw/");
             let mut raw_files = BTreeMap::new();
             for (path, bytes) in files {
@@ -690,6 +760,7 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
                     meta: spec_meta,
                     recipe,
                     multiplets,
+                    manual_peaks,
                     raw_files,
                 },
             );
@@ -706,11 +777,25 @@ fn reconstruct_study(files: &BTreeMap<String, Vec<u8>>) -> Result<Study, Package
         );
     }
 
+    let mut raw_2d_blobs = BTreeMap::new();
+    for (path, bytes) in files {
+        if let Some(key) = path.strip_prefix(RAW_2D_BLOBS_PREFIX) {
+            validate_raw_2d_blob_key(key)?;
+            if bytes.len() > MAX_RAW_2D_BLOB_BYTES {
+                return Err(PackageError::Validation(format!(
+                    "raw 2D blob `{key}` exceeds the {MAX_RAW_2D_BLOB_BYTES}-byte limit"
+                )));
+            }
+            raw_2d_blobs.insert(key.to_owned(), bytes.clone());
+        }
+    }
+
     Ok(Study {
         manifest,
         style,
         preview_svg,
         compounds,
+        raw_2d_blobs,
     })
 }
 
@@ -1050,18 +1135,23 @@ fn collect_dir_files(
             if !is_safe_archive_path(&rel_str) {
                 return Err(PackageError::UnsafeArchiveEntry(rel_str));
             }
+            let entry_cap = if rel_str.starts_with(RAW_2D_BLOBS_PREFIX) {
+                MAX_RAW_2D_BLOB_BYTES as u64
+            } else {
+                MAX_CHEMZ_ENTRY_BYTES
+            };
             let mut file = open_package_file_nofollow(&path)?;
             let mut bytes = Vec::new();
             (&mut file)
-                .take(MAX_CHEMZ_ENTRY_BYTES + 1)
+                .take(entry_cap + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|source| PackageError::Io {
                     path: path.clone(),
                     source,
                 })?;
-            if bytes.len() as u64 > MAX_CHEMZ_ENTRY_BYTES {
+            if bytes.len() as u64 > entry_cap {
                 return Err(PackageError::Validation(format!(
-                    "package file `{rel_str}` exceeds the {MAX_CHEMZ_ENTRY_BYTES}-byte limit"
+                    "package file `{rel_str}` exceeds the {entry_cap}-byte limit"
                 )));
             }
             *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
@@ -1233,17 +1323,22 @@ pub fn load_chemz(src_zip: &Path) -> Result<Study, PackageError> {
         }
         // Decompression-bomb guard: never trust the declared size, cap the bytes actually
         // inflated per entry and across the whole archive.
+        let entry_cap = if name.starts_with(RAW_2D_BLOBS_PREFIX) {
+            MAX_RAW_2D_BLOB_BYTES as u64
+        } else {
+            MAX_CHEMZ_ENTRY_BYTES
+        };
         let mut buf = Vec::new();
         (&mut entry)
-            .take(MAX_CHEMZ_ENTRY_BYTES + 1)
+            .take(entry_cap + 1)
             .read_to_end(&mut buf)
             .map_err(|source| PackageError::Io {
                 path: src_zip.to_path_buf(),
                 source,
             })?;
-        if buf.len() as u64 > MAX_CHEMZ_ENTRY_BYTES {
+        if buf.len() as u64 > entry_cap {
             return Err(PackageError::Validation(format!(
-                "archive entry `{name}` inflates beyond the {MAX_CHEMZ_ENTRY_BYTES}-byte limit"
+                "archive entry `{name}` inflates beyond the {entry_cap}-byte limit"
             )));
         }
         total_bytes += buf.len() as u64;

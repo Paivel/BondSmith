@@ -137,6 +137,7 @@ const GLOBAL_BINDINGS: Record<string, KeyBinding> = {
   "Mod+N": { scope: "Global", chord: "Mod+N", action: "study.new_compound", description: "New Compound" },
   "Mod+S": { scope: "Global", chord: "Mod+S", action: "study.save", description: "Save Study" },
   "Shift+Mod+S": { scope: "Global", chord: "Shift+Mod+S", action: "study.save_as", description: "Save Study As…" },
+  "Alt+Mod+S": { scope: "Global", chord: "Alt+Mod+S", action: "study.save_compound", description: "Save Active Compound…", keywords: "save single compound chemz" },
   "Mod+O": { scope: "Global", chord: "Mod+O", action: "study.open", description: "Open Study…" },
   "Shift+Mod+E": { scope: "Global", chord: "Shift+Mod+E", action: "ui.export_options", description: "Export Options (SVG / PDF / PNG)…" },
   "Shift+Mod+Z": { scope: "Global", chord: "Shift+Mod+Z", action: "history.redo", description: "Atomic Redo" },

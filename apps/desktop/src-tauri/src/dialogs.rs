@@ -70,6 +70,7 @@ impl<T> DialogOutcome<T> {
 #[tauri::command(async)]
 pub fn study_save_dialog(
     save_as: bool,
+    include_raw_2d: Option<bool>,
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<DialogOutcome<StudyStateDto>, String> {
@@ -102,12 +103,50 @@ pub fn study_save_dialog(
         }
     };
     let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
-    let receipt = engine.save_document(&target)?;
+    let receipt = engine.save_study_with_options(&target, include_raw_2d.unwrap_or(true))?;
     Ok(DialogOutcome {
         cancelled: false,
         message: receipt.message.clone(),
         result: Some(engine.study_state(receipt.message)),
     })
+}
+
+/// Native Save dialog returning a `.chemz` destination path for exporting a single compound.
+#[tauri::command]
+pub async fn study_save_compound_dialog(
+    app: AppHandle,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw_trimmed = default_name.as_deref().map(str::trim).unwrap_or("");
+        let raw_stem = if raw_trimmed.len() >= 6
+            && raw_trimmed.as_bytes()[raw_trimmed.len() - 6..].eq_ignore_ascii_case(b".chemz")
+        {
+            &raw_trimmed[..raw_trimmed.len() - 6]
+        } else {
+            raw_trimmed
+        };
+        let stem = sanitize_export_stem(raw_stem, "compound");
+        let suggested_name = format!("{stem}.chemz");
+        let start_dir = documents_dir();
+        let picked = run_on_main(&app, move || {
+            let mut d = rfd::FileDialog::new()
+                .set_title("Save Compound Archive")
+                .add_filter("BondSmith Compound Archive (*.chemz)", &["chemz"])
+                .set_file_name(suggested_name);
+            if let Some(dir) = start_dir {
+                d = d.set_directory(dir);
+            }
+            d.save_file()
+        })?;
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let path = ensure_allowed_extension(path, &["chemz"], "chemz");
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| format!("Save compound dialog task failed: {e}"))?
 }
 
 /// `⌘O`: native Open panel for BondSmith studies (`.chemz`, `.chem`, `.bchem`), chemical

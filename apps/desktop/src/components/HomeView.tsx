@@ -55,6 +55,7 @@ export interface HomeViewProps {
   readonly onOpenGuideBook: () => void;
   readonly onOpenExamplesModal: () => void;
   readonly onOpenExample: (exampleId: LabExampleId) => void;
+  readonly onLoadSampleStudy?: () => void;
 }
 
 type HomeSection = "hub" | "examples";
@@ -90,6 +91,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenGuideBook,
   onOpenExamplesModal,
   onOpenExample,
+  onLoadSampleStudy,
 }) => {
   const [section, setSection] = useState<HomeSection>("hub");
   const [lookupStatus, setLookupStatus] = useState<LookupStatusDto | null>(null);
@@ -308,6 +310,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 >
                   Import NMR / MS…
                 </button>
+                {onLoadSampleStudy && (
+                  <button
+                    type="button"
+                    className="chrome-pill-btn bs-home-cta"
+                    onClick={onLoadSampleStudy}
+                  >
+                    Load Sample Study (Aspirin)
+                  </button>
+                )}
               </div>
               <div className="bs-home-drop-hint">
                 Tip: Drop any <code>.chemz</code>, <code>.cdx</code>, <code>.mol</code>, <code>.sdf</code>,{" "}

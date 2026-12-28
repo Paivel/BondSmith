@@ -36,9 +36,12 @@ export interface CompoundSpectrumBadge {
   readonly id: string;
   readonly kind: CompoundSpectrumKind | (string & {});
   readonly label?: string;
+  readonly folderName?: string | null;
+  readonly spectrumTitle?: string | null;
   readonly title?: string;
   readonly solvent?: string;
   readonly frequencyMhz?: number;
+  readonly dimension?: "1d" | "2d" | "lcms";
 }
 
 export interface CompoundCompleteness {
@@ -56,6 +59,7 @@ export interface StudyTreeProps {
   readonly onRenameCompound: (id: string, label: string) => void;
   readonly onDuplicateCompound: (id: string) => void;
   readonly onDeleteCompound: (id: string) => void;
+  readonly onSaveCompound?: (id: string) => void;
   readonly onInsertSample: (sample: SampleStructure) => void;
   readonly onInsertScheme: (templateId: SchemeTemplateInfo["id"]) => void;
   /** Optional spectra chips per compound id (`1H`, `13C`, `DEPT`, `19F`, `31P`, `HSQC`, `HMBC`, `COSY`, `NOESY`, `LC-MS`). */
@@ -194,6 +198,24 @@ const ChevronDownIcon: React.FC = () => (
     aria-hidden="true"
   >
     <polyline points="4,6 8,10 12,6" />
+  </svg>
+);
+
+const SaveFileIcon: React.FC = () => (
+  <svg
+    width={11}
+    height={11}
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.6}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M3 2.5h8l2.5 2.5v8.5h-11v-11Z" />
+    <path d="M5.5 2.5v3.5h5v-3.5" />
+    <rect x="5" y="9" width="6" height="4.5" />
   </svg>
 );
 
@@ -406,26 +428,50 @@ const SCOPED_STYLES = `
 
 .st-spectra-chips {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 3px;
   padding: 0 6px 6px 8px;
 }
 
 .st-spectrum-chip {
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
+  min-height: 20px;
+  padding: 2px 6px;
+  border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   color: var(--ink-secondary);
   font-family: var(--font-mono);
   font-size: 9.5px;
   font-weight: 600;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
+  line-height: 1.25;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  width: 100%;
   cursor: pointer;
   transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
+}
+
+.st-spectrum-chip-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-spectrum-chip-sub {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: 450;
+  opacity: 0.78;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .st-spectrum-chip.is-1d {
@@ -571,6 +617,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
   onRenameCompound,
   onDuplicateCompound,
   onDeleteCompound,
+  onSaveCompound,
   onInsertSample,
   onInsertScheme,
   spectraByCompound,
@@ -915,6 +962,17 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
                         </button>
                       </>
                     )}
+                    {onSaveCompound && (
+                      <button
+                        type="button"
+                        className="compound-action"
+                        title="Save compound to separate .chemz (⌥⌘S)"
+                        aria-label={`Save ${c.label} as .chemz`}
+                        onClick={() => onSaveCompound(c.id)}
+                      >
+                        <SaveFileIcon />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="compound-action"
@@ -966,23 +1024,29 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
                   </div>
                 </div>
 
-                {/* Multi-spectrum chips */}
+                {/* Multi-spectrum items with folder name, nucleus/experiment, and title */}
                 {spectra.length > 0 && (
                   <div className="st-spectra-chips" role="group" aria-label={`Spectra for ${c.label}`}>
                     {spectra.map((spec) => {
                       const isSpecActive = activeSpectrumId !== undefined && activeSpectrumId === spec.id;
-                      const chipLabel = spec.label ?? spec.kind;
-                      const metaParts: string[] = [chipLabel];
+                      const kindText = spec.label ?? spec.kind;
+                      const folderText = spec.folderName?.trim() || "";
+                      const primaryText = folderText ? `${folderText} · ${kindText}` : kindText;
+                      const subtitleText = spec.spectrumTitle?.trim() || "";
+                      const metaParts: string[] = [primaryText];
+                      if (subtitleText) metaParts.push(subtitleText);
                       if (spec.frequencyMhz) metaParts.push(`${spec.frequencyMhz} MHz`);
                       if (spec.solvent) metaParts.push(spec.solvent);
-                      const chipTitle = spec.title ?? metaParts.join(" · ");
+                      const chipTitle = spec.title && spec.title !== kindText
+                        ? `${primaryText} — ${spec.title}`
+                        : metaParts.join(" · ");
                       return (
                         <button
                           key={spec.id}
                           type="button"
                           className={`st-spectrum-chip ${spectrumFamilyClass(spec.kind)} ${isSpecActive ? "is-active" : ""}`}
                           title={chipTitle}
-                          aria-label={`${c.label} ${chipLabel}`}
+                          aria-label={`${c.label} ${primaryText}`}
                           aria-pressed={isSpecActive}
                           onClick={() => {
                             if (onSelectSpectrum) {
@@ -992,7 +1056,10 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
                             }
                           }}
                         >
-                          {chipLabel}
+                          <span className="st-spectrum-chip-top">{primaryText}</span>
+                          {subtitleText && (
+                            <span className="st-spectrum-chip-sub">{subtitleText}</span>
+                          )}
                         </button>
                       );
                     })}

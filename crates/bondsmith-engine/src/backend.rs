@@ -25,11 +25,12 @@ use chem_model::{
     ApodizationFunction, AssignmentLink, AssignmentProvenance, AtomId,
     BaselineMethod as ModelBaselineMethod, BaselineParams, BondId, BondOrder, BondStereo,
     ChemTargetId, Compound, DigitalFilterMode as ModelDigitalFilterMode, DoubleBondOffset,
-    DspRecipe, HSlot, JournalStyle, LintReport, MultipletRecord, PhaseParams as ModelPhaseParams,
-    Point2D, SceneAtom, SceneBond, SceneGraph, SolventReference, SpectralTargetId, SpectrumMeta,
-    SpectrumRecord, StructureWarning, Study, WarningCategory, WarningSeverity, cdx::import_cdx,
-    import_cdxml, import_mol, import_sdf, is_valid_sha256_hex, lint_scene, load_chem_dir,
-    load_chemz, load_styles_dir, save_chem_dir, save_chemz, to_canonical_json_string,
+    DspRecipe, HSlot, JournalStyle, LintReport, MultipletRecord, PersistedManualPeak,
+    PhaseParams as ModelPhaseParams, Point2D, SceneAtom, SceneBond, SceneGraph, SolventReference,
+    SpectralTargetId, SpectrumMeta, SpectrumRecord, StructureWarning, Study, WarningCategory,
+    WarningSeverity, cdx::import_cdx, import_cdxml, import_mol, import_sdf, is_valid_sha256_hex,
+    lint_scene, load_chem_dir, load_chemz, load_styles_dir, save_chem_dir, save_chemz,
+    to_canonical_json_string,
 };
 use chem_render::spectrum::{
     SpectrumImpurityMark, SpectrumOverlayExportTrace, SpectrumStackExportMode,
@@ -46,11 +47,13 @@ use nmr_dsp::impurities::{
 };
 use nmr_dsp::multiplet::classify_multiplet_with_max_j;
 use nmr_dsp::{
-    Apodization, AutoPhaseMethod, BaselineMethod, BaselineResult, DigitalFilterMode, DspRecipe1D,
-    ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D, MinMaxPyramid, Multiplet1D,
-    MultipletConfig, NMR1_FLAG_BASELINE_APPLIED, PhaseParams, Pipeline1D, Processed1D,
-    analyze_multiplets, calibrate_integrals, format_experimental_1d, integrate_region,
-    is_phase_edited_pulprog, parse_solvent, pick_peaks_1d, solvent_entry, wrap_deg_180,
+    Apodization, AutoPhaseMethod, BaselineMethod, BaselineResult, DEFAULT_LP_ORDER,
+    DigitalFilterMode, DspRecipe1D, ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D,
+    LinearPredictionMode, MAX_LP_1D_BACKWARD_POINTS, MAX_LP_1D_FORWARD_POINTS, MAX_LP_1D_ORDER,
+    MinMaxPyramid, Multiplet1D, MultipletConfig, NMR1_FLAG_BASELINE_APPLIED, PhaseParams,
+    Pipeline1D, Processed1D, analyze_multiplets, calibrate_integrals, format_experimental_1d,
+    integrate_region, is_phase_edited_pulprog, parse_solvent, pick_peaks_1d, solvent_entry,
+    wrap_deg_180,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -123,8 +126,18 @@ pub struct SpectraLoadedDto {
     pub manual_baseline_knots_ppm: Vec<f64>,
     #[serde(default)]
     pub manual_peaks: Vec<ManualPeakDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub lp_mode: String,
+    #[serde(default)]
+    pub lp_order: usize,
+    #[serde(default)]
+    pub lp_forward_points: usize,
+    #[serde(default)]
+    pub lp_backward_points: usize,
     #[serde(default)]
     pub d1_s: Option<f64>,
     #[serde(default)]
@@ -326,6 +339,10 @@ pub enum CompoundSpectrumKind {
 pub struct CompoundSpectrumRecord {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub kind: CompoundSpectrumKind,
     pub nucleus: String,
@@ -347,6 +364,12 @@ pub struct CompoundSpectrumRecord {
     pub manual_peaks: Vec<ManualPeakDto>,
     #[serde(skip)]
     pub live_1d: Option<LoadedBrukerSession>,
+    #[serde(skip)]
+    pub raw_2d_blob: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_2d_ext: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_blob_key: Option<String>,
 }
 
 /// UI summary for one spectrum attached to a compound (`list_compound_spectra`).
@@ -355,6 +378,10 @@ pub struct CompoundSpectrumSummaryDto {
     pub id: String,
     pub compound_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// `"1d"`, `"2d"`, or `"lcms"`.
     pub dimension: String,
     pub nucleus: String,
@@ -377,7 +404,24 @@ pub struct SelectCompoundSpectrumResultDto {
     pub experiment: Option<String>,
     pub source_path: Option<String>,
     pub spectra_1d: Option<SpectraLoadedDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectra_2d: Option<crate::v05_dto::Spectrum2DSummaryDto>,
     pub message: String,
+}
+
+/// Receipt returned by [`EngineCore::save_study_with_options`] and [`EngineCore::save_single_compound`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudySaveReceiptDto {
+    pub ok: bool,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compound_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compound_label: Option<String>,
+    pub include_raw_2d: bool,
+    pub bytes_written: u64,
+    pub message: String,
+    pub elapsed_ms: f64,
 }
 
 /// Crash-recovery autosave status returned by [`EngineCore::check_autosave_recovery`] and
@@ -477,9 +521,14 @@ pub struct MultipletDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Study1DTraceDto {
     pub id: String,
+    pub spectrum_id: String,
     pub compound_id: String,
     pub compound_label: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub nucleus: String,
     pub sf_mhz: f64,
     pub solvent: String,
@@ -656,6 +705,8 @@ pub struct LoadedBrukerSession {
     /// neither untrusted archive `raw_ref` strings nor temp paths are exposed as `source_path`.
     pub from_archive: bool,
     pub name: String,
+    pub folder_name: Option<String>,
+    pub title: Option<String>,
     pub spectrum_id: String,
     pub exp: Bruker1D,
     pub recipe: DspRecipe1D,
@@ -1372,6 +1423,8 @@ pub struct StudyStateDto {
     pub compounds: Vec<CompoundSummaryDto>,
     pub properties: CompoundPropertiesDto,
     pub spectra: Option<SpectraLoadedDto>,
+    #[serde(default)]
+    pub spectra_by_compound: BTreeMap<String, Vec<CompoundSpectrumSummaryDto>>,
     pub dirty: bool,
     pub message: String,
 }
@@ -4309,6 +4362,12 @@ impl EngineCore {
                 }
             })
             .collect();
+        let mut spectra_by_compound = BTreeMap::new();
+        for s in &self.slots {
+            if let Ok(list) = self.list_compound_spectra(Some(&s.id)) {
+                spectra_by_compound.insert(s.id.clone(), list);
+            }
+        }
         StudyStateDto {
             document_name: self.document_name(),
             document_path: self
@@ -4322,9 +4381,77 @@ impl EngineCore {
                 .bruker
                 .as_ref()
                 .map(|s| build_spectra_dto(s, &self.manual_peaks, 0.0)),
+            spectra_by_compound,
             dirty: self.dirty,
             message: message.into(),
         }
+    }
+
+    /// Resets the engine to a clean, empty single-compound study (`"Compound 1"`, empty canvas,
+    /// no spectra, no assignments, `dirty = false`, `document_path = None`).
+    pub fn new_empty_study(&mut self) -> StudyStateDto {
+        let style_id = self.active_style_id.clone();
+        self.slots = vec![CompoundSlot {
+            id: "cmpd_001".to_owned(),
+            label: "Compound 1".to_owned(),
+            scene: SceneGraph::new(&style_id),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            bruker: None,
+            multiplets: Vec::new(),
+            calibration_factor: None,
+            integral_biases: BTreeMap::new(),
+            manual_peaks: Vec::new(),
+            assignments: Vec::new(),
+            cached_rdkit_props: None,
+            persisted_spectrum: None,
+            extra_spectra: Vec::new(),
+            active_extra_spectrum_id: None,
+            characterization: None,
+            salt_forms: Vec::new(),
+            spectrum_views: BTreeMap::new(),
+        }];
+        self.active_slot = 0;
+        self.scene = SceneGraph::new(&style_id);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.study_undo_stack.clear();
+        self.study_redo_stack.clear();
+        self.last_select_seq = 0;
+        self.bruker = None;
+        self.multiplets.clear();
+        self.calibration_factor = None;
+        self.integral_biases.clear();
+        self.manual_peaks.clear();
+        self.assignments.clear();
+        self.cached_rdkit_props = None;
+        self.persisted_spectrum = None;
+        self.extra_spectra.clear();
+        self.active_extra_spectrum_id = None;
+        self.document_path = None;
+        self.dirty = false;
+        self.last_autosave_at = None;
+        self.autosave_epoch = self.autosave_epoch.wrapping_add(1);
+        self.v05.clear_study_session();
+        self.invalidate_bsds_snapshot();
+        self.sync_nmr1_snapshot();
+        self.properties = CompoundPropertiesDto {
+            compound_id: "cmpd_001".to_owned(),
+            label: "Compound 1".to_owned(),
+            smiles: String::new(),
+            formula: String::new(),
+            ciaaw_mw: 0.0,
+            codata_exact_mass: 0.0,
+            esi_m_plus_h: 0.0,
+            esi_m_plus_na: 0.0,
+            esi_m_minus_h: 0.0,
+            inchi_key: String::new(),
+            cip_labels: Vec::new(),
+            active_style_id: style_id,
+            rdkit_ready: chem_rdkit_bridge::is_loaded(),
+            warnings: Vec::new(),
+        };
+        self.study_state("Created new empty study")
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -4613,10 +4740,23 @@ impl EngineCore {
         let mut out = Vec::new();
         let primary_active = active_extra_id.is_none();
         if let Some(sess) = bruker_opt {
+            let folder_name = sess
+                .folder_name
+                .clone()
+                .or_else(|| sess.public_source_path().as_deref().and_then(derive_folder_name));
+            let title = sess.title.clone().or_else(|| extract_session_title(sess));
+            let display_name = choose_informative_spectrum_label(
+                folder_name.as_deref(),
+                title.as_deref(),
+                &sess.name,
+                &sess.exp.acqus.nuc1,
+            );
             out.push(CompoundSpectrumSummaryDto {
                 id: sess.spectrum_id.clone(),
                 compound_id: cid.clone(),
-                name: sess.name.clone(),
+                name: display_name,
+                folder_name,
+                title,
                 dimension: "1d".to_owned(),
                 nucleus: sess.exp.acqus.nuc1.clone(),
                 experiment: None,
@@ -4630,10 +4770,18 @@ impl EngineCore {
                 active: primary_active,
             });
         } else if let Some(pers) = persisted_opt {
+            let display_name = choose_informative_spectrum_label(
+                pers.meta.folder_name.as_deref(),
+                pers.meta.title.as_deref(),
+                &pers.meta.id,
+                &pers.meta.nucleus,
+            );
             out.push(CompoundSpectrumSummaryDto {
                 id: pers.meta.id.clone(),
                 compound_id: cid.clone(),
-                name: pers.meta.id.clone(),
+                name: display_name,
+                folder_name: pers.meta.folder_name.clone(),
+                title: pers.meta.title.clone(),
                 dimension: "1d".to_owned(),
                 nucleus: pers.meta.nucleus.clone(),
                 experiment: None,
@@ -4767,6 +4915,7 @@ impl EngineCore {
                 experiment: None,
                 source_path: sess.public_source_path(),
                 spectra_1d: Some(dto),
+                spectra_2d: None,
                 message: format!("Selected 1D spectrum {}", sess.name),
             });
         }
@@ -4783,6 +4932,7 @@ impl EngineCore {
                 // Security (AR-V05-1 P1-1): persisted `.chemz` `raw_ref` is untrusted metadata.
                 source_path: None,
                 spectra_1d: None,
+                spectra_2d: None,
                 message: format!("Selected persisted 1D spectrum {}", pers.meta.id),
             });
         }
@@ -4803,7 +4953,40 @@ impl EngineCore {
             let name_owned = rec.name.clone();
             let exp_owned = rec.experiment.clone();
             let path_owned = rec.source_path.clone();
+            let folder_owned = rec.folder_name.clone();
+            let title_owned = rec.title.clone().or_else(|| Some(rec.name.clone()));
+            let raw_blob_owned = rec.raw_2d_blob.clone();
+            let raw_ext_owned = rec.raw_2d_ext.clone().unwrap_or_else(|| "zip".to_owned());
             self.active_extra_spectrum_id = Some(id_owned.clone());
+
+            let spectra_2d = if kind == CompoundSpectrumKind::Nmr2D {
+                if let Some(ref blob) = raw_blob_owned {
+                    let loaded = crate::v05_engine::nmr_load_2d_from_blob_impl(
+                        blob,
+                        &raw_ext_owned,
+                        folder_owned,
+                        title_owned,
+                        false,
+                        &self.v05,
+                    )?;
+                    Some(loaded)
+                } else if let Some(ref live_path) = path_owned
+                    && !live_path.trim().is_empty()
+                    && Path::new(live_path).exists()
+                {
+                    let loaded = crate::v05_engine::nmr_load_2d_spectrum_with_options_impl(
+                        live_path,
+                        false,
+                        &self.v05,
+                    )?;
+                    Some(loaded)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             return Ok(SelectCompoundSpectrumResultDto {
                 ok: true,
                 spectrum_id: id_owned,
@@ -4812,6 +4995,7 @@ impl EngineCore {
                 experiment: exp_owned,
                 source_path: path_owned,
                 spectra_1d: None,
+                spectra_2d,
                 message: format!("Selected {dim} dataset {name_owned}"),
             });
         }
@@ -4853,6 +5037,7 @@ impl EngineCore {
                 experiment: None,
                 source_path: public_path,
                 spectra_1d: Some(dto),
+                spectra_2d: None,
                 message: format!("Switched to 1D spectrum {chosen_name}"),
             });
         }
@@ -4862,6 +5047,11 @@ impl EngineCore {
             if restored_mults.is_empty() && !spec_rec.multiplets.is_empty() {
                 restored_mults = spec_rec.multiplets.clone();
             }
+            let restored_peaks = if restored_peaks.is_empty() && !spec_rec.manual_peaks.is_empty() {
+                manual_peaks_from_persisted(&spec_rec.manual_peaks)
+            } else {
+                restored_peaks
+            };
             match restore_bruker_session_from_record(&mut self.pipeline, &spec_rec) {
                 Ok(sess) => {
                     rederive_multiplet_bins_if_needed(
@@ -4884,6 +5074,7 @@ impl EngineCore {
                         experiment: None,
                         source_path: public_path,
                         spectra_1d: Some(dto),
+                        spectra_2d: None,
                         message: format!("Switched to 1D spectrum {chosen_name}"),
                     });
                 }
@@ -4901,6 +5092,7 @@ impl EngineCore {
                         experiment: None,
                         source_path: None,
                         spectra_1d: None,
+                        spectra_2d: None,
                         message: format!("Selected persisted 1D spectrum {chosen_name}"),
                     });
                 }
@@ -4913,41 +5105,74 @@ impl EngineCore {
     }
 
     fn build_study_for_save(&mut self, title: String) -> Study {
+        self.build_study_for_save_with_options(title, None, true)
+    }
+
+    fn build_study_for_save_with_options(
+        &mut self,
+        title: String,
+        only_slot_index: Option<usize>,
+        include_raw_2d: bool,
+    ) -> Study {
         let style = self.active_style();
         self.refresh_properties(chem_rdkit_bridge::is_loaded());
-        let preview_svg = if scheme_ops::fragment_is_empty(&self.scene) {
+
+        let preview_scene = match only_slot_index {
+            Some(idx) if idx != self.active_slot => self
+                .slots
+                .get(idx)
+                .map(|s| s.scene.clone())
+                .unwrap_or_else(|| self.scene.clone()),
+            _ => self.scene.clone(),
+        };
+        let preview_svg = if scheme_ops::fragment_is_empty(&preview_scene) {
             None
         } else {
-            let scene = self.scene.clone();
-            render_preview_svg(&scene, &style, self.fonts_mut()).ok()
+            render_preview_svg(&preview_scene, &style, self.fonts_mut()).ok()
         };
 
         let mut study = Study::new(title);
         study.style.active_style_id = style.id.clone();
         study.preview_svg = preview_svg;
+
         for (i, slot) in self.slots.iter().enumerate() {
-            let (scene, label, bruker_opt, multiplets, assignments, persisted_opt, extra_spectra) =
-                if i == self.active_slot {
-                    (
-                        self.scene.clone(),
-                        self.properties.label.clone(),
-                        self.bruker.as_ref(),
-                        &self.multiplets,
-                        &self.assignments,
-                        self.persisted_spectrum.as_ref(),
-                        &self.extra_spectra,
-                    )
-                } else {
-                    (
-                        slot.scene.clone(),
-                        slot.label.clone(),
-                        slot.bruker.as_ref(),
-                        &slot.multiplets,
-                        &slot.assignments,
-                        slot.persisted_spectrum.as_ref(),
-                        &slot.extra_spectra,
-                    )
-                };
+            if let Some(target_idx) = only_slot_index
+                && i != target_idx
+            {
+                continue;
+            }
+            let (
+                scene,
+                label,
+                bruker_opt,
+                multiplets,
+                manual_peaks,
+                assignments,
+                persisted_opt,
+                extra_spectra,
+            ) = if i == self.active_slot {
+                (
+                    self.scene.clone(),
+                    self.properties.label.clone(),
+                    self.bruker.as_ref(),
+                    &self.multiplets,
+                    &self.manual_peaks,
+                    &self.assignments,
+                    self.persisted_spectrum.as_ref(),
+                    &self.extra_spectra,
+                )
+            } else {
+                (
+                    slot.scene.clone(),
+                    slot.label.clone(),
+                    slot.bruker.as_ref(),
+                    &slot.multiplets,
+                    &slot.manual_peaks,
+                    &slot.assignments,
+                    slot.persisted_spectrum.as_ref(),
+                    &slot.extra_spectra,
+                )
+            };
             let mut compound = Compound::new(&slot.id, &label, scene);
             if i == self.active_slot && !self.properties.smiles.is_empty() {
                 compound.meta.smiles = Some(self.properties.smiles.clone());
@@ -4984,15 +5209,44 @@ impl EngineCore {
             compound.meta.spectrum_views = slot.spectrum_views.clone();
 
             for extra_rec in extra_spectra {
-                let rec = spectrum_record_from_compound_extra(extra_rec);
+                let mut rec = spectrum_record_from_compound_extra(extra_rec);
+                if include_raw_2d && extra_rec.kind == CompoundSpectrumKind::Nmr2D {
+                    let blob_and_ext = extra_rec
+                        .raw_2d_blob
+                        .as_ref()
+                        .map(|b| {
+                            (
+                                b.clone(),
+                                extra_rec
+                                    .raw_2d_ext
+                                    .clone()
+                                    .unwrap_or_else(|| "zip".to_owned()),
+                            )
+                        })
+                        .or_else(|| {
+                            extra_rec
+                                .source_path
+                                .as_deref()
+                                .filter(|p| !p.trim().is_empty())
+                                .and_then(|p| {
+                                    crate::v05_engine::package_2d_source_blob(Path::new(p))
+                                })
+                        });
+                    if let Some((blob, ext)) = blob_and_ext {
+                        let key = make_raw_2d_blob_key(&slot.id, &rec.meta.id, &ext);
+                        rec.meta.raw_blob_key = Some(key.clone());
+                        study.raw_2d_blobs.insert(key, blob);
+                    }
+                }
                 compound.spectra.insert(rec.meta.id.clone(), rec);
             }
             if let Some(session) = bruker_opt {
-                let record = spectrum_record_from_session(session, multiplets);
+                let record = spectrum_record_from_session(session, multiplets, manual_peaks);
                 compound.spectra.insert(record.meta.id.clone(), record);
             } else if let Some(persisted) = persisted_opt {
                 let mut rec = persisted.clone();
                 rec.multiplets = multiplets.clone();
+                rec.manual_peaks = persisted_manual_peaks_from_dtos(manual_peaks);
                 compound.spectra.insert(rec.meta.id.clone(), rec);
             }
 
@@ -5002,14 +5256,35 @@ impl EngineCore {
     }
 
     /// Atomic save of EVERY compound (including per-compound spectra, DSP recipes, multiplets,
-    /// raw Bruker files, and assignments) to a `.chem/` package or `.chemz` ZIP.
+    /// manual peaks, raw Bruker files, optional raw 2D blobs, and assignments) to a `.chem/`
+    /// package or `.chemz` ZIP.
     pub fn save_document(&mut self, path: &Path) -> Result<ActionReceipt, String> {
+        let receipt = self.save_study_with_options(path, true)?;
+        Ok(ActionReceipt {
+            ok: receipt.ok,
+            message: receipt.message,
+            elapsed_ms: receipt.elapsed_ms,
+        })
+    }
+
+    /// Saves the full study with `include_raw_2d = true`.
+    pub fn save_study(&mut self, path: &Path) -> Result<StudySaveReceiptDto, String> {
+        self.save_study_with_options(path, true)
+    }
+
+    /// Saves the full study to `path` with explicit control over whether raw 2D NMR datasets are
+    /// embedded in `spectra_2d_raw/<key>` inside the `.chemz` archive.
+    pub fn save_study_with_options(
+        &mut self,
+        path: &Path,
+        include_raw_2d: bool,
+    ) -> Result<StudySaveReceiptDto, String> {
         let started = Instant::now();
         let title = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "BondSmith Study".into());
-        let study = self.build_study_for_save(title);
+        let study = self.build_study_for_save_with_options(title, None, include_raw_2d);
 
         let is_zip = path
             .extension()
@@ -5021,6 +5296,7 @@ impl EngineCore {
         } else {
             save_chem_dir(&study, path).map_err(|e| format!("save_chem_dir failed: {e}"))?;
         }
+        let bytes_written = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         self.document_path = Some(path.to_path_buf());
         self.dirty = false;
         self.last_autosave_at = None;
@@ -5033,8 +5309,13 @@ impl EngineCore {
             };
         }
 
-        Ok(ActionReceipt {
+        Ok(StudySaveReceiptDto {
             ok: true,
+            path: path.to_string_lossy().into_owned(),
+            compound_id: None,
+            compound_label: None,
+            include_raw_2d,
+            bytes_written,
             message: format!(
                 "Saved {} ({} compound{}) to {}",
                 self.document_name(),
@@ -5042,6 +5323,49 @@ impl EngineCore {
                 if self.slots.len() == 1 { "" } else { "s" },
                 path.display()
             ),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Exports a single compound (the target `compound_id`, or the active compound when `None`)
+    /// into a standalone 1-compound `.chemz` archive at `path`, preserving its structure,
+    /// properties, 1D/2D spectra, manual peaks, multiplets, assignments, and optional raw 2D
+    /// blobs — WITHOUT overwriting `self.document_path` or modifying the multi-compound study.
+    pub fn save_single_compound(
+        &mut self,
+        path: &Path,
+        compound_id: Option<&str>,
+        include_raw_2d: bool,
+    ) -> Result<StudySaveReceiptDto, String> {
+        let started = Instant::now();
+        let target_idx = match compound_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => self.slot_index(cid)?,
+            None => self.active_slot,
+        };
+        let target_id = self.slots[target_idx].id.clone();
+        let target_label = if target_idx == self.active_slot {
+            self.properties.label.clone()
+        } else {
+            self.slots[target_idx].label.clone()
+        };
+        let title = if !target_label.trim().is_empty() {
+            target_label.clone()
+        } else {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| target_id.clone())
+        };
+        let study = self.build_study_for_save_with_options(title, Some(target_idx), include_raw_2d);
+        save_chemz(&study, path).map_err(|e| format!("save_chemz failed: {e}"))?;
+        let bytes_written = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        Ok(StudySaveReceiptDto {
+            ok: true,
+            path: path.to_string_lossy().into_owned(),
+            compound_id: Some(target_id),
+            compound_label: Some(target_label.clone()),
+            include_raw_2d,
+            bytes_written,
+            message: format!("Saved compound {} to {}", target_label, path.display()),
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -5452,6 +5776,7 @@ impl EngineCore {
                     .unwrap_or(c.meta.display_label.clone());
                 let mut slot_bruker = None;
                 let mut slot_multiplets = Vec::new();
+                let mut slot_manual_peaks = Vec::new();
                 let mut slot_persisted = None;
                 let mut slot_extra_spectra: Vec<CompoundSpectrumRecord> = Vec::new();
 
@@ -5480,6 +5805,7 @@ impl EngineCore {
                 if let Some(p_idx) = primary_idx {
                     let (_sid, mut spec) = all_specs.remove(p_idx);
                     slot_multiplets = spec.multiplets.clone();
+                    slot_manual_peaks = manual_peaks_from_persisted(&spec.manual_peaks);
                     match restore_bruker_session_from_record(&mut self.pipeline, &spec) {
                         Ok(session) => {
                             rederive_multiplet_bins_if_needed(
@@ -5498,11 +5824,20 @@ impl EngineCore {
                 }
                 for (_extra_sid, extra_spec) in all_specs {
                     let mults = extra_spec.multiplets.clone();
-                    slot_extra_spectra.push(compound_spectrum_record_from_persisted(
-                        extra_spec,
-                        mults,
-                        Vec::new(),
-                    ));
+                    let peaks = manual_peaks_from_persisted(&extra_spec.manual_peaks);
+                    let raw_blob_key = extra_spec.meta.raw_blob_key.clone();
+                    let raw_2d_blob = raw_blob_key
+                        .as_deref()
+                        .and_then(|k| study.raw_2d_blobs.get(k).cloned());
+                    let raw_2d_ext = raw_blob_key
+                        .as_deref()
+                        .and_then(infer_ext_from_blob_key);
+                    let mut rec =
+                        compound_spectrum_record_from_persisted(extra_spec, mults, peaks);
+                    rec.raw_blob_key = raw_blob_key;
+                    rec.raw_2d_blob = raw_2d_blob;
+                    rec.raw_2d_ext = raw_2d_ext;
+                    slot_extra_spectra.push(rec);
                 }
 
                 let mut all_mults = slot_multiplets.clone();
@@ -5522,7 +5857,7 @@ impl EngineCore {
                     calibration_factor: infer_calibration_scale(&slot_multiplets),
                     integral_biases: BTreeMap::new(),
                     multiplets: slot_multiplets,
-                    manual_peaks: Vec::new(),
+                    manual_peaks: slot_manual_peaks,
                     assignments: slot_assignments,
                     cached_rdkit_props: None,
                     persisted_spectrum: slot_persisted,
@@ -6450,11 +6785,14 @@ impl EngineCore {
             }
         });
 
+        let folder_name = derive_folder_name(&resolved.to_string_lossy());
         let active_sid = spectrum_id.clone();
-        let session = LoadedBrukerSession {
+        let mut session = LoadedBrukerSession {
             path: resolved,
             from_archive: false,
-            name,
+            name: folder_name.clone().unwrap_or(name),
+            folder_name,
+            title: None,
             spectrum_id,
             exp,
             recipe,
@@ -6465,6 +6803,7 @@ impl EngineCore {
             raw_files,
             temp_dir: inherited_temp_dir,
         };
+        session.title = extract_session_title(&session);
         let dto = build_spectra_dto(&session, &[], started.elapsed().as_secs_f64() * 1000.0);
         self.bruker = Some(session);
         self.sync_nmr1_snapshot();
@@ -6943,6 +7282,109 @@ impl EngineCore {
         Ok(dto)
     }
 
+    /// Configures time-domain Burg AR Linear Prediction on the active 1D NMR spectrum,
+    /// reprocesses the FID through `Pipeline1D`, records 1 NMR undo snapshot, marks dirty,
+    /// and returns the updated [`SpectraLoadedDto`].
+    pub fn set_linear_prediction(
+        &mut self,
+        mode: &str,
+        order: usize,
+        forward_points: usize,
+        backward_points: usize,
+    ) -> Result<SpectraLoadedDto, String> {
+        let started = Instant::now();
+        let parsed_mode = parse_lp_mode(mode)?;
+        let eff_order = if order == 0 {
+            DEFAULT_LP_ORDER
+        } else {
+            order.clamp(1, MAX_LP_1D_ORDER)
+        };
+        let eff_forward = match parsed_mode {
+            LinearPredictionMode::Forward | LinearPredictionMode::BackwardAndForward => {
+                forward_points.min(MAX_LP_1D_FORWARD_POINTS)
+            }
+            LinearPredictionMode::None | LinearPredictionMode::Backward => 0,
+        };
+        let eff_backward = match parsed_mode {
+            LinearPredictionMode::Backward | LinearPredictionMode::BackwardAndForward => {
+                backward_points.min(MAX_LP_1D_BACKWARD_POINTS)
+            }
+            LinearPredictionMode::None | LinearPredictionMode::Forward => 0,
+        };
+
+        if self.bruker.is_none() {
+            return Err("no Bruker 1D spectrum loaded".to_owned());
+        }
+
+        let (old_offset, old_len, mut next_recipe, mut next_knots) = {
+            let s = self.bruker.as_ref().expect("checked Some");
+            (
+                s.processed.offset_ppm,
+                s.processed.real.len(),
+                s.recipe.clone(),
+                s.manual_baseline_knots_ppm.clone(),
+            )
+        };
+        next_recipe.lp_mode = parsed_mode;
+        next_recipe.lp_order = eff_order;
+        next_recipe.lp_forward_points = eff_forward;
+        next_recipe.lp_backward_points = eff_backward;
+
+        let processed = {
+            let exp_ref = &self.bruker.as_ref().expect("checked Some").exp;
+            reprocess_session_with_knots_shifted(
+                &mut self.pipeline,
+                exp_ref,
+                &next_recipe,
+                &mut next_knots,
+                old_offset,
+                true,
+            )?
+        };
+
+        self.push_nmr_undo("Update 1D linear prediction");
+        let new_offset = processed.offset_ppm;
+        let needs_reintegrate = processed.real.len() != old_len
+            || parsed_mode != self.bruker.as_ref().expect("checked Some").recipe.lp_mode
+            || eff_forward != self.bruker.as_ref().expect("checked Some").recipe.lp_forward_points
+            || eff_backward
+                != self
+                    .bruker
+                    .as_ref()
+                    .expect("checked Some")
+                    .recipe
+                    .lp_backward_points
+            || eff_order != self.bruker.as_ref().expect("checked Some").recipe.lp_order;
+        {
+            let session = self.bruker.as_mut().expect("checked Some");
+            session.recipe = next_recipe;
+            session.manual_baseline_knots_ppm = next_knots;
+            session.processed = processed;
+        }
+        if let Some(ref s) = self.bruker {
+            sync_multiplets_after_reprocess(
+                &mut self.multiplets,
+                &s.processed,
+                old_offset,
+                needs_reintegrate,
+            );
+            let delta_ppm = new_offset - old_offset;
+            if delta_ppm.is_finite() && delta_ppm.abs() > 1e-12 {
+                for pk in &mut self.manual_peaks {
+                    pk.ppm += delta_ppm;
+                }
+            }
+        }
+        self.sync_nmr1_snapshot();
+        let dto = build_spectra_dto(
+            self.bruker.as_ref().expect("bruker session present"),
+            &self.manual_peaks,
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
+        self.mark_dirty();
+        Ok(dto)
+    }
+
     /// Interactively updates the PH1 phase pivot in ppm. When `preserve_pivot_phase` is `true`,
     /// adjusts `ph0_deg` by `+ph1_deg * (new_pivot_frac - old_pivot_frac)` so the visible phase
     /// at every point remains continuous while future PH1 drags rotate cleanly around the new pivot.
@@ -7246,6 +7688,107 @@ impl EngineCore {
             label: Some(format!("{ppm:.2}")),
             manual: true,
         });
+        self.manual_peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
+        self.mark_dirty();
+        Ok(self.list_manual_peaks())
+    }
+
+    /// Batch-picks strict local maxima on the active processed 1D spectrum whose chemical shift
+    /// lies inside `[min(ppm_high, ppm_low), max(ppm_high, ppm_low)]` and whose intensity is
+    /// `>= y_threshold`. Skips candidates within `0.002 ppm` (1H) or `0.02 ppm` (13C/heteronuclei)
+    /// of existing manual peaks or higher picked peaks in the same drag, caps at 256 new peaks
+    /// per drag, and pushes 1 atomic NMR undo snapshot.
+    pub fn pick_peaks_in_region(
+        &mut self,
+        ppm_high: f64,
+        ppm_low: f64,
+        y_threshold: f64,
+    ) -> Result<Vec<ManualPeakDto>, String> {
+        if !ppm_high.is_finite() || !ppm_low.is_finite() || !y_threshold.is_finite() {
+            return Err("peak-picking region bounds and threshold must be finite".into());
+        }
+        let session = self
+            .bruker
+            .as_ref()
+            .ok_or_else(|| "no Bruker 1D spectrum loaded".to_owned())?;
+        let p = &session.processed;
+        let n = p.real.len();
+        if n < 3 {
+            return Err("spectrum is empty".into());
+        }
+        let (lo, hi) = if ppm_low <= ppm_high {
+            (ppm_low, ppm_high)
+        } else {
+            (ppm_high, ppm_low)
+        };
+        let dedup_tol = if is_proton_nucleus(&session.exp.acqus.nuc1) {
+            0.002
+        } else {
+            0.02
+        };
+
+        let mut candidates: Vec<(f64, f64)> = Vec::new();
+        for i in 1..(n - 1) {
+            let y = p.real[i];
+            let y_prev = p.real[i - 1];
+            let y_next = p.real[i + 1];
+            if !y.is_finite() || !y_prev.is_finite() || !y_next.is_finite() {
+                continue;
+            }
+            if y < y_threshold {
+                continue;
+            }
+            if y >= y_prev && y >= y_next && (y > y_prev || y > y_next) {
+                let ppm = p.ppm_at(i as f64);
+                if ppm.is_finite() && ppm >= lo && ppm <= hi {
+                    candidates.push((ppm, y));
+                }
+            }
+        }
+
+        // Prioritize higher intensity peaks when deduplicating nearby maxima within `dedup_tol`,
+        // then sort accepted peaks in descending ppm order.
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.total_cmp(&a.0)));
+        let mut accepted: Vec<(f64, f64)> = Vec::new();
+        for (ppm, intensity) in candidates {
+            if accepted.len() >= 256 {
+                break;
+            }
+            let near_existing = self
+                .manual_peaks
+                .iter()
+                .any(|existing| (existing.ppm - ppm).abs() <= dedup_tol);
+            if near_existing {
+                continue;
+            }
+            let near_accepted = accepted
+                .iter()
+                .any(|(picked_ppm, _)| (*picked_ppm - ppm).abs() <= dedup_tol);
+            if near_accepted {
+                continue;
+            }
+            accepted.push((ppm, intensity));
+        }
+
+        if accepted.is_empty() {
+            return Ok(self.list_manual_peaks());
+        }
+
+        accepted.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.push_nmr_undo(format!(
+            "Pick {} peak{} in {hi:.2}-{lo:.2} ppm",
+            accepted.len(),
+            if accepted.len() == 1 { "" } else { "s" }
+        ));
+        for (ppm, intensity) in accepted {
+            self.manual_peaks.push(ManualPeakDto {
+                id: format!("pk_{}", Uuid::now_v7()),
+                ppm,
+                intensity,
+                label: Some(format!("{ppm:.2}")),
+                manual: true,
+            });
+        }
         self.manual_peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
         self.mark_dirty();
         Ok(self.list_manual_peaks())
@@ -8397,11 +8940,24 @@ impl EngineCore {
                 && seen_ids.insert((compound_id.clone(), sess.spectrum_id.clone()))
             {
                 let is_active = is_active_slot && active_extra_id.is_none();
+                let folder_name = sess
+                    .folder_name
+                    .clone()
+                    .or_else(|| sess.public_source_path().as_deref().and_then(derive_folder_name));
+                let title = sess.title.clone().or_else(|| extract_session_title(sess));
+                let label = choose_informative_spectrum_label(
+                    folder_name.as_deref(),
+                    title.as_deref(),
+                    &sess.name,
+                    &sess.exp.acqus.nuc1,
+                );
                 out.push(study_1d_trace_from_session(
                     &sess.spectrum_id,
                     &compound_id,
                     &compound_label,
-                    &sess.name,
+                    &label,
+                    folder_name,
+                    title,
                     sess,
                     is_active,
                     limit,
@@ -8416,16 +8972,39 @@ impl EngineCore {
                     continue;
                 };
                 if seen_ids.insert((compound_id.clone(), rec.id.clone())) {
-                    let label = if rec.name.trim().is_empty() {
+                    let folder_name = rec
+                        .folder_name
+                        .clone()
+                        .or_else(|| sess.folder_name.clone())
+                        .or_else(|| rec.source_path.as_deref().and_then(derive_folder_name))
+                        .or_else(|| {
+                            sess.public_source_path()
+                                .as_deref()
+                                .and_then(derive_folder_name)
+                        });
+                    let title = rec
+                        .title
+                        .clone()
+                        .or_else(|| sess.title.clone())
+                        .or_else(|| extract_session_title(sess));
+                    let raw_name = if rec.name.trim().is_empty() {
                         sess.name.as_str()
                     } else {
                         rec.name.as_str()
                     };
+                    let label = choose_informative_spectrum_label(
+                        folder_name.as_deref(),
+                        title.as_deref(),
+                        raw_name,
+                        &sess.exp.acqus.nuc1,
+                    );
                     out.push(study_1d_trace_from_session(
                         &rec.id,
                         &compound_id,
                         &compound_label,
-                        label,
+                        &label,
+                        folder_name,
+                        title,
                         sess,
                         false,
                         limit,
@@ -8482,7 +9061,11 @@ impl EngineCore {
         spectrum_id: &str,
         target_compound_id: &str,
     ) -> Result<StudyStateDto, String> {
-        let src_id = spectrum_id.trim();
+        let trimmed = spectrum_id.trim();
+        let (required_cid, src_id) = match trimmed.split_once("::") {
+            Some((cid, sid)) if !cid.is_empty() && !sid.is_empty() => (Some(cid), sid),
+            _ => (None, trimmed),
+        };
         let target_idx = self.slot_index(target_compound_id.trim())?;
 
         enum FoundSpectrum {
@@ -8501,6 +9084,11 @@ impl EngineCore {
 
         let mut found: Option<FoundSpectrum> = None;
         for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(req_cid) = required_cid
+                && slot.id != req_cid
+            {
+                continue;
+            }
             let (bruker_opt, persisted_opt, mults, peaks, extras) = if i == self.active_slot {
                 (
                     self.bruker.as_ref(),
@@ -10053,11 +10641,15 @@ impl EngineCore {
             spec.title.trim().to_owned()
         };
 
+        let folder_name = derive_folder_name(&source_path.to_string_lossy());
+        let title_opt = (!spec.title.trim().is_empty()).then(|| spec.title.trim().to_owned());
         let active_sid = spectrum_id.clone();
         let session = LoadedBrukerSession {
             path: source_path.to_path_buf(),
             from_archive: false,
             name: name.clone(),
+            folder_name,
+            title: title_opt,
             spectrum_id,
             exp,
             recipe,
@@ -10090,6 +10682,219 @@ impl EngineCore {
             experiments,
             cancelled: Some(false),
             message: Some(format!("Loaded {name} ({})", spec.vendor.label())),
+        })
+    }
+
+    /// Unified auto-detecting 1D & 2D NMR scanner (`EngineCore::scan_nmr_path`).
+    ///
+    /// Inspects a directory, single file (`.jdx`, `.dx`, `.jcamp`, `.jdf`, `.ft2`, `.csv`,
+    /// `.tsv`), or `.zip` archive (depth-bounded `<= 6`, entry-capped `<= 512`), returning every
+    /// deduplicated 1D and 2D experiment with its `folder_name`, `expno`, `title`, `dimension`,
+    /// `nucleus`, `experiment`, `sf_mhz`, `solvent`, `pulprog`, and `vendor`.
+    pub fn scan_nmr_path(
+        raw_path: &str,
+    ) -> Result<Vec<crate::v05_dto::DiscoveredNmrExperimentDto>, String> {
+        let path = crate::v05_dto::validate_existing_input_path(raw_path)?;
+        let mut discovered = scan_nmr_path_inner(&path)?;
+        discovered.sort_by(|a, b| {
+            let dim_rank = |d: &str| if d == "1d" { 0u8 } else { 1u8 };
+            let nuc_rank = |n: &str| {
+                if n.eq_ignore_ascii_case("1H") {
+                    0u8
+                } else if n.eq_ignore_ascii_case("13C") {
+                    1u8
+                } else {
+                    2u8
+                }
+            };
+            dim_rank(&a.dimension)
+                .cmp(&dim_rank(&b.dimension))
+                .then_with(|| nuc_rank(&a.nucleus).cmp(&nuc_rank(&b.nucleus)))
+                .then_with(|| a.folder_name.cmp(&b.folder_name))
+                .then_with(|| a.expno.cmp(&b.expno))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(discovered)
+    }
+
+    /// Scans `raw_path` for 1D and 2D NMR experiments, filters to `selected_ids` when provided,
+    /// and opens every matching 1D and 2D experiment onto the active compound while preserving
+    /// `folder_name`, `title`, and raw 2D blobs.
+    pub fn open_detected_nmr(
+        &mut self,
+        raw_path: &str,
+        selected_ids: Option<&[String]>,
+        skip_auto_pick_2d: bool,
+    ) -> Result<crate::v05_dto::OpenDetectedNmrResultDto, String> {
+        let all = Self::scan_nmr_path(raw_path)?;
+        let selected: Vec<crate::v05_dto::DiscoveredNmrExperimentDto> = match selected_ids {
+            Some(ids) => {
+                let wanted: std::collections::BTreeSet<&str> =
+                    ids.iter().map(String::as_str).collect();
+                all.into_iter()
+                    .filter(|d| wanted.contains(d.id.as_str()))
+                    .collect()
+            }
+            None => all,
+        };
+
+        if selected.is_empty() {
+            return Ok(crate::v05_dto::OpenDetectedNmrResultDto {
+                ok: false,
+                opened_1d: Vec::new(),
+                opened_2d: Vec::new(),
+                last_1d: None,
+                last_2d: None,
+                active_1d: None,
+                active_2d: None,
+                active_dimension: None,
+                errors: vec![format!("No matching NMR experiments found in `{raw_path}`")],
+                message: format!("No matching NMR experiments found in `{raw_path}`"),
+            });
+        }
+
+        let input_path = crate::v05_dto::validate_existing_input_path(raw_path)?;
+        let is_zip = input_path.is_file()
+            && input_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        let extracted_guard = if is_zip {
+            let td = crate::bruker_import::extract_zip(&input_path)?;
+            Some(TempDirGuard::new(td))
+        } else {
+            None
+        };
+
+        let mut opened_1d: Vec<SpectraLoadedDto> = Vec::new();
+        let mut opened_2d: Vec<crate::v05_dto::Spectrum2DSummaryDto> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut last_dim: Option<&'static str> = None;
+
+        for exp in &selected {
+            let target_path: PathBuf = if let (Some(guard), Some(rel)) =
+                (extracted_guard.as_ref(), exp.archive_entry.as_deref())
+            {
+                if rel.is_empty() || rel == "." {
+                    guard.path().to_path_buf()
+                } else {
+                    guard.path().join(rel)
+                }
+            } else {
+                PathBuf::from(&exp.path)
+            };
+
+            if exp.dimension == "2d" {
+                let v05 = self.v05_session();
+                match crate::v05_engine::nmr_load_2d_spectrum_with_options_impl(
+                    &target_path.to_string_lossy(),
+                    skip_auto_pick_2d,
+                    &v05,
+                ) {
+                    Ok(mut summary) => {
+                        if !exp.folder_name.trim().is_empty() {
+                            summary.folder_name = Some(exp.folder_name.clone());
+                        }
+                        if let Some(ref t) = exp.title
+                            && !t.trim().is_empty()
+                        {
+                            summary.title = Some(t.clone());
+                            summary.name = t.clone();
+                        } else if !exp.folder_name.trim().is_empty() {
+                            summary.name = exp.folder_name.clone();
+                        }
+                        if is_zip {
+                            summary.loaded_path = input_path.to_string_lossy().into_owned();
+                        }
+                        if let Ok(mut g) = v05.inner.lock()
+                            && let Some(ref mut sess) = g.active_2d
+                            && sess.dataset_id == summary.id
+                        {
+                            sess.folder_name = summary.folder_name.clone();
+                            if let Some(ref t) = summary.title {
+                                sess.title = t.clone();
+                            }
+                            if is_zip {
+                                sess.source_path = input_path.clone();
+                            }
+                        }
+                        crate::v05_engine::attach_2d_summary_to_engine(self, &summary);
+                        opened_2d.push(summary);
+                        last_dim = Some("2d");
+                    }
+                    Err(e) => {
+                        errors.push(format!("{} (2D): {e}", exp.folder_name));
+                    }
+                }
+            } else {
+                let is_bruker = exp.vendor.as_deref() == Some("bruker");
+                let res_1d = if is_bruker {
+                    self.open_bruker_1d_with_dirty(&target_path.to_string_lossy(), true)
+                } else {
+                    crate::multi_spectra_import::load_multi_vendor_1d(&target_path).and_then(
+                        |spec| {
+                            self.install_imported_spectrum_1d(&spec, &target_path, None, true)
+                                .map(|r| r.loaded)
+                        },
+                    )
+                };
+                match res_1d {
+                    Ok(mut dto) => {
+                        if let Some(ref mut sess) = self.bruker {
+                            if !exp.folder_name.trim().is_empty() {
+                                sess.folder_name = Some(exp.folder_name.clone());
+                                sess.name = exp.folder_name.clone();
+                            }
+                            if let Some(ref t) = exp.title
+                                && !t.trim().is_empty()
+                            {
+                                sess.title = Some(t.clone());
+                            }
+                            if is_zip {
+                                sess.from_archive = true;
+                            }
+                            dto = build_spectra_dto(sess, &self.manual_peaks, dto.elapsed_ms);
+                        }
+                        opened_1d.push(dto);
+                        last_dim = Some("1d");
+                    }
+                    Err(e) => {
+                        errors.push(format!("{} (1D): {e}", exp.folder_name));
+                    }
+                }
+            }
+        }
+
+        let last_1d = opened_1d.last().cloned();
+        let last_2d = opened_2d.last().cloned();
+        let ok = !opened_1d.is_empty() || !opened_2d.is_empty();
+        let message = format!(
+            "Opened {} 1D and {} 2D spectrum{}{}",
+            opened_1d.len(),
+            opened_2d.len(),
+            if opened_1d.len() + opened_2d.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            if errors.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} failed)", errors.len())
+            }
+        );
+
+        Ok(crate::v05_dto::OpenDetectedNmrResultDto {
+            ok,
+            active_1d: last_1d.clone(),
+            active_2d: last_2d.clone(),
+            active_dimension: last_dim.map(str::to_owned),
+            opened_1d,
+            opened_2d,
+            last_1d,
+            last_2d,
+            errors,
+            message,
         })
     }
 
@@ -10197,6 +11002,1034 @@ impl Default for EngineCore {
     }
 }
 
+// =============================================================================
+// Unified 1D / 2D NMR Auto-Detection Scanner (`scan_nmr_path`)
+// =============================================================================
+
+const SCAN_MAX_DEPTH: usize = 6;
+const SCAN_MAX_ENTRIES: usize = 512;
+const SCAN_MAX_TEXT_PROBE_BYTES: usize = 1024 * 1024;
+const SCAN_MAX_ZIP_ENTRIES: usize = 4_096;
+
+#[derive(Debug, Default)]
+struct AcqusMeta {
+    nuc1: String,
+    sf_mhz: f64,
+    solvent: String,
+    pulprog: String,
+    title: Option<String>,
+}
+
+fn parse_jcamp_param_value(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("##${key}=");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let val = rest.trim().trim_matches(['<', '>']).trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_acqus_text(text: &str) -> AcqusMeta {
+    let nuc1 = parse_jcamp_param_value(text, "NUC1").unwrap_or_else(|| "1H".to_owned());
+    let bf1 = parse_jcamp_param_value(text, "BF1")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let sfo1 = parse_jcamp_param_value(text, "SFO1")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let sf_mhz = bf1.or(sfo1).unwrap_or(0.0);
+    let solvent = parse_jcamp_param_value(text, "SOLVENT").unwrap_or_default();
+    let pulprog = parse_jcamp_param_value(text, "PULPROG").unwrap_or_default();
+    let title = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("##TITLE="))
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.starts_with("Parameter file,"))
+        .map(str::to_owned);
+    AcqusMeta {
+        nuc1,
+        sf_mhz,
+        solvent,
+        pulprog,
+        title,
+    }
+}
+
+fn read_bounded_utf8_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn find_child_ci_nofollow(dir: &Path, target: &str) -> Option<PathBuf> {
+    let exact = dir.join(target);
+    if let Ok(m) = std::fs::symlink_metadata(&exact)
+        && !m.file_type().is_symlink()
+    {
+        return Some(exact);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.filter_map(Result::ok) {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        {
+            let p = entry.path();
+            if let Ok(m) = std::fs::symlink_metadata(&p)
+                && !m.file_type().is_symlink()
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn has_file_ci_nofollow(dir: &Path, target: &str) -> bool {
+    find_child_ci_nofollow(dir, target)
+        .and_then(|p| std::fs::symlink_metadata(&p).ok())
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn read_bruker_dir_title(dir: &Path) -> Option<String> {
+    let pdata_candidates = [
+        dir.join("pdata").join("1").join("title"),
+        dir.join("title"),
+    ];
+    for p in pdata_candidates {
+        if let Some(txt) = read_bounded_utf8_nofollow(&p, 64 * 1024)
+            && let Some(clean) = clean_title_text(&txt)
+        {
+            return Some(clean);
+        }
+    }
+    if let Some((_, pdir)) = spectra_io::resolve_pdata_dir(dir, None)
+        && let Some(tp) = find_child_ci_nofollow(&pdir, "title")
+        && let Some(txt) = read_bounded_utf8_nofollow(&tp, 64 * 1024)
+        && let Some(clean) = clean_title_text(&txt)
+    {
+        return Some(clean);
+    }
+    None
+}
+
+fn is_bruker_2d_dir_strict(dir: &Path) -> bool {
+    if spectra_io::bruker2d::is_2d_experiment_dir(dir) {
+        return true;
+    }
+    if !has_file_ci_nofollow(dir, "acqus") {
+        return false;
+    }
+    let has_acqu2 = has_file_ci_nofollow(dir, "acqu2s") || has_file_ci_nofollow(dir, "acqu2");
+    if !has_acqu2 {
+        return false;
+    }
+    if has_file_ci_nofollow(dir, "ser") {
+        return true;
+    }
+    if let Some(pdata) = find_child_ci_nofollow(dir, "pdata")
+        && let Ok(rd) = std::fs::read_dir(&pdata)
+    {
+        for e in rd.filter_map(Result::ok) {
+            let p = e.path();
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                && (has_file_ci_nofollow(&p, "2rr") || has_file_ci_nofollow(&p, "proc2s"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_1d_experiment_label(nucleus: &str, pulprog: &str) -> String {
+    let p = pulprog.trim().to_ascii_lowercase();
+    if p.contains("dept135") || p.contains("deptq135") {
+        "DEPT-135".to_owned()
+    } else if p.contains("dept90") {
+        "DEPT-90".to_owned()
+    } else if p.contains("dept45") {
+        "DEPT-45".to_owned()
+    } else if p.contains("dept") {
+        "DEPT".to_owned()
+    } else if p.contains("apt") {
+        "APT".to_owned()
+    } else {
+        let nuc = nucleus.trim().trim_matches(['<', '>']);
+        if nuc.is_empty() {
+            "1H".to_owned()
+        } else {
+            nuc.to_owned()
+        }
+    }
+}
+
+type Procpar2dInfo = (bool, String, String, f64, String, String, Option<String>);
+
+fn parse_procpar_2d_info(text: &str) -> Option<Procpar2dInfo> {
+    let params = spectra_io::varian::parse_procpar(text).ok()?;
+    let ni = params
+        .raw
+        .get("ni")
+        .and_then(|v| v.first())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let sw1 = params
+        .raw
+        .get("sw1")
+        .and_then(|v| v.first())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let phase_has_2d = params.raw.get("phase").is_some_and(|vals| {
+        vals.len() >= 2
+            || vals
+                .first()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .is_some_and(|p| p >= 1)
+    });
+    let is_2d = ni >= 2 && ((sw1.is_finite() && sw1 > 0.0) || phase_has_2d);
+    let f2_nuc = params
+        .raw
+        .get("tn")
+        .and_then(|v| v.first())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "1H".to_owned());
+    let f1_nuc = params
+        .raw
+        .get("dn")
+        .and_then(|v| v.first())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "13C".to_owned());
+    let sf_mhz = params
+        .raw
+        .get("sfrq")
+        .and_then(|v| v.first())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let solvent = params.solvent.clone().unwrap_or_default();
+    let pulprog = params.seqfil.trim().to_owned();
+    let title = params
+        .raw
+        .get("samplename")
+        .or_else(|| params.raw.get("comment"))
+        .and_then(|v| v.first())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some((is_2d, f2_nuc, f1_nuc, sf_mhz, solvent, pulprog, title))
+}
+
+fn extract_expno_from_path(path: &Path) -> Option<String> {
+    let leaf = path.file_name()?.to_str()?.trim();
+    if !leaf.is_empty() && leaf.len() <= 5 && leaf.chars().all(|c| c.is_ascii_digit()) {
+        Some(leaf.to_owned())
+    } else {
+        None
+    }
+}
+
+fn make_discovered_bruker_dto(
+    exp_dir: &Path,
+    is_2d: bool,
+    acqus_text: &str,
+    acqu2s_text: Option<&str>,
+    pdata_title: Option<String>,
+    archive_path: Option<&Path>,
+    archive_entry: Option<String>,
+) -> crate::v05_dto::DiscoveredNmrExperimentDto {
+    let acq = parse_acqus_text(acqus_text);
+    let f2_nuc = nmr_dsp::heteronuclei::normalize_nucleus(&acq.nuc1);
+    let f2_nuc = if f2_nuc.is_empty() {
+        "1H".to_owned()
+    } else {
+        f2_nuc
+    };
+    let (dimension, nucleus, experiment) = if is_2d {
+        let f1_raw = acqu2s_text
+            .and_then(|t| parse_jcamp_param_value(t, "NUC1"))
+            .unwrap_or_else(|| "13C".to_owned());
+        let f1_nuc = nmr_dsp::heteronuclei::normalize_nucleus(&f1_raw);
+        let f1_nuc = if f1_nuc.is_empty() {
+            "13C".to_owned()
+        } else {
+            f1_nuc
+        };
+        let exp_type = spectra_io::bruker2d::classify_experiment_2d(&acq.pulprog, &f2_nuc, &f1_nuc);
+        let exp_label = crate::v05_dto::experiment_2d_type_label(exp_type).to_owned();
+        let nuc_pair = if f1_nuc.eq_ignore_ascii_case(&f2_nuc) {
+            f2_nuc.clone()
+        } else {
+            format!("{f2_nuc}-{f1_nuc}")
+        };
+        ("2d".to_owned(), nuc_pair, exp_label)
+    } else {
+        let exp_label = classify_1d_experiment_label(&f2_nuc, &acq.pulprog);
+        ("1d".to_owned(), f2_nuc.clone(), exp_label)
+    };
+
+    let (path_str, id, folder_name, expno) = if let (Some(zip_p), Some(rel)) =
+        (archive_path, archive_entry.as_deref())
+    {
+        let zip_stem = zip_p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive");
+        let combined = if rel.is_empty() || rel == "." {
+            zip_stem.to_owned()
+        } else {
+            format!("{zip_stem}/{rel}")
+        };
+        let folder = derive_folder_name(&combined).unwrap_or_else(|| zip_stem.to_owned());
+        let expno = Path::new(rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && s.len() <= 5 && s.chars().all(|c| c.is_ascii_digit()))
+            .map(str::to_owned);
+        (
+            zip_p.to_string_lossy().into_owned(),
+            format!("zip::{rel}"),
+            folder,
+            expno,
+        )
+    } else {
+        let p_str = exp_dir.to_string_lossy().into_owned();
+        let folder = derive_folder_name(&p_str).unwrap_or_else(|| {
+            exp_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Bruker")
+                .to_owned()
+        });
+        let expno = extract_expno_from_path(exp_dir);
+        (p_str.clone(), p_str, folder, expno)
+    };
+
+    let title = pdata_title.or(acq.title);
+    let label = Some(format!("{folder_name} · {experiment}"));
+    crate::v05_dto::DiscoveredNmrExperimentDto {
+        id,
+        path: path_str,
+        archive_entry,
+        folder_name,
+        expno,
+        label,
+        title,
+        dimension,
+        nucleus,
+        experiment,
+        sf_mhz: acq.sf_mhz,
+        spectrometer_mhz: acq.sf_mhz,
+        solvent: acq.solvent,
+        pulprog: (!acq.pulprog.is_empty()).then_some(acq.pulprog),
+        vendor: Some(if is_2d { "bruker_2d" } else { "bruker" }.to_owned()),
+    }
+}
+
+fn scan_nmr_zip(zip_path: &Path) -> Result<Vec<crate::v05_dto::DiscoveredNmrExperimentDto>, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("cannot open zip `{}`: {e}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("invalid zip archive `{}`: {e}", zip_path.display()))?;
+    if archive.len() > SCAN_MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "zip archive contains {} entries (limit {SCAN_MAX_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
+
+    #[derive(Default)]
+    struct ZipDirMeta {
+        acqus_idx: Option<usize>,
+        acqu2s_idx: Option<usize>,
+        ser: bool,
+        fid: bool,
+        r1: bool,
+        r2: bool,
+        procs: bool,
+        proc2s: bool,
+        title_idx: Option<usize>,
+        procpar_idx: Option<usize>,
+        acqu_par_idx: Option<usize>,
+        has_magritek_1d: bool,
+    }
+
+    let mut dirs: BTreeMap<String, ZipDirMeta> = BTreeMap::new();
+    let mut single_files: Vec<(String, String, usize)> = Vec::new();
+
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        if entry.is_dir() || entry.is_symlink() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        if rel.components().any(|c| {
+            matches!(c, std::path::Component::Normal(n) if n == "__MACOSX" || n.to_string_lossy().starts_with("._"))
+        }) {
+            continue;
+        }
+        let Some(fname) = rel.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let parent_str = rel
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let d = dirs.entry(parent_str.clone()).or_default();
+        if fname.eq_ignore_ascii_case("acqus") {
+            d.acqus_idx = Some(i);
+        } else if fname.eq_ignore_ascii_case("acqu2s") {
+            d.acqu2s_idx = Some(i);
+        } else if fname.eq_ignore_ascii_case("ser") {
+            d.ser = true;
+        } else if fname.eq_ignore_ascii_case("fid") {
+            d.fid = true;
+        } else if fname.eq_ignore_ascii_case("1r") {
+            d.r1 = true;
+        } else if fname.eq_ignore_ascii_case("2rr") {
+            d.r2 = true;
+        } else if fname.eq_ignore_ascii_case("procs") {
+            d.procs = true;
+        } else if fname.eq_ignore_ascii_case("proc2s") {
+            d.proc2s = true;
+        } else if fname.eq_ignore_ascii_case("title") {
+            d.title_idx = Some(i);
+        } else if fname.eq_ignore_ascii_case("procpar") {
+            d.procpar_idx = Some(i);
+        } else if fname.eq_ignore_ascii_case("acqu.par") {
+            d.acqu_par_idx = Some(i);
+        } else if let Some(ext) = rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+        {
+            if ext == "1d" {
+                d.has_magritek_1d = true;
+            } else if matches!(
+                ext.as_str(),
+                "jdx" | "dx" | "jcamp" | "jdf" | "ft2" | "csv" | "tsv"
+            ) {
+                single_files.push((rel.to_string_lossy().replace('\\', "/"), ext, i));
+            }
+        }
+    }
+
+    let read_zip_text = |arch: &mut zip::ZipArchive<std::fs::File>, idx: usize| -> Option<String> {
+        let entry = arch.by_index(idx).ok()?;
+        let mut buf = Vec::new();
+        entry
+            .take(SCAN_MAX_TEXT_PROBE_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > SCAN_MAX_TEXT_PROBE_BYTES {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    };
+
+    let mut out = Vec::new();
+    let mut claimed_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    // 1. Bruker 2D and 1D directories inside ZIP.
+    let dir_keys: Vec<String> = dirs.keys().cloned().collect();
+    for dir in &dir_keys {
+        if out.len() >= SCAN_MAX_ENTRIES {
+            break;
+        }
+        let Some(acqus_idx) = dirs[dir].acqus_idx else {
+            continue;
+        };
+        let pdata_prefix = if dir.is_empty() {
+            "pdata/".to_owned()
+        } else {
+            format!("{dir}/pdata/")
+        };
+        let has_pdata_2d = dirs.iter().any(|(sub, sf)| {
+            sub.starts_with(&pdata_prefix) && (sf.r2 || sf.proc2s)
+        });
+        let has_pdata_1d = dirs.iter().any(|(sub, sf)| {
+            sub.starts_with(&pdata_prefix) && sf.r1 && sf.procs
+        });
+        let is_2d = dirs[dir].acqu2s_idx.is_some() && (dirs[dir].ser || has_pdata_2d);
+        let is_1d = !is_2d && (dirs[dir].fid || has_pdata_1d);
+        if !is_2d && !is_1d {
+            continue;
+        }
+
+        let title_idx = dirs
+            .get(&format!("{pdata_prefix}1"))
+            .and_then(|m| m.title_idx)
+            .or_else(|| {
+                dirs.iter()
+                    .find(|(sub, m)| sub.starts_with(&pdata_prefix) && m.title_idx.is_some())
+                    .and_then(|(_, m)| m.title_idx)
+            })
+            .or(dirs[dir].title_idx);
+        let acqus_text = read_zip_text(&mut archive, acqus_idx).unwrap_or_default();
+        let acqu2s_text = dirs[dir]
+            .acqu2s_idx
+            .and_then(|idx| read_zip_text(&mut archive, idx));
+        let pdata_title = title_idx
+            .and_then(|idx| read_zip_text(&mut archive, idx))
+            .and_then(|t| clean_title_text(&t));
+
+        out.push(make_discovered_bruker_dto(
+            Path::new(dir),
+            is_2d,
+            &acqus_text,
+            acqu2s_text.as_deref(),
+            pdata_title,
+            Some(zip_path),
+            Some(dir.clone()),
+        ));
+        claimed_dirs.insert(dir.clone());
+    }
+
+    // 2. Varian 1D/2D & Magritek directories inside ZIP.
+    for dir in &dir_keys {
+        if out.len() >= SCAN_MAX_ENTRIES || claimed_dirs.contains(dir) {
+            continue;
+        }
+        if let Some(procpar_idx) = dirs[dir].procpar_idx
+            && dirs[dir].fid
+        {
+            let procpar_text = read_zip_text(&mut archive, procpar_idx).unwrap_or_default();
+            let (is_2d, f2_nuc, f1_nuc, sf_mhz, solvent, pulprog, title) =
+                parse_procpar_2d_info(&procpar_text).unwrap_or((
+                    false,
+                    "1H".to_owned(),
+                    "13C".to_owned(),
+                    0.0,
+                    String::new(),
+                    String::new(),
+                    None,
+                ));
+            let zip_stem = zip_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive");
+            let combined = if dir.is_empty() {
+                zip_stem.to_owned()
+            } else {
+                format!("{zip_stem}/{dir}")
+            };
+            let folder_name = derive_folder_name(&combined).unwrap_or_else(|| zip_stem.to_owned());
+            let (dimension, nucleus, experiment, vendor) = if is_2d {
+                let exp_type = spectra_io::bruker2d::classify_experiment_2d(&pulprog, &f2_nuc, &f1_nuc);
+                let exp_label = crate::v05_dto::experiment_2d_type_label(exp_type).to_owned();
+                let pair = if f1_nuc.eq_ignore_ascii_case(&f2_nuc) {
+                    f2_nuc.clone()
+                } else {
+                    format!("{f2_nuc}-{f1_nuc}")
+                };
+                ("2d".to_owned(), pair, exp_label, "varian_2d".to_owned())
+            } else {
+                let exp_label = classify_1d_experiment_label(&f2_nuc, &pulprog);
+                ("1d".to_owned(), f2_nuc, exp_label, "varian".to_owned())
+            };
+            out.push(crate::v05_dto::DiscoveredNmrExperimentDto {
+                id: format!("zip::{dir}"),
+                path: zip_path.to_string_lossy().into_owned(),
+                archive_entry: Some(dir.clone()),
+                folder_name: folder_name.clone(),
+                expno: None,
+                label: Some(format!("{folder_name} · {experiment}")),
+                title,
+                dimension,
+                nucleus,
+                experiment,
+                sf_mhz,
+                spectrometer_mhz: sf_mhz,
+                solvent,
+                pulprog: (!pulprog.is_empty()).then_some(pulprog),
+                vendor: Some(vendor),
+            });
+            claimed_dirs.insert(dir.clone());
+            continue;
+        }
+        if dirs[dir].acqu_par_idx.is_some() && dirs[dir].has_magritek_1d {
+            let zip_stem = zip_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive");
+            let combined = if dir.is_empty() {
+                zip_stem.to_owned()
+            } else {
+                format!("{zip_stem}/{dir}")
+            };
+            let folder_name = derive_folder_name(&combined).unwrap_or_else(|| zip_stem.to_owned());
+            out.push(crate::v05_dto::DiscoveredNmrExperimentDto {
+                id: format!("zip::{dir}"),
+                path: zip_path.to_string_lossy().into_owned(),
+                archive_entry: Some(dir.clone()),
+                folder_name: folder_name.clone(),
+                expno: None,
+                label: Some(format!("{folder_name} · 1H")),
+                title: None,
+                dimension: "1d".to_owned(),
+                nucleus: "1H".to_owned(),
+                experiment: "1H".to_owned(),
+                sf_mhz: 0.0,
+                spectrometer_mhz: 0.0,
+                solvent: String::new(),
+                pulprog: None,
+                vendor: Some("magritek".to_owned()),
+            });
+            claimed_dirs.insert(dir.clone());
+        }
+    }
+
+    // 3. Standalone single-file NMR formats inside ZIP.
+    for (rel, ext, _idx) in single_files {
+        if out.len() >= SCAN_MAX_ENTRIES {
+            break;
+        }
+        let parent = Path::new(&rel)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if claimed_dirs.contains(&parent) {
+            continue;
+        }
+        let folder_name = derive_folder_name(&rel).unwrap_or_else(|| rel.clone());
+        let (dimension, nucleus, experiment, vendor) = match ext.as_str() {
+            "ft2" => ("2d", "1H-13C", "2D", "nmrpipe_2d"),
+            "jdf" => ("1d", "1H", "1H", "jeol_jdf"),
+            "csv" | "tsv" => ("1d", "1H", "1H", "csv_tsv"),
+            _ => ("1d", "1H", "1H", "jcamp_dx"),
+        };
+        out.push(crate::v05_dto::DiscoveredNmrExperimentDto {
+            id: format!("zip::{rel}"),
+            path: zip_path.to_string_lossy().into_owned(),
+            archive_entry: Some(rel),
+            folder_name: folder_name.clone(),
+            expno: None,
+            label: Some(format!("{folder_name} · {experiment}")),
+            title: None,
+            dimension: dimension.to_owned(),
+            nucleus: nucleus.to_owned(),
+            experiment: experiment.to_owned(),
+            sf_mhz: 0.0,
+            spectrometer_mhz: 0.0,
+            solvent: String::new(),
+            pulprog: None,
+            vendor: Some(vendor.to_owned()),
+        });
+    }
+
+    Ok(out)
+}
+
+fn inspect_single_nmr_file(
+    path: &Path,
+) -> Option<crate::v05_dto::DiscoveredNmrExperimentDto> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let p_str = path.to_string_lossy().into_owned();
+    let folder_name = derive_folder_name(&p_str).unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("spectrum")
+            .to_owned()
+    });
+    match ext.as_str() {
+        "ft2" => Some(crate::v05_dto::DiscoveredNmrExperimentDto {
+            id: p_str.clone(),
+            path: p_str,
+            archive_entry: None,
+            folder_name: folder_name.clone(),
+            expno: None,
+            label: Some(format!("{folder_name} · 2D")),
+            title: None,
+            dimension: "2d".to_owned(),
+            nucleus: "1H-13C".to_owned(),
+            experiment: "2D".to_owned(),
+            sf_mhz: 0.0,
+            spectrometer_mhz: 0.0,
+            solvent: String::new(),
+            pulprog: None,
+            vendor: Some("nmrpipe_2d".to_owned()),
+        }),
+        "jdx" | "dx" | "jcamp" => {
+            let text = read_bounded_utf8_nofollow(path, 64 * 1024).unwrap_or_default();
+            let title = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("##TITLE="))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let nucleus = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("##.OBSERVE NUCLEUS="))
+                .map(|s| s.trim().trim_start_matches('^').to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "1H".to_owned());
+            let sf_mhz = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("##.OBSERVE FREQUENCY="))
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            let solvent = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("##.SOLVENT NAME="))
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            Some(crate::v05_dto::DiscoveredNmrExperimentDto {
+                id: p_str.clone(),
+                path: p_str,
+                archive_entry: None,
+                folder_name: folder_name.clone(),
+                expno: None,
+                label: Some(format!("{folder_name} · {nucleus}")),
+                title,
+                dimension: "1d".to_owned(),
+                nucleus: nucleus.clone(),
+                experiment: nucleus,
+                sf_mhz,
+                spectrometer_mhz: sf_mhz,
+                solvent,
+                pulprog: None,
+                vendor: Some("jcamp_dx".to_owned()),
+            })
+        }
+        "jdf" => Some(crate::v05_dto::DiscoveredNmrExperimentDto {
+            id: p_str.clone(),
+            path: p_str,
+            archive_entry: None,
+            folder_name: folder_name.clone(),
+            expno: None,
+            label: Some(format!("{folder_name} · 1H")),
+            title: None,
+            dimension: "1d".to_owned(),
+            nucleus: "1H".to_owned(),
+            experiment: "1H".to_owned(),
+            sf_mhz: 0.0,
+            spectrometer_mhz: 0.0,
+            solvent: String::new(),
+            pulprog: None,
+            vendor: Some("jeol_jdf".to_owned()),
+        }),
+        "csv" | "tsv" => Some(crate::v05_dto::DiscoveredNmrExperimentDto {
+            id: p_str.clone(),
+            path: p_str,
+            archive_entry: None,
+            folder_name: folder_name.clone(),
+            expno: None,
+            label: Some(format!("{folder_name} · 1H")),
+            title: None,
+            dimension: "1d".to_owned(),
+            nucleus: "1H".to_owned(),
+            experiment: "1H".to_owned(),
+            sf_mhz: 0.0,
+            spectrometer_mhz: 0.0,
+            solvent: String::new(),
+            pulprog: None,
+            vendor: Some("csv_tsv".to_owned()),
+        }),
+        _ => None,
+    }
+}
+
+fn inspect_bruker_dir_dto(
+    dir: &Path,
+    is_2d: bool,
+) -> crate::v05_dto::DiscoveredNmrExperimentDto {
+    let acqus_text = find_child_ci_nofollow(dir, "acqus")
+        .and_then(|p| read_bounded_utf8_nofollow(&p, SCAN_MAX_TEXT_PROBE_BYTES))
+        .unwrap_or_default();
+    let acqu2s_text = if is_2d {
+        find_child_ci_nofollow(dir, "acqu2s")
+            .and_then(|p| read_bounded_utf8_nofollow(&p, SCAN_MAX_TEXT_PROBE_BYTES))
+    } else {
+        None
+    };
+    let pdata_title = read_bruker_dir_title(dir);
+    make_discovered_bruker_dto(
+        dir,
+        is_2d,
+        &acqus_text,
+        acqu2s_text.as_deref(),
+        pdata_title,
+        None,
+        None,
+    )
+}
+
+fn inspect_varian_dir_dto(
+    dir: &Path,
+) -> Option<crate::v05_dto::DiscoveredNmrExperimentDto> {
+    if !has_file_ci_nofollow(dir, "fid") {
+        return None;
+    }
+    let procpar_path = find_child_ci_nofollow(dir, "procpar")?;
+    let procpar_text = read_bounded_utf8_nofollow(&procpar_path, SCAN_MAX_TEXT_PROBE_BYTES)?;
+    let (is_2d, f2_nuc, f1_nuc, sf_mhz, solvent, pulprog, title) =
+        parse_procpar_2d_info(&procpar_text)?;
+    let p_str = dir.to_string_lossy().into_owned();
+    let folder_name = derive_folder_name(&p_str).unwrap_or_else(|| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Varian")
+            .to_owned()
+    });
+    let (dimension, nucleus, experiment, vendor) = if is_2d {
+        let exp_type = spectra_io::bruker2d::classify_experiment_2d(&pulprog, &f2_nuc, &f1_nuc);
+        let exp_label = crate::v05_dto::experiment_2d_type_label(exp_type).to_owned();
+        let pair = if f1_nuc.eq_ignore_ascii_case(&f2_nuc) {
+            f2_nuc.clone()
+        } else {
+            format!("{f2_nuc}-{f1_nuc}")
+        };
+        ("2d".to_owned(), pair, exp_label, "varian_2d".to_owned())
+    } else {
+        let exp_label = classify_1d_experiment_label(&f2_nuc, &pulprog);
+        ("1d".to_owned(), f2_nuc, exp_label, "varian".to_owned())
+    };
+    Some(crate::v05_dto::DiscoveredNmrExperimentDto {
+        id: p_str.clone(),
+        path: p_str,
+        archive_entry: None,
+        folder_name: folder_name.clone(),
+        expno: extract_expno_from_path(dir),
+        label: Some(format!("{folder_name} · {experiment}")),
+        title,
+        dimension,
+        nucleus,
+        experiment,
+        sf_mhz,
+        spectrometer_mhz: sf_mhz,
+        solvent,
+        pulprog: (!pulprog.is_empty()).then_some(pulprog),
+        vendor: Some(vendor),
+    })
+}
+
+fn is_magritek_dir_nofollow(dir: &Path) -> bool {
+    if !has_file_ci_nofollow(dir, "acqu.par") {
+        return false;
+    }
+    if has_file_ci_nofollow(dir, "data.1d")
+        || has_file_ci_nofollow(dir, "fid.1d")
+        || has_file_ci_nofollow(dir, "spectrum.1d")
+        || has_file_ci_nofollow(dir, "spectrum_processed.1d")
+    {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.filter_map(Result::ok).any(|e| {
+        let p = e.path();
+        std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("1d"))
+    })
+}
+
+fn scan_nmr_dir_recursive(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    seen_keys: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<crate::v05_dto::DiscoveredNmrExperimentDto>,
+) {
+    if depth > SCAN_MAX_DEPTH || *visited >= SCAN_MAX_ENTRIES || out.len() >= SCAN_MAX_ENTRIES {
+        return;
+    }
+    if depth > 0
+        && std::fs::symlink_metadata(dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+    {
+        return;
+    }
+    *visited += 1;
+
+    let dedup_key = std::fs::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+
+    if is_bruker_2d_dir_strict(dir) {
+        if seen_keys.insert(dedup_key) {
+            out.push(inspect_bruker_dir_dto(dir, true));
+        }
+        return;
+    }
+    if let Some(varian_dto) = inspect_varian_dir_dto(dir) {
+        if seen_keys.insert(dedup_key) {
+            out.push(varian_dto);
+        }
+        return;
+    }
+    if is_magritek_dir_nofollow(dir) {
+        if seen_keys.insert(dedup_key) {
+            let p_str = dir.to_string_lossy().into_owned();
+            let folder_name = derive_folder_name(&p_str).unwrap_or_else(|| "Magritek".to_owned());
+            out.push(crate::v05_dto::DiscoveredNmrExperimentDto {
+                id: p_str.clone(),
+                path: p_str,
+                archive_entry: None,
+                folder_name: folder_name.clone(),
+                expno: None,
+                label: Some(format!("{folder_name} · 1H")),
+                title: None,
+                dimension: "1d".to_owned(),
+                nucleus: "1H".to_owned(),
+                experiment: "1H".to_owned(),
+                sf_mhz: 0.0,
+                spectrometer_mhz: 0.0,
+                solvent: String::new(),
+                pulprog: None,
+                vendor: Some("magritek".to_owned()),
+            });
+        }
+        return;
+    }
+    if crate::bruker_import::is_experiment_dir(dir) {
+        if seen_keys.insert(dedup_key) {
+            out.push(inspect_bruker_dir_dto(dir, false));
+        }
+        return;
+    }
+
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    let mut files = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name == "__MACOSX" {
+            continue;
+        }
+        if meta.is_dir() {
+            if !name.eq_ignore_ascii_case("pdata") {
+                subdirs.push(p);
+            }
+        } else if meta.is_file() {
+            files.push(p);
+        }
+    }
+    files.sort();
+    for f in files {
+        if out.len() >= SCAN_MAX_ENTRIES {
+            break;
+        }
+        if let Some(dto) = inspect_single_nmr_file(&f) {
+            let fkey = std::fs::canonicalize(&f)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .into_owned();
+            if seen_keys.insert(fkey) {
+                out.push(dto);
+            }
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        scan_nmr_dir_recursive(&sub, depth + 1, visited, seen_keys, out);
+    }
+}
+
+fn scan_nmr_path_inner(
+    path: &Path,
+) -> Result<Vec<crate::v05_dto::DiscoveredNmrExperimentDto>, String> {
+    if path.is_file() {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            return scan_nmr_zip(path);
+        }
+        // Check if file is inside a Bruker/Varian/Magritek experiment folder (e.g. `fid`, `ser`,
+        // `acqus`, `pdata/1/1r`, `pdata/1/2rr`, `procpar`).
+        if let Some(parent) = path.parent() {
+            let mut cur = Some(parent);
+            for _ in 0..=3 {
+                let Some(d) = cur else { break };
+                if is_bruker_2d_dir_strict(d) {
+                    return Ok(vec![inspect_bruker_dir_dto(d, true)]);
+                }
+                if let Some(v) = inspect_varian_dir_dto(d) {
+                    return Ok(vec![v]);
+                }
+                if crate::bruker_import::is_experiment_dir(d) {
+                    return Ok(vec![inspect_bruker_dir_dto(d, false)]);
+                }
+                cur = d.parent();
+            }
+        }
+        if let Some(dto) = inspect_single_nmr_file(path) {
+            return Ok(vec![dto]);
+        }
+        return Err(format!(
+            "No recognized 1D or 2D NMR dataset found at `{}`",
+            path.display()
+        ));
+    }
+
+    if path.is_dir() {
+        // If user selected `pdata` or `pdata/1` directly, climb up to the enclosing experiment dir.
+        let mut cur = Some(path);
+        for level in 0..=2 {
+            let Some(d) = cur else { break };
+            if level > 0 && is_bruker_2d_dir_strict(d) {
+                return Ok(vec![inspect_bruker_dir_dto(d, true)]);
+            }
+            if level > 0 && crate::bruker_import::is_experiment_dir(d) {
+                return Ok(vec![inspect_bruker_dir_dto(d, false)]);
+            }
+            cur = d.parent();
+        }
+        let mut visited = 0usize;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        scan_nmr_dir_recursive(path, 0, &mut visited, &mut seen, &mut out);
+        return Ok(out);
+    }
+
+    Err(format!("Path `{}` is neither a file nor a directory", path.display()))
+}
+
 fn resolve_bruker_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     let candidate = PathBuf::from(trimmed);
@@ -10267,7 +12100,14 @@ fn build_spectra_dto(
     let mut sorted_manual_peaks = manual_peaks.to_vec();
     sorted_manual_peaks.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
 
-    let title = extract_session_title(session);
+    let folder_name = session
+        .folder_name
+        .clone()
+        .or_else(|| session.public_source_path().as_deref().and_then(derive_folder_name));
+    let title = session
+        .title
+        .clone()
+        .or_else(|| extract_session_title(session));
     let d1_s = session
         .exp
         .acq_params
@@ -10314,7 +12154,12 @@ fn build_spectra_dto(
         window_ssb,
         manual_baseline_knots_ppm: session.manual_baseline_knots_ppm.clone(),
         manual_peaks: sorted_manual_peaks,
+        folder_name,
         title,
+        lp_mode: lp_mode_to_str(session.recipe.lp_mode).to_owned(),
+        lp_order: session.recipe.lp_order,
+        lp_forward_points: session.recipe.lp_forward_points,
+        lp_backward_points: session.recipe.lp_backward_points,
         d1_s,
         aq_s,
         ns,
@@ -10506,11 +12351,14 @@ fn parse_ns_from_acqus_raw(raw: &spectra_io::jcamp::ParamSet) -> Option<u32> {
         .map(|v| v.round() as u32)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn study_1d_trace_from_session(
-    id: &str,
+    spectrum_id: &str,
     compound_id: &str,
     compound_label: &str,
     label: &str,
+    folder_name: Option<String>,
+    title: Option<String>,
     session: &LoadedBrukerSession,
     is_active: bool,
     max_points: usize,
@@ -10579,10 +12427,13 @@ fn study_1d_trace_from_session(
         }
     };
     Study1DTraceDto {
-        id: id.to_owned(),
+        id: format!("{compound_id}::{spectrum_id}"),
+        spectrum_id: spectrum_id.to_owned(),
         compound_id: compound_id.to_owned(),
         compound_label: compound_label.to_owned(),
         label: label.to_owned(),
+        folder_name,
+        title,
         nucleus,
         sf_mhz: p.sf_mhz,
         solvent: session.exp.acqus.solvent.clone(),
@@ -11142,17 +12993,304 @@ fn safe_display_name_from_raw_ref(raw_ref: Option<&str>, fallback: &str) -> Stri
         .to_owned()
 }
 
+/// Derives a clean, human-readable acquisition folder name from a filesystem path or archive name
+/// (stripping trailing `/pdata/<procno>`, Bruker/Varian internal file names, and `.zip` / spectral
+/// file extensions so `.../7330/pdata/1` -> `"7330"`, `.../7330/1/pdata/1` -> `"7330/1"`, and
+/// `7330.zip` -> `"7330"`).
+#[must_use]
+pub fn derive_folder_name(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut segs: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+
+    // Strip internal Bruker/Varian/Magritek leaf file names.
+    const INTERNAL_FILES: &[&str] = &[
+        "fid",
+        "ser",
+        "acqus",
+        "acqu2s",
+        "acqu",
+        "acqu2",
+        "procs",
+        "proc2s",
+        "proc",
+        "proc2",
+        "1r",
+        "1i",
+        "2rr",
+        "2ri",
+        "2ir",
+        "2ii",
+        "title",
+        "procpar",
+        "acqu.par",
+        "data.1d",
+        "fid.1d",
+        "spectrum.1d",
+        "spectrum_processed.1d",
+        "nuslist",
+    ];
+    while let Some(&last) = segs.last() {
+        if INTERNAL_FILES.iter().any(|f| last.eq_ignore_ascii_case(f)) {
+            segs.pop();
+        } else {
+            break;
+        }
+    }
+
+    // Strip trailing `pdata/<procno>` or `pdata`.
+    if segs.len() >= 2
+        && segs[segs.len() - 2].eq_ignore_ascii_case("pdata")
+        && segs[segs.len() - 1].chars().all(|c| c.is_ascii_digit())
+    {
+        segs.truncate(segs.len() - 2);
+    }
+    while segs
+        .last()
+        .is_some_and(|s| s.eq_ignore_ascii_case("pdata"))
+    {
+        segs.pop();
+    }
+
+    let raw_leaf = *segs.last()?;
+    if raw_leaf.starts_with("bondsmith-chemz-") || raw_leaf.starts_with("bondsmith-bruker-") {
+        return None;
+    }
+
+    let strip_known_ext = |s: &str| -> String {
+        for ext in [
+            ".zip", ".jdx", ".dx", ".jcamp", ".jdf", ".ft2", ".csv", ".tsv", ".fid", ".mzml",
+            ".dat",
+        ] {
+            if s.len() > ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+                return s[..s.len() - ext.len()].to_owned();
+            }
+        }
+        s.to_owned()
+    };
+
+    let leaf = strip_known_ext(raw_leaf);
+    let leaf_trimmed = leaf.trim();
+    if leaf_trimmed.is_empty() {
+        return None;
+    }
+
+    // If leaf is a short Bruker numeric expno (`1`, `10`, `101`, etc., <= 3 digits) and has a
+    // meaningful parent sample folder (not temp/root/system), include `parent/expno` (e.g. `7330/1`).
+    if leaf_trimmed.len() <= 3
+        && leaf_trimmed.chars().all(|c| c.is_ascii_digit())
+        && segs.len() >= 2
+    {
+        let parent_raw = segs[segs.len() - 2];
+        let parent_clean = strip_known_ext(parent_raw);
+        let p_low = parent_clean.to_ascii_lowercase();
+        let is_generic_dir = parent_clean.is_empty()
+            || matches!(
+                p_low.as_str(),
+                "tmp" | "temp" | "var" | "private" | "uploads" | "users" | "home" | "scratch"
+                    | "data" | "nmr" | "spectra" | "samples"
+            )
+            || p_low.starts_with("bondsmith-")
+            || parent_clean.ends_with(':');
+        if !is_generic_dir {
+            return Some(format!("{parent_clean}/{leaf_trimmed}"));
+        }
+    }
+
+    Some(leaf_trimmed.to_owned())
+}
+
+fn is_bare_nucleus_label(s: &str) -> bool {
+    let t = s.trim().trim_matches(['<', '>']);
+    matches!(
+        t.to_ascii_uppercase().as_str(),
+        "1H" | "H1" | "13C" | "C13" | "19F" | "F19" | "31P" | "P31" | "15N" | "N15" | "11B"
+            | "29SI" | "1D" | "2D"
+    )
+}
+
+fn is_generic_spectrum_name(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || is_bare_nucleus_label(t)
+        || t.eq_ignore_ascii_case("bruker 1d")
+        || t.eq_ignore_ascii_case("imported 1d")
+        || t.starts_with("spec_")
+}
+
+fn choose_informative_spectrum_label(
+    folder_name: Option<&str>,
+    title: Option<&str>,
+    name: &str,
+    nucleus: &str,
+) -> String {
+    let n = name.trim();
+    if !is_generic_spectrum_name(n) {
+        return n.to_owned();
+    }
+    if let Some(f) = folder_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_bare_nucleus_label(s))
+    {
+        return f.to_owned();
+    }
+    if let Some(t) = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_generic_spectrum_name(s))
+    {
+        return t.to_owned();
+    }
+    if let Some(f) = folder_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return f.to_owned();
+    }
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_owned();
+    }
+    if !n.is_empty() {
+        return n.to_owned();
+    }
+    let nuc = nucleus.trim().trim_matches(['<', '>']);
+    if nuc.is_empty() {
+        "1H".to_owned()
+    } else {
+        nuc.to_owned()
+    }
+}
+
+fn persisted_manual_peaks_from_dtos(peaks: &[ManualPeakDto]) -> Vec<PersistedManualPeak> {
+    peaks
+        .iter()
+        .filter(|p| p.ppm.is_finite() && p.intensity.is_finite())
+        .map(|p| PersistedManualPeak {
+            id: p.id.clone(),
+            ppm: p.ppm,
+            intensity: p.intensity,
+            label: p.label.clone(),
+        })
+        .collect()
+}
+
+fn manual_peaks_from_persisted(peaks: &[PersistedManualPeak]) -> Vec<ManualPeakDto> {
+    let mut out: Vec<ManualPeakDto> = peaks
+        .iter()
+        .filter(|p| p.ppm.is_finite())
+        .map(|p| ManualPeakDto {
+            id: p.id.clone(),
+            ppm: p.ppm,
+            intensity: if p.intensity.is_finite() {
+                p.intensity
+            } else {
+                0.0
+            },
+            label: p.label.clone(),
+            manual: true,
+        })
+        .collect();
+    out.sort_by(|a, b| b.ppm.total_cmp(&a.ppm));
+    out
+}
+
+fn lp_mode_to_str(mode: LinearPredictionMode) -> &'static str {
+    match mode {
+        LinearPredictionMode::None => "none",
+        LinearPredictionMode::Forward => "forward",
+        LinearPredictionMode::Backward => "backward",
+        LinearPredictionMode::BackwardAndForward => "both",
+    }
+}
+
+fn parse_lp_mode(raw: &str) -> Result<LinearPredictionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "none" | "off" | "disabled" => Ok(LinearPredictionMode::None),
+        "forward" | "fwd" => Ok(LinearPredictionMode::Forward),
+        "backward" | "bwd" => Ok(LinearPredictionMode::Backward),
+        "both" | "backward_and_forward" | "forward_and_backward" => {
+            Ok(LinearPredictionMode::BackwardAndForward)
+        }
+        other => Err(format!(
+            "unsupported linear prediction mode `{other}` (expected none, forward, backward, or both)"
+        )),
+    }
+}
+
+fn make_raw_2d_blob_key(compound_id: &str, spectrum_id: &str, ext: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let cid = clean(compound_id);
+    let sid = clean(spectrum_id);
+    let clean_ext: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let eff_ext = if clean_ext.is_empty() {
+        "zip"
+    } else {
+        clean_ext.as_str()
+    };
+    let mut key = format!("{cid}__{sid}__{eff_ext}");
+    if key.len() > 128 {
+        key.truncate(128);
+    }
+    key
+}
+
+fn infer_ext_from_blob_key(key: &str) -> Option<String> {
+    key.rsplit("__")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(str::to_ascii_lowercase)
+}
+
 fn compound_spectrum_record_from_session(
     session: LoadedBrukerSession,
     multiplets: Vec<MultipletRecord>,
     manual_peaks: Vec<ManualPeakDto>,
 ) -> CompoundSpectrumRecord {
-    let persisted = spectrum_record_from_session(&session, &multiplets);
+    let persisted = spectrum_record_from_session(&session, &multiplets, &manual_peaks);
     let acq = &session.exp.acqus;
     let public_source_path = session.public_source_path();
+    let folder_name = session
+        .folder_name
+        .clone()
+        .or_else(|| public_source_path.as_deref().and_then(derive_folder_name));
+    let title = session
+        .title
+        .clone()
+        .or_else(|| extract_session_title(&session));
+    let display_name = choose_informative_spectrum_label(
+        folder_name.as_deref(),
+        title.as_deref(),
+        &session.name,
+        &acq.nuc1,
+    );
     CompoundSpectrumRecord {
         id: session.spectrum_id.clone(),
-        name: session.name.clone(),
+        name: display_name,
+        folder_name,
+        title,
         kind: CompoundSpectrumKind::Nmr1D,
         nucleus: acq.nuc1.clone(),
         experiment: None,
@@ -11165,6 +13303,9 @@ fn compound_spectrum_record_from_session(
         multiplets,
         manual_peaks,
         live_1d: Some(session),
+        raw_2d_blob: None,
+        raw_2d_ext: None,
+        raw_blob_key: None,
     }
 }
 
@@ -11174,7 +13315,16 @@ fn compound_spectrum_record_from_persisted(
     manual_peaks: Vec<ManualPeakDto>,
 ) -> CompoundSpectrumRecord {
     let kind = infer_spectrum_kind_from_meta(&spec.meta);
-    let name = safe_display_name_from_raw_ref(spec.meta.raw_ref.as_deref(), &spec.meta.id);
+    let folder_name = spec.meta.folder_name.clone();
+    let title = spec.meta.title.clone();
+    let raw_blob_key = spec.meta.raw_blob_key.clone();
+    let fallback_name = safe_display_name_from_raw_ref(spec.meta.raw_ref.as_deref(), &spec.meta.id);
+    let name = choose_informative_spectrum_label(
+        folder_name.as_deref(),
+        title.as_deref(),
+        &fallback_name,
+        &spec.meta.nucleus,
+    );
     // Clear untrusted archive `raw_ref` immediately after deriving the display basename so it
     // can never be re-persisted on save/autosave or treated as a live filesystem path.
     spec.meta.raw_ref = None;
@@ -11204,6 +13354,8 @@ fn compound_spectrum_record_from_persisted(
     CompoundSpectrumRecord {
         id: spec.meta.id.clone(),
         name,
+        folder_name,
+        title,
         kind,
         nucleus: spec.meta.nucleus.clone(),
         experiment,
@@ -11219,17 +13371,32 @@ fn compound_spectrum_record_from_persisted(
         multiplets,
         manual_peaks,
         live_1d: None,
+        raw_2d_blob: None,
+        raw_2d_ext: raw_blob_key.as_deref().and_then(infer_ext_from_blob_key),
+        raw_blob_key,
     }
 }
 
 fn spectrum_record_from_compound_extra(rec: &CompoundSpectrumRecord) -> SpectrumRecord {
     if let Some(ref sess) = rec.live_1d {
-        return spectrum_record_from_session(sess, &rec.multiplets);
+        return spectrum_record_from_session(sess, &rec.multiplets, &rec.manual_peaks);
     }
     if let Some(ref pers) = rec.persisted {
         let mut cloned = pers.clone();
         if !rec.multiplets.is_empty() {
             cloned.multiplets = rec.multiplets.clone();
+        }
+        if !rec.manual_peaks.is_empty() {
+            cloned.manual_peaks = persisted_manual_peaks_from_dtos(&rec.manual_peaks);
+        }
+        if cloned.meta.folder_name.is_none() {
+            cloned.meta.folder_name = rec.folder_name.clone();
+        }
+        if cloned.meta.title.is_none() {
+            cloned.meta.title = rec.title.clone();
+        }
+        if cloned.meta.raw_blob_key.is_none() {
+            cloned.meta.raw_blob_key = rec.raw_blob_key.clone();
         }
         return cloned;
     }
@@ -11243,9 +13410,13 @@ fn spectrum_record_from_compound_extra(rec: &CompoundSpectrumRecord) -> Spectrum
             vendor: rec.vendor.clone(),
             raw_ref: rec.source_path.clone(),
             raw_sha256: String::new(),
+            folder_name: rec.folder_name.clone(),
+            title: rec.title.clone().or_else(|| (!rec.name.trim().is_empty()).then(|| rec.name.clone())),
+            raw_blob_key: rec.raw_blob_key.clone(),
         },
         recipe: DspRecipe::default(),
         multiplets: rec.multiplets.clone(),
+        manual_peaks: persisted_manual_peaks_from_dtos(&rec.manual_peaks),
         raw_files: BTreeMap::new(),
     }
 }
@@ -11260,10 +13431,23 @@ fn spectrum_summary_from_record(
         CompoundSpectrumKind::Nmr2D => "2d",
         CompoundSpectrumKind::LcMs => "lcms",
     };
+    let folder_name = rec
+        .folder_name
+        .clone()
+        .or_else(|| rec.source_path.as_deref().and_then(derive_folder_name));
+    let title = rec.title.clone();
+    let display_name = choose_informative_spectrum_label(
+        folder_name.as_deref(),
+        title.as_deref(),
+        &rec.name,
+        &rec.nucleus,
+    );
     CompoundSpectrumSummaryDto {
         id: rec.id.clone(),
         compound_id: compound_id.to_owned(),
-        name: rec.name.clone(),
+        name: display_name,
+        folder_name,
+        title,
         dimension: dimension.to_owned(),
         nucleus: rec.nucleus.clone(),
         experiment: rec.experiment.clone(),
@@ -12001,6 +14185,14 @@ fn dsp_recipe_to_model(recipe: &DspRecipe1D, processed: &Processed1D, zf_factor:
         solvent_ref,
         manual_delta_ppm: Some(recipe.manual_shift_delta_ppm),
         flip_f1_sign: false,
+        lp_mode: (recipe.lp_mode != LinearPredictionMode::None)
+            .then(|| lp_mode_to_str(recipe.lp_mode).to_owned()),
+        lp_order: (recipe.lp_mode != LinearPredictionMode::None).then_some(recipe.lp_order),
+        lp_forward_points: (recipe.lp_forward_points > 0).then_some(recipe.lp_forward_points),
+        lp_backward_points: (recipe.lp_backward_points > 0).then_some(recipe.lp_backward_points),
+        f1_lp_enabled: None,
+        f1_lp_order: None,
+        f1_lp_points: None,
     }
 }
 
@@ -12099,12 +14291,31 @@ fn dsp_recipe_from_model(model: &DspRecipe, exp: &Bruker1D) -> (DspRecipe1D, u32
     r.auto_reference =
         model.auto_reference && model.solvent_ref.as_ref().is_none_or(|sr| sr.locked);
     r.manual_shift_delta_ppm = model.manual_delta_ppm.unwrap_or(0.0);
+    if let Some(ref mode_str) = model.lp_mode
+        && let Ok(mode) = parse_lp_mode(mode_str)
+    {
+        r.lp_mode = mode;
+    }
+    if let Some(order) = model.lp_order {
+        r.lp_order = if order == 0 {
+            DEFAULT_LP_ORDER
+        } else {
+            order.clamp(1, MAX_LP_1D_ORDER)
+        };
+    }
+    if let Some(fwd) = model.lp_forward_points {
+        r.lp_forward_points = fwd.min(MAX_LP_1D_FORWARD_POINTS);
+    }
+    if let Some(bwd) = model.lp_backward_points {
+        r.lp_backward_points = bwd.min(MAX_LP_1D_BACKWARD_POINTS);
+    }
     (r, zf_factor)
 }
 
 fn spectrum_record_from_session(
     session: &LoadedBrukerSession,
     multiplets: &[MultipletRecord],
+    manual_peaks: &[ManualPeakDto],
 ) -> SpectrumRecord {
     let acq = &session.exp.acqus;
     let raw_sha256 = if is_valid_sha256_hex(&session.exp.digests.fid_sha256) {
@@ -12112,6 +14323,14 @@ fn spectrum_record_from_session(
     } else {
         String::new()
     };
+    let folder_name = session
+        .folder_name
+        .clone()
+        .or_else(|| session.public_source_path().as_deref().and_then(derive_folder_name));
+    let title = session
+        .title
+        .clone()
+        .or_else(|| extract_session_title(session));
     SpectrumRecord {
         meta: SpectrumMeta {
             id: session.spectrum_id.clone(),
@@ -12122,9 +14341,13 @@ fn spectrum_record_from_session(
             vendor: "bruker".to_owned(),
             raw_ref: session.public_source_path(),
             raw_sha256,
+            folder_name,
+            title,
+            raw_blob_key: None,
         },
         recipe: dsp_recipe_to_model(&session.recipe, &session.processed, session.zf_factor),
         multiplets: multiplets.to_vec(),
+        manual_peaks: persisted_manual_peaks_from_dtos(manual_peaks),
         raw_files: session.raw_files.clone(),
     }
 }
@@ -12222,13 +14445,23 @@ fn restore_bruker_session_from_record(
     } else {
         6.0
     };
-    let name = safe_display_name_from_raw_ref(spec.meta.raw_ref.as_deref(), &spec.meta.id);
+    let fallback_name = safe_display_name_from_raw_ref(spec.meta.raw_ref.as_deref(), &spec.meta.id);
+    let folder_name = spec.meta.folder_name.clone();
+    let title = spec.meta.title.clone();
+    let name = choose_informative_spectrum_label(
+        folder_name.as_deref(),
+        title.as_deref(),
+        &fallback_name,
+        &spec.meta.nucleus,
+    );
 
     Ok(LoadedBrukerSession {
         // Security (RED-15 P1-1): NEVER store untrusted archive `meta.raw_ref` in `path`.
         path: exp_dir,
         from_archive: true,
         name,
+        folder_name,
+        title,
         spectrum_id: spec.meta.id.clone(),
         exp,
         recipe,
@@ -13352,9 +15585,13 @@ mod tests {
                 vendor: "bruker".to_owned(),
                 raw_ref: Some(f_1h.path.clone()),
                 raw_sha256: String::new(),
+                folder_name: None,
+                title: None,
+                raw_blob_key: None,
             },
             recipe: DspRecipe::default(),
             multiplets: Vec::new(),
+            manual_peaks: Vec::new(),
             raw_files: bad_raw,
         };
         let mut pipe = Pipeline1D::new();
@@ -13562,6 +15799,9 @@ mod tests {
                 vendor: "bruker".into(),
                 raw_ref: None,
                 raw_sha256: String::new(),
+                folder_name: None,
+                title: None,
+                raw_blob_key: None,
             },
             recipe: DspRecipe::default(),
             multiplets: vec![MultipletRecord {
@@ -13578,6 +15818,7 @@ mod tests {
                 j_hz: vec![],
                 label: Some("M1".into()),
             }],
+            manual_peaks: Vec::new(),
             raw_files: BTreeMap::new(),
         });
         let drafted = e2
@@ -13598,9 +15839,13 @@ mod tests {
                         vendor: "bruker".into(),
                         raw_ref: None,
                         raw_sha256: String::new(),
+                        folder_name: None,
+                        title: None,
+                        raw_blob_key: None,
                     },
                     recipe: DspRecipe::default(),
                     multiplets: Vec::new(),
+                    manual_peaks: Vec::new(),
                     raw_files: BTreeMap::new(),
                 },
                 Vec::new(),
@@ -14673,6 +16918,8 @@ mod tests {
             e.attach_compound_spectrum(CompoundSpectrumRecord {
                 id: id.into(),
                 name: name.into(),
+                folder_name: None,
+                title: None,
                 kind,
                 nucleus: nuc.into(),
                 experiment: exp,
@@ -14685,6 +16932,9 @@ mod tests {
                 multiplets: Vec::new(),
                 manual_peaks: Vec::new(),
                 live_1d: None,
+                raw_2d_blob: None,
+                raw_2d_ext: None,
+                raw_blob_key: None,
             })
             .expect("attach spectrum");
         }
@@ -14864,15 +17114,21 @@ mod tests {
                 vendor: "bruker".into(),
                 raw_ref: Some("/etc/passwd".into()),
                 raw_sha256: String::new(),
+                folder_name: None,
+                title: None,
+                raw_blob_key: None,
             },
             recipe: DspRecipe::default(),
             multiplets: Vec::new(),
+            manual_peaks: Vec::new(),
             raw_files: BTreeMap::new(),
         });
         writer
             .attach_compound_spectrum(CompoundSpectrumRecord {
                 id: "spec_2d_attacker".into(),
                 name: "Untrusted 2D HSQC".into(),
+                folder_name: None,
+                title: None,
                 kind: CompoundSpectrumKind::Nmr2D,
                 nucleus: "1H-13C".into(),
                 experiment: Some("HSQC".into()),
@@ -14885,6 +17141,9 @@ mod tests {
                 multiplets: Vec::new(),
                 manual_peaks: Vec::new(),
                 live_1d: None,
+                raw_2d_blob: None,
+                raw_2d_ext: None,
+                raw_blob_key: None,
             })
             .expect("attach 2D spectrum");
 
@@ -15175,6 +17434,8 @@ mod tests {
         e.attach_compound_spectrum(CompoundSpectrumRecord {
             id: "spec_extra_2d".into(),
             name: "HSQC".into(),
+            folder_name: None,
+            title: None,
             kind: CompoundSpectrumKind::Nmr2D,
             nucleus: "1H-13C".into(),
             experiment: Some("HSQC".into()),
@@ -15187,6 +17448,9 @@ mod tests {
             multiplets: Vec::new(),
             manual_peaks: Vec::new(),
             live_1d: None,
+            raw_2d_blob: None,
+            raw_2d_ext: None,
+            raw_blob_key: None,
         })
         .expect("push_nmr_list_undo");
         assert!(
@@ -15424,9 +17688,13 @@ mod tests {
                     vendor: "bruker".to_owned(),
                     raw_ref: Some(r"\\attacker.invalid\share\probe".to_owned()),
                     raw_sha256: String::new(),
+                    folder_name: None,
+                    title: None,
+                    raw_blob_key: None,
                 },
                 recipe: DspRecipe::default(),
                 multiplets: Vec::new(),
+                manual_peaks: Vec::new(),
                 raw_files,
             },
         );
@@ -15442,9 +17710,13 @@ mod tests {
                     vendor: "bruker".to_owned(),
                     raw_ref: Some("/etc/passwd".to_owned()),
                     raw_sha256: String::new(),
+                    folder_name: None,
+                    title: None,
+                    raw_blob_key: None,
                 },
                 recipe: DspRecipe::default(),
                 multiplets: Vec::new(),
+                manual_peaks: Vec::new(),
                 raw_files: BTreeMap::new(),
             },
         );
@@ -15648,6 +17920,8 @@ mod tests {
             .attach_compound_spectrum(CompoundSpectrumRecord {
                 id: "spec_hsqc_only".into(),
                 name: "HSQC Only".into(),
+                folder_name: None,
+                title: None,
                 kind: CompoundSpectrumKind::Nmr2D,
                 nucleus: "1H-13C".into(),
                 experiment: Some("HSQC".into()),
@@ -15660,12 +17934,17 @@ mod tests {
                 multiplets: Vec::new(),
                 manual_peaks: Vec::new(),
                 live_1d: None,
+                raw_2d_blob: None,
+                raw_2d_ext: None,
+                raw_blob_key: None,
             })
             .unwrap();
         writer
             .attach_compound_spectrum(CompoundSpectrumRecord {
                 id: "spec_lcms_only".into(),
                 name: "LCMS Only".into(),
+                folder_name: None,
+                title: None,
                 kind: CompoundSpectrumKind::LcMs,
                 nucleus: "LC-MS".into(),
                 experiment: Some("LC-MS".into()),
@@ -15678,6 +17957,9 @@ mod tests {
                 multiplets: Vec::new(),
                 manual_peaks: Vec::new(),
                 live_1d: None,
+                raw_2d_blob: None,
+                raw_2d_ext: None,
+                raw_blob_key: None,
             })
             .unwrap();
         let path_2d_only = tmp.join("2d_lcms_only.chemz");
@@ -15703,6 +17985,8 @@ mod tests {
         e.attach_compound_spectrum(CompoundSpectrumRecord {
             id: "spec_empty_1d".into(),
             name: "Metadata Only 1D".into(),
+            folder_name: None,
+            title: None,
             kind: CompoundSpectrumKind::Nmr1D,
             nucleus: "1H".into(),
             experiment: None,
@@ -15715,6 +17999,9 @@ mod tests {
             multiplets: Vec::new(),
             manual_peaks: Vec::new(),
             live_1d: None,
+            raw_2d_blob: None,
+            raw_2d_ext: None,
+            raw_blob_key: None,
         })
         .unwrap();
         assert!(e.select_compound_spectrum("spec_empty_1d").is_err());
@@ -16116,6 +18403,8 @@ mod tests {
         e3.attach_compound_spectrum(CompoundSpectrumRecord {
             id: "spec_w5_2d".into(),
             name: "COSY".into(),
+            folder_name: None,
+            title: None,
             kind: CompoundSpectrumKind::Nmr2D,
             nucleus: "1H-1H".into(),
             experiment: Some("COSY".into()),
@@ -16128,6 +18417,9 @@ mod tests {
             multiplets: Vec::new(),
             manual_peaks: Vec::new(),
             live_1d: None,
+            raw_2d_blob: None,
+            raw_2d_ext: None,
+            raw_blob_key: None,
         })
         .expect("push_nmr_list_undo");
         assert!(
@@ -16817,7 +19109,7 @@ mod tests {
              ##$NC= 0\n\
              ##$SW= 10.0\n\
              ##$SW_h= 5000.0\n\
-             ##$SFO1= 500.0\n\
+             ##$SFO1= 500.0025\n\
              ##$BF1= 500.0\n\
              ##$O1= 2500.0\n\
              ##$DIGMOD= 0\n\
@@ -16898,6 +19190,520 @@ mod tests {
         assert_eq!(traces_all.len(), 4);
         assert_eq!(traces_all.iter().filter(|t| t.is_active).count(), 1);
         assert!(traces_all.iter().all(|t| t.ppm_points.len() <= 1024));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn write_synthetic_bruker_1d_dir(dir: &Path, title: &str, peak_ppm: f64) {
+        std::fs::create_dir_all(dir.join("pdata").join("1")).unwrap();
+        std::fs::write(dir.join("pdata").join("1").join("title"), title).unwrap();
+        // Carrier O1P = 5.0 ppm (O1 = 2500 Hz at 500 MHz), SW_h = 5000 Hz (10 ppm: 10.0..0.0).
+        std::fs::write(
+            dir.join("acqus"),
+            "##TITLE= Parameter file, Synthetic\n\
+             ##$TD= 512\n\
+             ##$DTYPA= 2\n\
+             ##$BYTORDA= 0\n\
+             ##$NC= 0\n\
+             ##$SW= 10.0\n\
+             ##$SW_h= 5000.0\n\
+             ##$SFO1= 500.0025\n\
+             ##$BF1= 500.0\n\
+             ##$O1= 2500.0\n\
+             ##$O1P= 5.0\n\
+             ##$DIGMOD= 0\n\
+             ##$DSPFVS= 0\n\
+             ##$DECIM= 0\n\
+             ##$AQ_mod= 3\n\
+             ##$NUC1= <1H>\n\
+             ##$SOLVENT= <CDCl3>\n\
+             ##$PULPROG= <zg30>\n\
+             ##$NS= 16\n\
+             ##END=\n",
+        )
+        .unwrap();
+        let freq_hz = (peak_ppm - 5.0) * 500.0;
+        let mut fid = Vec::with_capacity(512 * 8);
+        for k in 0..256usize {
+            let t = k as f64 / 5000.0;
+            let amp = (-8.0 * t).exp();
+            let ph = 2.0 * std::f64::consts::PI * freq_hz * t;
+            fid.extend_from_slice(&(amp * ph.cos()).to_le_bytes());
+            fid.extend_from_slice(&(amp * ph.sin()).to_le_bytes());
+        }
+        std::fs::write(dir.join("fid"), &fid).unwrap();
+    }
+
+    fn write_synthetic_bruker_2d_dir(dir: &Path, title: &str) {
+        std::fs::create_dir_all(dir.join("pdata").join("1")).unwrap();
+        std::fs::write(dir.join("pdata").join("1").join("title"), title).unwrap();
+        // 16 F1 rows x 64 complex F2 points (TD_F2=128 i32s per row, TD_F1=16).
+        let cols_f2 = 64usize;
+        let rows_f1 = 16usize;
+        std::fs::write(
+            dir.join("acqus"),
+            format!(
+                "##TITLE= Synthetic 2D HSQC\n\
+                 ##$TD= {}\n\
+                 ##$DTYPA= 0\n\
+                 ##$BYTORDA= 0\n\
+                 ##$NC= 0\n\
+                 ##$SW= 10.0\n\
+                 ##$SW_h= 5000.0\n\
+                 ##$SFO1= 500.0\n\
+                 ##$BF1= 500.0\n\
+                 ##$O1= 2500.0\n\
+                 ##$O1P= 5.0\n\
+                 ##$DIGMOD= 0\n\
+                 ##$GRPDLY= 0\n\
+                 ##$AQ_mod= 3\n\
+                 ##$NUC1= <1H>\n\
+                 ##$SOLVENT= <CDCl3>\n\
+                 ##$PULPROG= <hsqcetgp>\n\
+                 ##END=\n",
+                cols_f2 * 2
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("acqu2s"),
+            format!(
+                "##TITLE= Synthetic 2D HSQC F1\n\
+                 ##$TD= {rows_f1}\n\
+                 ##$SW= 100.0\n\
+                 ##$SW_h= 12500.0\n\
+                 ##$SFO1= 125.0075\n\
+                 ##$BF1= 125.0\n\
+                 ##$O1= 7500.0\n\
+                 ##$FnMODE= 1\n\
+                 ##$NUC1= <13C>\n\
+                 ##END=\n"
+            ),
+        )
+        .unwrap();
+        let mut ser = Vec::with_capacity(rows_f1 * cols_f2 * 8);
+        for r in 0..rows_f1 {
+            let t1 = r as f64 / 12500.0;
+            let e1 = (-40.0 * t1).exp();
+            let ph1 = 2.0 * std::f64::consts::PI * 1500.0 * t1;
+            for c in 0..cols_f2 {
+                let t2 = c as f64 / 5000.0;
+                let e2 = (-25.0 * t2).exp();
+                let ph2 = 2.0 * std::f64::consts::PI * 500.0 * t2;
+                let re = (100_000.0 * e1 * e2 * (ph1 + ph2).cos()).round() as i32;
+                let im = (100_000.0 * e1 * e2 * (ph1 + ph2).sin()).round() as i32;
+                ser.extend_from_slice(&re.to_le_bytes());
+                ser.extend_from_slice(&im.to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("ser"), &ser).unwrap();
+    }
+
+    #[test]
+    fn issue13_item1_unique_study_1d_trace_ids_and_correct_compound_peaks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-i13-item1-{}",
+            Uuid::now_v7().simple()
+        ));
+        let mut e = EngineCore::new();
+
+        // Step 1-2: Compound 1 has a default 1D spectrum (peak at 2.10 ppm) + Spectrum A (4.50 ppm).
+        let spec_def = make_w4_synthetic_1d("1H", "1H", 500.0, 2.10);
+        e.install_imported_spectrum_1d(&spec_def, &tmp.join("default_7329.jdx"), None, true)
+            .expect("install default on C1");
+        let spec_a = make_w4_synthetic_1d("1H", "1H", 500.0, 4.50);
+        e.install_imported_spectrum_1d(&spec_a, &tmp.join("7330_A.jdx"), None, true)
+            .expect("install Spectrum A on C1");
+
+        // Step 3-4: Compound 2 has Spectrum B (peak at 7.80 ppm) — same local spectrum_id `spec_01_1H`!
+        e.new_compound();
+        let spec_b = make_w4_synthetic_1d("1H", "1H", 500.0, 7.80);
+        e.install_imported_spectrum_1d(&spec_b, &tmp.join("7331_B.jdx"), None, true)
+            .expect("install Spectrum B on C2");
+
+        // Step 5: Verify all 3 traces have globally unique `id`s and C2's trace peaks at 7.80 ppm!
+        let traces = e.get_study_1d_traces(2048);
+        assert_eq!(traces.len(), 3, "expected 3 traces across 2 compounds");
+        let unique_ids: std::collections::BTreeSet<&str> =
+            traces.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            3,
+            "every trace id across compounds must be globally unique: {:?}",
+            traces.iter().map(|t| &t.id).collect::<Vec<_>>()
+        );
+        assert!(traces.iter().all(|t| t.id == format!("{}::{}", t.compound_id, t.spectrum_id)));
+        // Informative labels must never collapse to bare "1H" when folder_name exists!
+        assert!(traces.iter().all(|t| t.label != "1H" && t.folder_name.is_some()));
+
+        let c2_trace = traces
+            .iter()
+            .find(|t| t.compound_id == "cmpd_002")
+            .expect("Compound 2 Spectrum B trace");
+        assert_eq!(c2_trace.folder_name.as_deref(), Some("7331_B"));
+        let (max_idx, _) = c2_trace
+            .intensities
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        let peak_ppm = c2_trace.ppm_points[max_idx];
+        assert!(
+            (peak_ppm - 7.80).abs() < 0.05,
+            "Compound 2 Spectrum B trace must peak at 7.80 ppm (not Compound 1's 2.10/4.50!), got {peak_ppm:.3}"
+        );
+    }
+
+    #[test]
+    fn issue13_item4_pick_peaks_in_region_threshold_and_atomic_undo() {
+        let mut e = EngineCore::new();
+        let n = 4096usize;
+        let ppm_axis: Vec<f64> = (0..n).map(|k| 10.0 - (k as f64 / n as f64) * 10.0).collect();
+        let intensities: Vec<f64> = ppm_axis
+            .iter()
+            .map(|&x| {
+                let l = |c: f64, h: f64| h / (1.0 + ((x - c) / 0.015).powi(2));
+                l(7.50, 10.0) + l(5.20, 5.0) + l(5.00, 1.0) + l(2.00, 10.0)
+            })
+            .collect();
+        let spec = crate::multi_spectra_import::ImportedSpectrum1D {
+            vendor: crate::multi_spectra_import::DetectedVendorFormat::JcampDx,
+            title: "Threshold Drag Test".to_owned(),
+            nucleus: "1H".to_owned(),
+            spectrometer_mhz: 500.0,
+            solvent: Some("CDCl3".to_owned()),
+            ppm_axis,
+            intensities,
+            is_frequency_domain: true,
+            raw_fid_re: None,
+            raw_fid_im: None,
+            sweep_width_hz: Some(5000.0),
+            o1p_ppm: Some(5.0),
+            pulprog: Some("zg30".to_owned()),
+            te_kelvin: Some(298.0),
+            source_label: "threshold.jdx".to_owned(),
+        };
+        e.install_imported_spectrum_1d(&spec, Path::new("/tmp/threshold.jdx"), None, true)
+            .expect("install 4-peak spectrum");
+
+        // Drag region [4.5, 8.0] with y_threshold = 3.0 -> must pick ONLY 7.50 and 5.20!
+        let picked = e
+            .pick_peaks_in_region(8.0, 4.5, 3.0)
+            .expect("pick_peaks_in_region");
+        assert_eq!(
+            picked.len(),
+            2,
+            "must pick exactly 2 peaks (7.50 and 5.20), ignoring 5.00 (<3.0) and 2.00 (out of range): {picked:?}"
+        );
+        assert!((picked[0].ppm - 7.50).abs() < 0.02);
+        assert!((picked[1].ppm - 5.20).abs() < 0.02);
+
+        // Single undo removes ALL picked peaks from that drag atomically!
+        e.undo().expect("atomic undo");
+        assert!(
+            e.list_manual_peaks().is_empty(),
+            "undo must atomically remove all peaks picked in the single drag"
+        );
+    }
+
+    #[test]
+    fn issue13_item5_new_empty_study_resets_cleanly() {
+        let mut e = EngineCore::new();
+        assert!(!e.scene.atoms.is_empty(), "default startup study is Aspirin");
+        let empty = e.new_empty_study();
+        assert_eq!(empty.active_id, "cmpd_001");
+        assert_eq!(empty.compounds.len(), 1);
+        assert_eq!(empty.compounds[0].label, "Compound 1");
+        assert_eq!(empty.compounds[0].atoms, 0);
+        assert!(empty.properties.smiles.is_empty());
+        assert!(empty.properties.formula.is_empty());
+        assert!(empty.spectra.is_none());
+        assert!(!empty.dirty);
+        assert!(empty.document_path.is_none());
+        assert!(empty.spectra_by_compound["cmpd_001"].is_empty());
+    }
+
+    #[test]
+    fn issue13_items7_9_chemz_roundtrip_folder_title_manual_peaks_raw_2d_and_all_compounds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-i13-roundtrip-{}",
+            Uuid::now_v7().simple()
+        ));
+        let src_root = tmp.join("original_spectrometer_data");
+        let b1d_c1 = src_root.join("7330").join("1");
+        let b2d_c1 = src_root.join("7330").join("2");
+        let b1d_c2 = src_root.join("7331").join("10");
+        write_synthetic_bruker_1d_dir(&b1d_c1, "C1 Proton Title", 7.25);
+        write_synthetic_bruker_2d_dir(&b2d_c1, "C1 HSQC 2D");
+        write_synthetic_bruker_1d_dir(&b1d_c2, "C2 Proton Title", 3.80);
+
+        let mut writer = EngineCore::new();
+        // Compound 1: 1D + 2 manual peaks + 2D HSQC
+        let dto_c1 = writer
+            .open_bruker_1d(b1d_c1.to_str().unwrap())
+            .expect("open C1 1D");
+        assert_eq!(dto_c1.folder_name.as_deref(), Some("7330/1"));
+        assert_eq!(dto_c1.title.as_deref(), Some("C1 Proton Title"));
+        writer.add_manual_peak(7.25).expect("add C1 peak 1");
+        writer.add_manual_peak(3.50).expect("add C1 peak 2");
+
+        let v05 = writer.v05_session();
+        let sum_2d = crate::v05_engine::nmr_load_2d_spectrum_with_options_impl(
+            b2d_c1.to_str().unwrap(),
+            true,
+            &v05,
+        )
+        .expect("load C1 2D HSQC");
+        assert_eq!(sum_2d.folder_name.as_deref(), Some("7330/2"));
+        assert_eq!(sum_2d.title.as_deref(), Some("C1 HSQC 2D"));
+        crate::v05_engine::attach_2d_summary_to_engine(&mut writer, &sum_2d);
+        let hsqc_id = sum_2d.id.clone();
+
+        // Compound 2: 1D + 1 manual peak
+        writer.new_compound();
+        let dto_c2 = writer
+            .open_bruker_1d(b1d_c2.to_str().unwrap())
+            .expect("open C2 1D");
+        assert_eq!(dto_c2.folder_name.as_deref(), Some("7331/10"));
+        writer.add_manual_peak(3.80).expect("add C2 peak");
+
+        let chemz_path = tmp.join("two_compounds_full.chemz");
+        let receipt = writer
+            .save_study_with_options(&chemz_path, true)
+            .expect("save .chemz with embedded raw 2D");
+        assert!(receipt.ok && receipt.include_raw_2d && receipt.bytes_written > 0);
+
+        // DELETE original source folders on disk to prove full portability!
+        std::fs::remove_dir_all(&src_root).expect("delete original NMR folders");
+        assert!(!b2d_c1.exists());
+
+        // Reopen into a completely fresh EngineCore!
+        let mut reader = EngineCore::new();
+        reader.open_document(&chemz_path).expect("reopen .chemz");
+        let state = reader.study_state("");
+
+        // (a) spectra_by_compound IMMEDIATELY lists spectra for BOTH compounds!
+        assert_eq!(state.spectra_by_compound.len(), 2);
+        let c1_list = &state.spectra_by_compound["cmpd_001"];
+        let c2_list = &state.spectra_by_compound["cmpd_002"];
+        assert_eq!(c1_list.len(), 2, "C1 must list 1D + 2D: {c1_list:?}");
+        assert_eq!(c2_list.len(), 1, "C2 must list 1D: {c2_list:?}");
+
+        // (b) folder_name & title survive reload for BOTH compounds!
+        assert!(
+            c1_list
+                .iter()
+                .any(|s| s.dimension == "1d"
+                    && s.folder_name.as_deref() == Some("7330/1")
+                    && s.title.as_deref() == Some("C1 Proton Title"))
+        );
+        assert!(
+            c1_list
+                .iter()
+                .any(|s| s.dimension == "2d"
+                    && s.folder_name.as_deref() == Some("7330/2")
+                    && s.title.as_deref() == Some("C1 HSQC 2D"))
+        );
+        assert_eq!(c2_list[0].folder_name.as_deref(), Some("7331/10"));
+        assert_eq!(c2_list[0].title.as_deref(), Some("C2 Proton Title"));
+
+        // (c) manual_peaks survive reload for BOTH compounds!
+        assert_eq!(reader.list_manual_peaks().len(), 2);
+        reader.select_compound("cmpd_002").expect("switch to C2");
+        assert_eq!(reader.list_manual_peaks().len(), 1);
+        assert!((reader.list_manual_peaks()[0].ppm - 3.80).abs() < 1e-6);
+
+        // (d) Selecting the 2D spectrum on C1 opens cleanly from the embedded `.chemz` blob!
+        reader.select_compound("cmpd_001").expect("switch back to C1");
+        let sel_2d = reader
+            .select_compound_spectrum(&hsqc_id)
+            .expect("open 2D from embedded .chemz blob after source deletion");
+        assert_eq!(sel_2d.dimension, "2d");
+        let loaded_2d = sel_2d
+            .spectra_2d
+            .expect("spectra_2d populated from embedded .chemz raw_2d_blob");
+        assert!(loaded_2d.rows_f1 > 0 && loaded_2d.cols_f2 > 0);
+        assert_eq!(loaded_2d.folder_name.as_deref(), Some("7330/2"));
+        assert_eq!(loaded_2d.title.as_deref(), Some("C1 HSQC 2D"));
+        assert!(
+            loaded_2d.loaded_path.is_empty(),
+            "embedded archive 2D must never leak temp dir path"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue13_item8_linear_prediction_1d_and_2d() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-i13-lp-{}",
+            Uuid::now_v7().simple()
+        ));
+        let b1d = tmp.join("lp_1d");
+        let b2d = tmp.join("lp_2d");
+        write_synthetic_bruker_1d_dir(&b1d, "LP 1D", 6.50);
+        write_synthetic_bruker_2d_dir(&b2d, "LP 2D");
+
+        let mut e = EngineCore::new();
+        let initial = e.open_bruker_1d(b1d.to_str().unwrap()).expect("open 1D");
+        assert_eq!(initial.lp_mode, "none");
+
+        let after_lp = e
+            .set_linear_prediction("forward", 8, 64, 0)
+            .expect("1D forward LP");
+        assert_eq!(after_lp.lp_mode, "forward");
+        assert_eq!(after_lp.lp_order, 8);
+        assert_eq!(after_lp.lp_forward_points, 64);
+        assert_eq!(after_lp.lp_backward_points, 0);
+        assert!(e.bruker.as_ref().unwrap().processed.real.iter().all(|v| v.is_finite()));
+
+        e.undo().expect("undo 1D LP");
+        assert_eq!(e.bruker.as_ref().unwrap().recipe.lp_mode, LinearPredictionMode::None);
+
+        // 2D F1 LP
+        let v05 = e.v05_session();
+        let s2d = crate::v05_engine::nmr_load_2d_spectrum_with_options_impl(
+            b2d.to_str().unwrap(),
+            true,
+            &v05,
+        )
+        .expect("load 2D raw");
+        assert!(!s2d.f1_lp_enabled);
+
+        let s2d_lp = crate::v05_engine::nmr_set_2d_linear_prediction_impl(true, 8, 16, &v05)
+            .expect("2D F1 LP");
+        assert!(s2d_lp.f1_lp_enabled);
+        assert_eq!(s2d_lp.f1_lp_order, 8);
+        assert_eq!(s2d_lp.f1_lp_points, 16);
+        assert!(s2d_lp.rows_f1 >= 32);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue13_item10_save_single_compound_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-i13-single-cmpd-{}",
+            Uuid::now_v7().simple()
+        ));
+        let b1d_c2 = tmp.join("sample_c2").join("1");
+        write_synthetic_bruker_1d_dir(&b1d_c2, "Target Compound 2 1H", 6.20);
+
+        let mut e = EngineCore::new();
+        let orig_study_path = tmp.join("multi_study.chemz");
+        e.document_path = Some(orig_study_path.clone());
+        e.rename_compound("cmpd_001", "Starting Material").unwrap();
+
+        e.new_compound();
+        e.rename_compound("cmpd_002", "Isolated Product 2b").unwrap();
+        e.apply_edit(&DrawOp::StampRing {
+            ring: RingKind::Benzene,
+            x: 0.0,
+            y: 0.0,
+        })
+        .unwrap();
+        e.open_bruker_1d(b1d_c2.to_str().unwrap()).unwrap();
+        e.add_manual_peak(6.20).unwrap();
+
+        let single_path = tmp.join("product_2b.chemz");
+        let receipt = e
+            .save_single_compound(&single_path, Some("cmpd_002"), true)
+            .expect("save_single_compound");
+        assert!(receipt.ok);
+        assert_eq!(receipt.compound_id.as_deref(), Some("cmpd_002"));
+        assert_eq!(
+            e.document_path.as_deref(),
+            Some(orig_study_path.as_path()),
+            "save_single_compound must NOT overwrite multi-compound document_path"
+        );
+
+        let mut fresh = EngineCore::new();
+        fresh.open_document(&single_path).expect("reopen single-compound .chemz");
+        let st = fresh.study_state("");
+        assert_eq!(st.compounds.len(), 1);
+        assert_eq!(st.compounds[0].id, "cmpd_002");
+        assert_eq!(st.compounds[0].label, "Isolated Product 2b");
+        assert_eq!(st.compounds[0].atoms, 6);
+        assert_eq!(fresh.list_manual_peaks().len(), 1);
+        assert_eq!(
+            st.spectra.as_ref().and_then(|s| s.folder_name.as_deref()),
+            Some("sample_c2/1")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue13_item11_unified_scan_and_open_detected_nmr() {
+        use std::io::Write as _;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-i13-scan-{}",
+            Uuid::now_v7().simple()
+        ));
+        let sample_dir = tmp.join("7330");
+        write_synthetic_bruker_1d_dir(&sample_dir.join("1"), "Proton 7330", 7.10);
+        write_synthetic_bruker_2d_dir(&sample_dir.join("2"), "HSQC 7330");
+
+        // 1. Folder scan finds BOTH 1D and 2D with full metadata and deduplication.
+        let found_dir = EngineCore::scan_nmr_path(sample_dir.to_str().unwrap())
+            .expect("scan_nmr_path folder");
+        assert_eq!(found_dir.len(), 2, "expected 1D + 2D: {found_dir:?}");
+        assert_eq!(found_dir[0].dimension, "1d");
+        assert_eq!(found_dir[0].folder_name, "7330/1");
+        assert_eq!(found_dir[0].expno.as_deref(), Some("1"));
+        assert_eq!(found_dir[0].title.as_deref(), Some("Proton 7330"));
+        assert_eq!(found_dir[0].nucleus, "1H");
+        assert_eq!(found_dir[1].dimension, "2d");
+        assert_eq!(found_dir[1].folder_name, "7330/2");
+        assert_eq!(found_dir[1].expno.as_deref(), Some("2"));
+        assert_eq!(found_dir[1].title.as_deref(), Some("HSQC 7330"));
+        assert_eq!(found_dir[1].experiment, "HSQC");
+
+        // 2. Opening folder opens both 1D and 2D cleanly!
+        let mut e = EngineCore::new();
+        let opened = e
+            .open_detected_nmr(sample_dir.to_str().unwrap(), None, true)
+            .expect("open_detected_nmr folder");
+        assert!(opened.ok);
+        assert!(opened.errors.is_empty(), "errors: {:?}", opened.errors);
+        assert_eq!(opened.opened_1d.len(), 1);
+        assert_eq!(opened.opened_2d.len(), 1);
+        assert!(opened.last_1d.is_some() && opened.last_2d.is_some());
+
+        // 3. Build a ZIP containing both 1D and 2D -> scan & open directly from ZIP!
+        let zip_path = tmp.join("7330_bundle.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (rel, full) in [
+                ("7330/1/acqus", sample_dir.join("1/acqus")),
+                ("7330/1/fid", sample_dir.join("1/fid")),
+                ("7330/1/pdata/1/title", sample_dir.join("1/pdata/1/title")),
+                ("7330/2/acqus", sample_dir.join("2/acqus")),
+                ("7330/2/acqu2s", sample_dir.join("2/acqu2s")),
+                ("7330/2/ser", sample_dir.join("2/ser")),
+                ("7330/2/pdata/1/title", sample_dir.join("2/pdata/1/title")),
+            ] {
+                w.start_file(rel, opts).unwrap();
+                w.write_all(&std::fs::read(&full).unwrap()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let found_zip = EngineCore::scan_nmr_path(zip_path.to_str().unwrap())
+            .expect("scan_nmr_path zip");
+        assert_eq!(found_zip.len(), 2, "zip scan must find 1D + 2D: {found_zip:?}");
+        assert!(found_zip.iter().all(|d| d.archive_entry.is_some()));
+
+        let mut e_zip = EngineCore::new();
+        let opened_zip = e_zip
+            .open_detected_nmr(zip_path.to_str().unwrap(), None, true)
+            .expect("open_detected_nmr zip");
+        assert!(opened_zip.ok);
+        assert!(opened_zip.errors.is_empty(), "zip errors: {:?}", opened_zip.errors);
+        assert_eq!(opened_zip.opened_1d.len(), 1);
+        assert_eq!(opened_zip.opened_2d.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

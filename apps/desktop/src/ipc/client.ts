@@ -441,6 +441,11 @@ export interface SpectraLoadedDto {
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
   readonly manual_peaks?: readonly ManualPeakDto[];
+  readonly folder_name?: string | null;
+  readonly lp_mode?: string;
+  readonly lp_order?: number;
+  readonly lp_forward_points?: number;
+  readonly lp_backward_points?: number;
 }
 
 export interface SpectraFrameRequest {
@@ -468,6 +473,11 @@ export interface UpdateRecipeRequest {
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
   readonly manual_peaks?: readonly ManualPeakDto[];
+  readonly folder_name?: string | null;
+  readonly lp_mode?: string;
+  readonly lp_order?: number;
+  readonly lp_forward_points?: number;
+  readonly lp_backward_points?: number;
 }
 
 export interface ActionReceipt {
@@ -1652,9 +1662,12 @@ export async function runAutoPhase(): Promise<AutoPhaseResult> {
   };
 }
 
-export async function saveStudyDocument(path: string): Promise<ActionReceipt> {
+export async function saveStudyDocument(
+  path: string,
+  includeRaw2d = true,
+): Promise<StudySaveReceiptDto> {
   if (isDesktopNativeRuntime()) {
-    return studioInvoke<ActionReceipt>("document_save", { path });
+    return studioInvoke<StudySaveReceiptDto>("document_save", { path, includeRaw2d });
   }
   throw new Error("Saving .chem / .chemz runs in the BondSmith desktop app (web preview)");
 }
@@ -1993,17 +2006,61 @@ export interface StudyState {
   readonly compounds: readonly CompoundSummary[];
   readonly properties: CompoundPropertiesDto;
   readonly spectra?: SpectraLoadedDto | null;
+  readonly spectra_by_compound?: Readonly<Record<string, readonly CompoundSpectrumSummaryDto[]>>;
   readonly message: string;
   readonly dirty?: boolean;
 }
 
 export type StudyStateDto = StudyState;
 
+export interface StudySaveReceiptDto {
+  readonly ok: boolean;
+  readonly path: string;
+  readonly compound_id?: string | null;
+  readonly compound_label?: string | null;
+  readonly include_raw_2d?: boolean;
+  readonly bytes_written?: number;
+  readonly message: string;
+  readonly elapsed_ms: number;
+}
+
+export type LinearPredictionMode = "off" | "forward" | "backward" | "both";
+
+export interface DiscoveredNmrExperimentDto {
+  readonly id: string;
+  readonly path: string;
+  readonly dimension: "1d" | "2d";
+  readonly folder_name?: string | null;
+  readonly expno?: string | null;
+  readonly label?: string | null;
+  readonly nucleus: string;
+  readonly experiment?: string | null;
+  readonly title?: string | null;
+  readonly spectrometer_mhz?: number | null;
+  readonly solvent?: string | null;
+  readonly pulprog?: string | null;
+  readonly vendor?: string | null;
+}
+
+export interface OpenDetectedNmrResultDto {
+  readonly ok?: boolean;
+  readonly opened_1d?: readonly SpectraLoadedDto[];
+  readonly opened_2d?: readonly Spectrum2DSummaryDto[];
+  readonly active_1d?: SpectraLoadedDto | null;
+  readonly active_2d?: Spectrum2DSummaryDto | null;
+  readonly active_dimension?: "1d" | "2d" | null;
+  readonly study?: StudyStateDto | null;
+  readonly message?: string;
+}
+
 export interface Study1DTraceDto {
   readonly id: string;
+  readonly spectrum_id?: string;
   readonly compound_id: string;
   readonly compound_label: string;
   readonly label: string;
+  readonly folder_name?: string | null;
+  readonly title?: string | null;
   readonly nucleus: string;
   readonly sf_mhz: number;
   readonly solvent: string;
@@ -2052,9 +2109,15 @@ export async function deleteCompound(id: string): Promise<StudyState> {
   return studioInvoke<StudyState>("compound_delete", { id });
 }
 
-export async function saveStudyDialog(saveAs: boolean): Promise<DialogOutcome<StudyState>> {
+export async function saveStudyDialog(
+  saveAs: boolean,
+  includeRaw2d = true,
+): Promise<DialogOutcome<StudyState>> {
   if (isOsiMobileHost()) {
-    const payload = await studioInvoke<ExportPayloadBytesDto>("study_export_bytes", { saveAs });
+    const payload = await studioInvoke<ExportPayloadBytesDto>("study_export_bytes", {
+      saveAs,
+      includeRaw2d,
+    });
     const suggestedName = payload.suggested_name || "Untitled Study.chemz";
     const mimeType = payload.mime_type || "application/zip";
     const saved = await osiPlatform.saveOrShareFile(suggestedName, payload.bytes_base64, mimeType);
@@ -2071,7 +2134,10 @@ export async function saveStudyDialog(saveAs: boolean): Promise<DialogOutcome<St
     };
   }
   if (isWasmRuntime()) {
-    const payload = await studioInvoke<ExportPayloadBytesDto>("study_export_bytes", { saveAs });
+    const payload = await studioInvoke<ExportPayloadBytesDto>("study_export_bytes", {
+      saveAs,
+      includeRaw2d,
+    });
     const suggestedName = payload.suggested_name || "Untitled Study.chemz";
     const mimeType = payload.mime_type || "application/zip";
     triggerBrowserDownload(base64ToUint8Array(payload.bytes_base64), suggestedName, mimeType);
@@ -2084,7 +2150,185 @@ export async function saveStudyDialog(saveAs: boolean): Promise<DialogOutcome<St
     };
   }
   if (!isDesktopNativeRuntime()) throw new Error(`Saving ${DESKTOP_ONLY}`);
-  return studioInvoke<DialogOutcome<StudyState>>("study_save_dialog", { saveAs });
+  return studioInvoke<DialogOutcome<StudyState>>("study_save_dialog", {
+    saveAs,
+    includeRaw2d,
+  });
+}
+
+export async function studySave(includeRaw2d = true): Promise<DialogOutcome<StudyState>> {
+  return saveStudyDialog(false, includeRaw2d);
+}
+
+export async function studySaveAs(path: string, includeRaw2d = true): Promise<StudySaveReceiptDto> {
+  return saveStudyDocument(path, includeRaw2d);
+}
+
+export async function studyNewEmpty(): Promise<StudyStateDto> {
+  return pureRustInvoke<StudyStateDto>(
+    "study_new_empty",
+    undefined,
+    () => ({
+      document_name: "Untitled Study.chemz",
+      document_path: null,
+      active_id: "cmpd_001",
+      compounds: [
+        {
+          id: "cmpd_001",
+          label: "Compound 1",
+          formula: "",
+          smiles: "",
+          atoms: 0,
+          active: true,
+        },
+      ],
+      properties: {
+        compound_id: "cmpd_001",
+        label: "Compound 1",
+        smiles: "",
+        formula: "",
+        ciaaw_mw: 0,
+        codata_exact_mass: 0,
+        esi_m_plus_h: 0,
+        esi_m_plus_na: 0,
+        esi_m_minus_h: 0,
+        inchi_key: "",
+        cip_labels: [],
+        active_style_id: "acs_journal_14_4pt",
+        rdkit_ready: false,
+      },
+      spectra: null,
+      spectra_by_compound: { cmpd_001: [] },
+      message: "Started empty study",
+      dirty: false,
+    }),
+  );
+}
+
+export async function studySaveCompoundDialog(defaultName?: string): Promise<string | null> {
+  if (isDesktopNativeRuntime()) {
+    return desktopOnlyInvoke<string | null>(
+      "study_save_compound_dialog",
+      { defaultName: defaultName ?? null },
+      "Save single compound",
+    );
+  }
+  return null;
+}
+
+export async function studySaveCompound(
+  path: string,
+  compoundId?: string | null,
+  includeRaw2d = true,
+): Promise<StudySaveReceiptDto> {
+  return pureRustInvoke<StudySaveReceiptDto>(
+    "study_save_compound",
+    {
+      path,
+      compoundId: compoundId ?? null,
+      includeRaw2d: includeRaw2d ?? true,
+    },
+    () => ({
+      ok: true,
+      path,
+      compound_id: compoundId ?? null,
+      include_raw_2d: includeRaw2d,
+      message: `Saved compound to ${path}`,
+      elapsed_ms: 0.5,
+    }),
+  );
+}
+
+export async function spectraPickPeaksInRegion(
+  ppmHigh: number,
+  ppmLow: number,
+  yThreshold: number,
+): Promise<ManualPeakDto[]> {
+  return pureRustInvoke<ManualPeakDto[]>(
+    "spectra_pick_peaks_in_region",
+    { ppmHigh, ppmLow, yThreshold },
+    () => [],
+  );
+}
+
+export async function spectraSetLinearPrediction(
+  mode: LinearPredictionMode | string,
+  order: number,
+  forwardPoints: number,
+  backwardPoints: number,
+): Promise<SpectraLoadedDto> {
+  return pureRustInvoke<SpectraLoadedDto>(
+    "spectra_set_linear_prediction",
+    { mode, order, forwardPoints, backwardPoints },
+    async () => {
+      const updated = await updateSpectraRecipe({});
+      if (!updated) throw new Error(`Linear prediction ${DESKTOP_ONLY}`);
+      return {
+        ...updated,
+        lp_mode: mode,
+        lp_order: order,
+        lp_forward_points: forwardPoints,
+        lp_backward_points: backwardPoints,
+      };
+    },
+  );
+}
+
+export async function nmrSet2dLinearPrediction(
+  enabled: boolean,
+  order: number,
+  points: number,
+): Promise<Spectrum2DSummaryDto> {
+  return pureRustInvoke<Spectrum2DSummaryDto>(
+    "nmr_set_2d_linear_prediction",
+    { enabled, order, points },
+    async () => {
+      const base = await load2DSpectrum("preview/ibuprofen_HSQC", true);
+      return {
+        ...base,
+        f1_lp_enabled: enabled,
+        f1_lp_order: order,
+        f1_lp_points: points,
+      };
+    },
+  );
+}
+
+export async function spectraScanNmrPath(
+  path: string,
+): Promise<DiscoveredNmrExperimentDto[]> {
+  return pureRustInvoke<DiscoveredNmrExperimentDto[]>(
+    "spectra_scan_nmr_path",
+    { path },
+    () => [],
+  );
+}
+
+export async function spectraOpenDetectedNmr(
+  path: string,
+  selectedIds?: readonly string[] | null,
+  skipAutoPick2d = false,
+): Promise<OpenDetectedNmrResultDto> {
+  return pureRustInvoke<OpenDetectedNmrResultDto>(
+    "spectra_open_detected_nmr",
+    {
+      path,
+      selectedIds: selectedIds ? [...selectedIds] : null,
+      skipAutoPick2d: skipAutoPick2d ?? false,
+    },
+    async () => {
+      const imp = await importBrukerPath(path);
+      return {
+        ok: true,
+        opened_1d: [imp],
+        opened_2d: [],
+        active_1d: imp,
+        active_2d: null,
+        active_dimension: "1d",
+        message: `Loaded ${imp.name}`,
+      };
+    },
+  );
 }
 
 export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
@@ -4412,6 +4656,8 @@ export interface Spectrum2DLoadedDto {
   readonly id: string;
   readonly loaded_path: string;
   readonly name: string;
+  readonly folder_name?: string | null;
+  readonly title?: string | null;
   readonly experiment: Nmr2DExperiment;
   readonly vendor: string;
   readonly f2_nucleus: string;
@@ -4435,6 +4681,9 @@ export interface Spectrum2DLoadedDto {
   readonly f1_projection?: Projection1DTrack | null;
   readonly cross_peaks?: readonly CrossPeak2DDto[];
   readonly recipe: DspRecipe2DDto;
+  readonly f1_lp_enabled?: boolean;
+  readonly f1_lp_order?: number;
+  readonly f1_lp_points?: number;
   readonly warnings?: readonly string[];
   readonly elapsed_ms: number;
 }
@@ -6477,6 +6726,8 @@ export interface CompoundSpectrumSummaryDto {
   readonly id: string;
   readonly compound_id: string;
   readonly name: string;
+  readonly folder_name?: string | null;
+  readonly title?: string | null;
   readonly dimension: "1d" | "2d" | "lcms";
   readonly nucleus: string;
   readonly experiment?: Nmr2DExperiment | null;

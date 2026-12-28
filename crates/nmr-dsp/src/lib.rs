@@ -19,6 +19,7 @@ pub mod fft;
 pub mod forward_nmr_3d;
 pub mod heteronuclei;
 pub mod impurities;
+pub mod linear_prediction;
 pub mod multiplet;
 pub mod nus2d;
 pub mod phase;
@@ -42,6 +43,11 @@ pub use digital_filter::{
 };
 pub use error::NmrDspError;
 pub use fft::{FftCache, fftshift, ifftshift, zero_fill_to};
+pub use linear_prediction::{
+    DEFAULT_LP_ORDER, LinearPredictionConfig, LinearPredictionMode, MAX_LP_1D_BACKWARD_POINTS,
+    MAX_LP_1D_FORWARD_POINTS, MAX_LP_1D_ORDER, MAX_LP_2D_F1_POINTS, MAX_LP_2D_ORDER,
+    apply_linear_prediction_1d, apply_linear_prediction_2d_f1,
+};
 pub use multiplet::{
     ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D, MAX_FINITE_SNR, Multiplet1D,
     MultipletConfig, MultipletQcCode, MultipletQcIssue, MultipletQcReport, MultipletQcSeverity,

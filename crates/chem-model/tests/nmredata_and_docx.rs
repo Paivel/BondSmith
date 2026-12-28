@@ -828,6 +828,9 @@ fn nmredata_from_compound_and_legacy_v11_compatibility() {
             vendor: "bruker".to_owned(),
             raw_ref: Some("raw/10/fid".to_owned()),
             raw_sha256: sha256_hex(b"fid-bytes"),
+            folder_name: None,
+            title: None,
+            raw_blob_key: None,
         },
         recipe: DspRecipe::default(),
         multiplets: vec![MultipletRecord {
@@ -844,6 +847,7 @@ fn nmredata_from_compound_and_legacy_v11_compatibility() {
             j_hz: vec![],
             label: Some("OMe".to_owned()),
         }],
+        manual_peaks: Vec::new(),
         raw_files: BTreeMap::new(),
     };
     cmpd.spectra.insert("spec_1h".to_owned(), spec_1h);
@@ -949,9 +953,13 @@ fn nmredata_from_compound_strips_absolute_local_and_windows_paths() {
             vendor: "bruker".to_owned(),
             raw_ref: raw_ref.map(str::to_owned),
             raw_sha256: sha256_hex(id.as_bytes()),
+            folder_name: None,
+            title: None,
+            raw_blob_key: None,
         },
         recipe: DspRecipe::default(),
         multiplets: vec![],
+        manual_peaks: Vec::new(),
         raw_files: BTreeMap::new(),
     };
 
@@ -1792,9 +1800,13 @@ fn red12_p0_nmredata_from_compound_handles_non_ascii_raw_ref_without_panic() {
                     vendor: "bruker".to_owned(),
                     raw_ref: Some(raw_ref.to_owned()),
                     raw_sha256: String::new(),
+                    folder_name: None,
+                    title: None,
+                    raw_blob_key: None,
                 },
                 recipe: DspRecipe::default(),
                 multiplets: Vec::new(),
+                manual_peaks: Vec::new(),
                 raw_files: BTreeMap::new(),
             },
         );
@@ -1884,6 +1896,9 @@ fn red12_p1_1_nmredata_from_compound_preserves_assignment_indices_with_superatom
                 vendor: "bruker".to_owned(),
                 raw_ref: None,
                 raw_sha256: String::new(),
+                folder_name: None,
+                title: None,
+                raw_blob_key: None,
             },
             recipe: DspRecipe::default(),
             multiplets: vec![
@@ -1892,6 +1907,7 @@ fn red12_p1_1_nmredata_from_compound_preserves_assignment_indices_with_superatom
                 mk_mult(m3_id, 52.3, "C_methoxy"),
                 mk_mult(m4_id, -180.0, "F_post"),
             ],
+            manual_peaks: Vec::new(),
             raw_files: BTreeMap::new(),
         },
     );

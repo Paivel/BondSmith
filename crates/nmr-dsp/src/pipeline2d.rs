@@ -29,6 +29,9 @@ use crate::baseline::{BaselineMethod, subtract_baseline_in_place};
 use crate::digital_filter::apply_post_fft_group_delay_phase;
 use crate::error::NmrDspError;
 use crate::fft::fftshift;
+use crate::linear_prediction::{
+    DEFAULT_LP_ORDER, MAX_LP_2D_F1_POINTS, apply_linear_prediction_2d_f1,
+};
 use crate::nus2d::{IstConfig, reconstruct_ist_s, validate_nus_schedule};
 use crate::phase::is_phase_edited_pulprog;
 
@@ -381,6 +384,10 @@ fn default_fcor_f1() -> f64 {
     0.5
 }
 
+fn default_f1_lp_order() -> usize {
+    DEFAULT_LP_ORDER
+}
+
 fn is_false(flag: &bool) -> bool {
     !*flag
 }
@@ -465,6 +472,16 @@ pub struct DspRecipe2D {
     /// `IST-S` compressed sensing hyperparameters used when `nus_schedule` is active.
     #[serde(default, skip_serializing_if = "is_default_ist_config")]
     pub ist_config: IstConfig,
+    /// Enable forward Burg AR linear prediction along F1 using [`apply_linear_prediction_2d_f1`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub f1_lp_enabled: bool,
+    /// Burg AR model order along F1 when `f1_lp_enabled` is `true` (`0` resolves to `16`,
+    /// clamped to `1..=32`).
+    #[serde(default = "default_f1_lp_order")]
+    pub f1_lp_order: usize,
+    /// Extra `t1` increments to append along F1 when `f1_lp_enabled` is `true` (`0..=2048`).
+    #[serde(default)]
+    pub f1_lp_points: usize,
 }
 
 impl Default for DspRecipe2D {
@@ -496,6 +513,9 @@ impl Default for DspRecipe2D {
             initial_delay_half_dwell: false,
             f1_phase_explicit: false,
             ist_config: IstConfig::default(),
+            f1_lp_enabled: false,
+            f1_lp_order: default_f1_lp_order(),
+            f1_lp_points: 0,
         }
     }
 }
@@ -954,6 +974,11 @@ impl Plan2D {
 
         let predicted = if f1_time_points < MIN_BURG_POINTS {
             0
+        } else if recipe.f1_lp_enabled && recipe.f1_lp_points > 0 {
+            recipe
+                .f1_lp_points
+                .min(MAX_LP_2D_F1_POINTS)
+                .min(max_fft - f1_time_points)
         } else {
             recipe
                 .f1_linear_prediction_points
@@ -1097,6 +1122,9 @@ fn content_key(raw: &RawMatrix2D, recipe: &DspRecipe2D) -> Result<[u8; 32], NmrD
         initial_delay_half_dwell,
         f1_phase_explicit,
         ist_config,
+        f1_lp_enabled,
+        f1_lp_order,
+        f1_lp_points,
     } = recipe;
     for apod in [f2_apod, f1_apod] {
         let (tag, v) = match *apod {
@@ -1164,6 +1192,9 @@ fn content_key(raw: &RawMatrix2D, recipe: &DspRecipe2D) -> Result<[u8; 32], NmrD
     for v in [alpha_start, alpha_end, convergence_tol, bregman_step] {
         h.update(&canonical_f64(*v).to_le_bytes());
     }
+    h.update(&[u8::from(*f1_lp_enabled)]);
+    h.update(&(*f1_lp_order as u64).to_le_bytes());
+    h.update(&(*f1_lp_points as u64).to_le_bytes());
     Ok(*h.finalize().as_bytes())
 }
 
@@ -1437,6 +1468,24 @@ fn transform_f1(
 ) -> Vec<f64> {
     let rows = plan.rows_f1;
     let measured = plan.f1_time_points;
+    let use_shared_f1_lp = recipe.f1_lp_enabled && recipe.f1_lp_points > 0 && plan.predicted > 0;
+    let lp_extended_rows = if use_shared_f1_lp {
+        let mut t1_rows: Vec<Vec<Complex64>> = vec![vec![ZERO; plan.cols_f2]; measured];
+        for c in 0..plan.cols_f2 {
+            let col_slice = &interferogram[c * col_stride..][..measured];
+            for (r, &v) in col_slice.iter().enumerate() {
+                t1_rows[r][c] = v;
+            }
+        }
+        Some(apply_linear_prediction_2d_f1(
+            &t1_rows,
+            recipe.f1_lp_order,
+            plan.predicted,
+        ))
+    } else {
+        None
+    };
+
     let window = recipe
         .f1_apod
         .weights(measured + plan.predicted, plan.dwell_f1);
@@ -1462,8 +1511,15 @@ fn transform_f1(
         buffers,
         |(buf, scratch, burg), c, column| {
             buf.fill(ZERO);
-            buf[..measured].copy_from_slice(&interferogram[c * col_stride..][..measured]);
-            burg.extend(&mut buf[..measured + plan.predicted], measured);
+            if let Some(ref ext_rows) = lp_extended_rows {
+                let total = (measured + plan.predicted).min(ext_rows.len());
+                for r in 0..total {
+                    buf[r] = ext_rows[r][c];
+                }
+            } else {
+                buf[..measured].copy_from_slice(&interferogram[c * col_stride..][..measured]);
+                burg.extend(&mut buf[..measured + plan.predicted], measured);
+            }
             for (z, w) in buf.iter_mut().zip(&window) {
                 *z *= w;
             }

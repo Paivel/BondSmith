@@ -129,9 +129,13 @@ fn chemz_enforces_raw_sha256_integrity_and_rejects_case_collisions_and_zip_symli
                 vendor: "bruker".to_owned(),
                 raw_ref: Some("raw/fid".to_owned()),
                 raw_sha256: expected_sha.clone(),
+                folder_name: None,
+                title: None,
+                raw_blob_key: None,
             },
             recipe: DspRecipe::default(),
             multiplets: Vec::new(),
+            manual_peaks: Vec::new(),
             raw_files,
         },
     );

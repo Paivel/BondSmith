@@ -54,6 +54,16 @@ pub fn nmr_process_2d_spectrum(
     nmr_process_2d_spectrum_impl(&recipe, &v05)
 }
 
+#[tauri::command(async)]
+pub fn nmr_set_2d_linear_prediction(
+    enabled: bool,
+    order: usize,
+    points: usize,
+    v05: State<'_, V05SessionState>,
+) -> Result<Spectrum2DSummaryDto, String> {
+    nmr_set_2d_linear_prediction_impl(enabled, order, points, &v05)
+}
+
 /// Lock-free 120 Hz `NMR2` contour tile frame read via `DesktopState::snapshots` (falling back
 /// to `V05SessionState` if no snapshot is published yet).
 #[tauri::command]

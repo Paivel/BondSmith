@@ -16,8 +16,9 @@ use crate::backend::{
     CompoundPropertiesDto, CompoundSpectrumSummaryDto, DevBmrbFixture, EditMultipletSpec,
     EditPreviewDto, EditReceipt, EngineCore, LayoutAnnotationOptionsReceipt, ManualPeakDto,
     MultipletDto, SelectCompoundSpectrumResultDto, SpectraFrameRequest, SpectraLoadedDto,
-    Study1DTraceDto, StudyStateDto, UpdateRecipeRequest,
+    Study1DTraceDto, StudySaveReceiptDto, StudyStateDto, UpdateRecipeRequest,
 };
+use crate::v05_dto::{DiscoveredNmrExperimentDto, OpenDetectedNmrResultDto};
 use bondsmith_engine::v12_ops::{
     CompoundRenumberUpdateDto, ExportOverleafStyRequestDto, ExportOverleafStyResultDto,
     PatchDocxInPlaceRequestDto, PatchDocxInPlaceResultDto, PreSubmissionAuditReportDto,
@@ -464,14 +465,15 @@ pub(crate) fn normalize_structure_export_format(format: &str) -> Result<&'static
 #[tauri::command(async)]
 pub fn document_save(
     path: String,
+    include_raw_2d: Option<bool>,
     state: State<'_, DesktopState>,
-) -> Result<ActionReceipt, String> {
+) -> Result<StudySaveReceiptDto, String> {
     let target = validate_desktop_document_save_path(&path)?;
     let mut engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    engine.save_document(&target)
+    engine.save_study_with_options(&target, include_raw_2d.unwrap_or(true))
 }
 
 #[tauri::command(async)]
@@ -848,6 +850,62 @@ pub fn spectra_copy_to_compound(
     engine.copy_spectrum_to_compound(&spectrum_id, &target_compound_id)
 }
 
+#[tauri::command]
+pub fn spectra_pick_peaks_in_region(
+    ppm_high: f64,
+    ppm_low: f64,
+    y_threshold: f64,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<ManualPeakDto>, String> {
+    with_engine(&state, |e| {
+        e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold)
+    })
+}
+
+#[tauri::command(async)]
+pub fn spectra_set_linear_prediction(
+    mode: String,
+    order: usize,
+    forward_points: usize,
+    backward_points: usize,
+    state: State<'_, DesktopState>,
+) -> Result<SpectraLoadedDto, String> {
+    with_engine(&state, |e| {
+        e.set_linear_prediction(&mode, order, forward_points, backward_points)
+    })
+}
+
+#[tauri::command]
+pub async fn spectra_scan_nmr_path(
+    path: String,
+) -> Result<Vec<DiscoveredNmrExperimentDto>, String> {
+    let validated = bondsmith_engine::v05_dto::validate_path_syntax(&path)?;
+    let path_str = validated.to_string_lossy().into_owned();
+    tauri::async_runtime::spawn_blocking(move || EngineCore::scan_nmr_path(&path_str))
+        .await
+        .map_err(|e| format!("NMR path scan task failed: {e}"))?
+}
+
+#[tauri::command(async)]
+pub fn spectra_open_detected_nmr(
+    path: String,
+    selected_ids: Option<Vec<String>>,
+    skip_auto_pick_2d: Option<bool>,
+    state: State<'_, DesktopState>,
+) -> Result<OpenDetectedNmrResultDto, String> {
+    let validated = bondsmith_engine::v05_dto::validate_path_syntax(&path)?;
+    let path_str = validated.to_string_lossy().into_owned();
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.open_detected_nmr(
+        &path_str,
+        selected_ids.as_deref(),
+        skip_auto_pick_2d.unwrap_or(false),
+    )
+}
+
 #[tauri::command(async)]
 pub fn spectra_draft_experimental(
     style: String,
@@ -1157,6 +1215,35 @@ fn with_engine<T>(
 #[tauri::command]
 pub fn study_state(state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
     with_engine(&state, |e| Ok(e.study_state("")))
+}
+
+#[tauri::command]
+pub fn study_new_empty(
+    state: State<'_, DesktopState>,
+    v05: State<'_, crate::v05_commands::V05SessionState>,
+) -> Result<StudyStateDto, String> {
+    let study = with_engine(&state, |e| Ok(e.new_empty_study()))?;
+    v05.clear_study_session();
+    Ok(study)
+}
+
+#[tauri::command(async)]
+pub fn study_save_compound(
+    path: String,
+    compound_id: Option<String>,
+    include_raw_2d: Option<bool>,
+    state: State<'_, DesktopState>,
+) -> Result<StudySaveReceiptDto, String> {
+    let target = validate_desktop_document_save_path(&path)?;
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    engine.save_single_compound(
+        &target,
+        compound_id.as_deref(),
+        include_raw_2d.unwrap_or(true),
+    )
 }
 
 #[tauri::command]
@@ -1986,6 +2073,8 @@ mod v05_wiring_tests {
             .attach_compound_spectrum(CompoundSpectrumRecord {
                 id: "spec_hsqc_1".to_owned(),
                 name: "Test HSQC".to_owned(),
+                folder_name: None,
+                title: None,
                 kind: CompoundSpectrumKind::Nmr2D,
                 nucleus: "1H-13C".to_owned(),
                 experiment: Some("HSQC".to_owned()),
@@ -1998,6 +2087,9 @@ mod v05_wiring_tests {
                 multiplets: Vec::new(),
                 manual_peaks: Vec::new(),
                 live_1d: None,
+                raw_2d_blob: None,
+                raw_2d_ext: None,
+                raw_blob_key: None,
             })
             .expect("attach 2D spectrum");
 
@@ -2146,6 +2238,8 @@ mod v05_wiring_tests {
             .attach_compound_spectrum(CompoundSpectrumRecord {
                 id: "spec_evil_2d".to_owned(),
                 name: "Evil 2D".to_owned(),
+                folder_name: None,
+                title: None,
                 kind: CompoundSpectrumKind::Nmr2D,
                 nucleus: "1H-13C".to_owned(),
                 experiment: Some("HSQC".to_owned()),
@@ -2158,6 +2252,9 @@ mod v05_wiring_tests {
                 multiplets: Vec::new(),
                 manual_peaks: Vec::new(),
                 live_1d: None,
+                raw_2d_blob: None,
+                raw_2d_ext: None,
+                raw_blob_key: None,
             })
             .expect("attach 2D");
         let chemz_path = tmp.join("untrusted.chemz");
@@ -2243,6 +2340,8 @@ mod v05_wiring_tests {
             .attach_compound_spectrum(CompoundSpectrumRecord {
                 id: "study_b_hsqc".to_owned(),
                 name: "Study B HSQC".to_owned(),
+                folder_name: None,
+                title: None,
                 kind: CompoundSpectrumKind::Nmr2D,
                 nucleus: "1H-13C".to_owned(),
                 experiment: Some("HSQC".to_owned()),
@@ -2255,6 +2354,9 @@ mod v05_wiring_tests {
                 multiplets: Vec::new(),
                 manual_peaks: Vec::new(),
                 live_1d: None,
+                raw_2d_blob: None,
+                raw_2d_ext: None,
+                raw_blob_key: None,
             })
             .unwrap();
 

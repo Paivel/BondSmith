@@ -34,11 +34,12 @@ pub mod v05_pure;
 pub mod v12_ops;
 pub mod v13_ops;
 
-pub use backend::{EngineCore, is_valid_inchikey};
+pub use backend::{EngineCore, StudySaveReceiptDto, derive_folder_name, is_valid_inchikey};
 pub use capabilities::{RuntimeCapabilities, is_zero_egress_enforced};
 pub use host_fs::{HostFs, MemHostFs, NativeHostFs, default_host_fs, resolve_doc_path};
 pub use snapshots::ViewportSnapshots;
-pub use v05_engine::{V05SessionInner, V05SessionState};
+pub use v05_dto::{DiscoveredNmrExperimentDto, OpenDetectedNmrResultDto};
+pub use v05_engine::{V05SessionInner, V05SessionState, nmr_set_2d_linear_prediction_impl};
 pub use v12_ops::{
     CompoundRenumberUpdateDto, ExportOverleafStyRequestDto, ExportOverleafStyResultDto,
     PatchDocxInPlaceRequestDto, PatchDocxInPlaceResultDto, PreSubmissionAuditReportDto,

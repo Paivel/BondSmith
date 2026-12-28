@@ -1568,3 +1568,35 @@ fn bh3_p1_1_from_bruker2d_baseopt_already_shifted_avoids_double_shift() {
     assert!((recipe_unshifted.group_delay_f2 - 67.984).abs() < 1e-12);
     assert!((recipe_unshifted.f2_ph0_deg - (-180.0 * 67.984)).abs() < 1e-9);
 }
+
+#[test]
+fn f1_lp_enabled_config_sharpens_16_increment_2d_spectrum_and_invalidates_hash() {
+    let lone = peak(7.2, 47.3, 1.0);
+    let raw = acquire(QuadMode2D::StatesTppi, &[lone], 16, 64, F2, F1, 0.0);
+    let plain_recipe = DspRecipe2D {
+        f2_zf_size: Some(128),
+        f1_zf_size: Some(256),
+        ..DspRecipe2D::default()
+    };
+    let lp_recipe = DspRecipe2D {
+        f1_lp_enabled: true,
+        f1_lp_order: 8,
+        f1_lp_points: 16,
+        ..plain_recipe.clone()
+    };
+
+    let mut pipe = Pipeline2D::new();
+    let plain = pipe.process(&raw, &plain_recipe).unwrap();
+    let lp = pipe.process(&raw, &lp_recipe).unwrap();
+
+    assert_ne!(plain.recipe_hash, lp.recipe_hash);
+    assert!(lp.real.iter().all(|v| v.is_finite()));
+    let w_plain = f1_half_height_width(&plain, &lone);
+    let w_lp = f1_half_height_width(&lp, &lone);
+    assert!(
+        w_lp < w_plain,
+        "f1_lp_enabled must sharpen 16-increment F1 peak width ({w_plain} -> {w_lp})"
+    );
+    let (i, j, _) = global_apex(&lp);
+    assert_within_one_bin(&lp, &lone, (i, j), "f1_lp_enabled peak");
+}

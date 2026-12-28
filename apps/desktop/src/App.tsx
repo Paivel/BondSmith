@@ -215,6 +215,16 @@ const ExperimentalPreviewModal = lazy(() =>
 const KineticsSeriesModal = lazy(() =>
   import("./components/KineticsSeriesModal").then((m) => ({ default: m.KineticsSeriesModal })),
 );
+const NmrExperimentPickerModal = lazy(() =>
+  import("./components/NmrExperimentPickerModal").then((m) => ({
+    default: m.NmrExperimentPickerModal,
+  })),
+);
+const SpectraNavigator = lazy(() =>
+  import("./components/SpectraNavigator").then((m) => ({
+    default: m.SpectraNavigator,
+  })),
+);
 
 const LAB_EXAMPLE_TITLES: Readonly<Record<LabExampleId, string>> = {
   suzuki_scheme: "Suzuki–Miyaura Cross-Coupling Scheme",
@@ -311,6 +321,7 @@ import {
   nmrParseDftBoltzmann,
   nmrSaveDftDeckFile,
   nmrScoreDp4Plus,
+  nmrSet2dLinearPrediction,
   normalizeAssignmentLink,
   openBruker1d,
   openLabExample,
@@ -358,9 +369,16 @@ import {
   spectraExportFigure,
   spectraGetMultiplets,
   spectraGetStudy1DTraces,
+  spectraOpenDetectedNmr,
+  spectraPickPeaksInRegion,
+  spectraScanNmrPath,
+  spectraSetLinearPrediction,
   spectraUpdateIntegralBias,
   splitMultiplet,
   structureToName,
+  studyNewEmpty,
+  studySaveCompound,
+  studySaveCompoundDialog,
   updateProcessingParams,
   updateSpectraRecipe,
   wasDelivered,
@@ -396,6 +414,7 @@ import {
   type DftGiaoOverlayRequest,
   type DftGiaoSaveDeckRequest,
   type DftGiaoSaveReceipt,
+  type DiscoveredNmrExperimentDto,
   type DrawOp,
   type EditReceipt,
   type EsiAdduct,
@@ -494,11 +513,46 @@ interface OverlayTraceWithTransform extends SpectraOverlayTrace {
   readonly scaleY?: number;
 }
 
+const INCLUDE_RAW_2D_STORAGE_KEY = "bondsmith.study.includeRaw2d.v1";
+function readIncludeRaw2d(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const raw = window.localStorage.getItem(INCLUDE_RAW_2D_STORAGE_KEY);
+    return raw !== "false" && raw !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function uniqueStudyTraceKey(tr: Study1DTraceDto): string {
+  return tr.id.includes("::") ? tr.id : `${tr.compound_id}::${tr.spectrum_id ?? tr.id}`;
+}
+
+function spectrumSummaryToBadge(s: CompoundSpectrumSummaryDto): CompoundSpectrumBadge {
+  const kind = s.experiment ?? s.nucleus;
+  return {
+    id: s.id,
+    kind,
+    label: kind,
+    folderName: s.folder_name ?? null,
+    spectrumTitle: s.title ?? (s.name && s.name !== kind ? s.name : null),
+    title: s.title || s.name,
+    solvent: s.solvent ?? undefined,
+    frequencyMhz: Number.isFinite(s.spectrometer_mhz) ? Math.round(s.spectrometer_mhz) : undefined,
+    dimension: s.dimension,
+  };
+}
+
 interface ExtendedSpectraState extends SpectraState {
+  readonly folderName?: string | null;
   readonly title?: string | null;
   readonly d1_s?: number | null;
   readonly aq_s?: number | null;
   readonly ns?: number | null;
+  readonly lpMode?: string;
+  readonly lpOrder?: number;
+  readonly lpForwardPoints?: number;
+  readonly lpBackwardPoints?: number;
 }
 
 const APP_VERSION_FALLBACK = "1.3.2";
@@ -523,10 +577,15 @@ const INITIAL_SPECTRA_STATE: ExtendedSpectraState = {
   nucleus: "1H",
   spectrometerMhz: 400.13,
   pulprog: "zg30",
+  folderName: null,
   title: null,
   d1_s: null,
   aq_s: null,
   ns: null,
+  lpMode: "off",
+  lpOrder: 16,
+  lpForwardPoints: 256,
+  lpBackwardPoints: 3,
   digmod: 1,
   baseoptAlreadyShifted: false,
   autoPhaseMethod: "high_pass_acme",
@@ -634,6 +693,7 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: ExtendedSpectraS
   return {
     ...prev,
     loadedFolder: loaded.loaded_path,
+    folderName: loaded.folder_name ?? null,
     nucleus: loaded.nucleus,
     spectrometerMhz: loaded.spectrometer_mhz,
     pulprog: loaded.pulprog ?? prev.pulprog,
@@ -641,6 +701,10 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: ExtendedSpectraS
     d1_s: loaded.d1_s ?? null,
     aq_s: loaded.aq_s ?? null,
     ns: loaded.ns ?? null,
+    lpMode: loaded.lp_mode ?? prev.lpMode ?? "off",
+    lpOrder: loaded.lp_order ?? prev.lpOrder ?? 16,
+    lpForwardPoints: loaded.lp_forward_points ?? prev.lpForwardPoints ?? 256,
+    lpBackwardPoints: loaded.lp_backward_points ?? prev.lpBackwardPoints ?? 3,
     solventName: loaded.solvent || prev.solventName,
     solventRefPpm: loaded.solvent_ref_ppm,
     solventRefMatched: loaded.solvent_ref_matched,
@@ -1708,6 +1772,16 @@ export const App: React.FC = () => {
   const autoPick2DOnOpenRef = useRef<boolean>(autoPick2DOnOpen);
   autoPick2DOnOpenRef.current = autoPick2DOnOpen;
   const [spectraOnlyMode, setSpectraOnlyMode] = useState<boolean>(false);
+  const [spectraNavCollapsed, setSpectraNavCollapsed] = useState<boolean>(false);
+  const [includeRaw2d, setIncludeRaw2d] = useState<boolean>(readIncludeRaw2d);
+  const includeRaw2dRef = useRef<boolean>(includeRaw2d);
+  includeRaw2dRef.current = includeRaw2d;
+  const [nmrPickerState, setNmrPickerState] = useState<{
+    readonly open: boolean;
+    readonly sourcePath: string;
+    readonly experiments: readonly DiscoveredNmrExperimentDto[];
+    readonly busy: boolean;
+  }>({ open: false, sourcePath: "", experiments: [], busy: false });
   const [expPreviewOpen, setExpPreviewOpen] = useState<boolean>(false);
   const [kineticsModalOpen, setKineticsModalOpen] = useState<boolean>(false);
   const integralBiasTimerRef = useRef<number | null>(null);
@@ -1741,13 +1815,14 @@ export const App: React.FC = () => {
   const [spectra, setSpectra] = useState<ExtendedSpectraState>(INITIAL_SPECTRA_STATE);
   const spectraAcqMeta = useMemo<SpectraAcqMeta>(
     () => ({
+      folderName: spectra.folderName ?? null,
       title: spectra.title ?? null,
       pulprog: spectra.pulprog || null,
       d1_s: spectra.d1_s ?? null,
       aq_s: spectra.aq_s ?? null,
       ns: spectra.ns ?? null,
     }),
-    [spectra.aq_s, spectra.d1_s, spectra.ns, spectra.pulprog, spectra.title],
+    [spectra.aq_s, spectra.d1_s, spectra.folderName, spectra.ns, spectra.pulprog, spectra.title],
   );
   const [devFixtures, setDevFixtures] = useState<readonly DevBmrbFixture[]>([]);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
@@ -1803,7 +1878,8 @@ export const App: React.FC = () => {
       adductomicsOpen ||
       caseVerifyOpen ||
       expPreviewOpen ||
-      kineticsModalOpen,
+      kineticsModalOpen ||
+      nmrPickerState.open,
   );
   const anyBlockingModalOpen = otherBlockingModalOpen || quickInsertOpen;
   const otherBlockingModalOpenRef = useRef<boolean>(false);
@@ -1850,7 +1926,6 @@ export const App: React.FC = () => {
   const spacePanHeldRef = useRef<boolean>(false);
   const spacePanDraggedRef = useRef<boolean>(false);
   const toastSeqRef = useRef<number>(0);
-  const autoLoadedRef = useRef<boolean>(false);
   const activeToolRef = useRef<DrawToolId>(activeTool);
   activeToolRef.current = activeTool;
   const activeModeRef = useRef<AppMode>(activeMode);
@@ -2131,6 +2206,22 @@ export const App: React.FC = () => {
       }
       const active = next.compounds.find((c) => c.active);
       if (active) setAtomCount(active.atoms);
+      if (next.spectra_by_compound && typeof next.spectra_by_compound === "object") {
+        const hydrated: Record<string, readonly CompoundSpectrumBadge[]> = {};
+        let foundActiveSpecId: string | undefined;
+        for (const [cid, list] of Object.entries(next.spectra_by_compound)) {
+          if (!Array.isArray(list)) continue;
+          hydrated[cid] = list.map(spectrumSummaryToBadge);
+          if (cid === next.active_id) {
+            const activeItem = list.find((item) => item.active);
+            if (activeItem) foundActiveSpecId = activeItem.id;
+          }
+        }
+        setSpectraByCompound((prev) => ({ ...prev, ...hydrated }));
+        if (foundActiveSpecId) {
+          setActiveSpectrumId(foundActiveSpecId);
+        }
+      }
       if (syncSpectra && next.spectra !== undefined) {
         spectraLoadSeqRef.current += 1;
         if (next.spectra) {
@@ -2195,14 +2286,7 @@ export const App: React.FC = () => {
     if (!cid) return;
     try {
       const list: readonly CompoundSpectrumSummaryDto[] = await listCompoundSpectra(cid);
-      const badges: CompoundSpectrumBadge[] = list.map((s) => ({
-        id: s.id,
-        kind: s.experiment ?? s.nucleus,
-        label: s.experiment ?? s.nucleus,
-        title: s.name,
-        solvent: s.solvent ?? undefined,
-        frequencyMhz: Number.isFinite(s.spectrometer_mhz) ? Math.round(s.spectrometer_mhz) : undefined,
-      }));
+      const badges: CompoundSpectrumBadge[] = list.map(spectrumSummaryToBadge);
       setSpectraByCompound((prev) => ({ ...prev, [cid]: badges }));
       const activeEntry = list.find((s) => s.active);
       if (activeEntry) {
@@ -2223,14 +2307,29 @@ export const App: React.FC = () => {
       if (status.linux_guard.notice) setStatusMessage(status.linux_guard.notice);
     });
     void listDevBmrbFixtures().then(setDevFixtures).catch(() => undefined);
-    void refreshScene("acs_journal_14_4pt");
-    void getStudyState().then((st) => {
-      if (st) {
+    void getStudyState().then(async (st) => {
+      if (st && (st.document_path || st.dirty)) {
         if (st.document_path) {
           setStudyResetSeq((seq) => seq + 1);
         }
         applyStudy(st, true);
+        void refreshScene(st.properties.active_style_id || "acs_journal_14_4pt");
         void refreshCompoundSpectraFor(st.active_id);
+        return;
+      }
+      // Clean empty startup: zero preloaded aspirin structure, zero preloaded sample spectrum.
+      try {
+        const emptySt = await studyNewEmpty();
+        applyStudy(emptySt, true);
+        setDirty(false);
+        await refreshScene(emptySt.properties.active_style_id || "acs_journal_14_4pt");
+        void refreshCompoundSpectraFor(emptySt.active_id);
+      } catch {
+        void refreshScene("acs_journal_14_4pt");
+        if (st) {
+          applyStudy(st, true);
+          void refreshCompoundSpectraFor(st.active_id);
+        }
       }
     });
     void documentIsDirty().then((d) => {
@@ -2894,11 +2993,21 @@ export const App: React.FC = () => {
   );
 
   // ------------------------------------------------------------------ files & export
+  const handleToggleIncludeRaw2d = useCallback((next: boolean) => {
+    setIncludeRaw2d(next);
+    includeRaw2dRef.current = next;
+    try {
+      window.localStorage.setItem(INCLUDE_RAW_2D_STORAGE_KEY, next ? "true" : "false");
+    } catch {
+      // Non-fatal storage error
+    }
+  }, []);
+
   const handleSave = useCallback(
     async (saveAs: boolean): Promise<boolean> => {
       if (!(await settleDrafts())) return false;
       try {
-        const outcome = await saveStudyDialog(saveAs);
+        const outcome = await saveStudyDialog(saveAs, includeRaw2dRef.current);
         if (outcome.cancelled) {
           setStatusMessage(outcome.message);
           return false;
@@ -2916,6 +3025,93 @@ export const App: React.FC = () => {
     },
     [applyStudy, settleDrafts, toast],
   );
+
+  const handleSaveActiveCompound = useCallback(
+    async (compoundId?: string): Promise<boolean> => {
+      if (!(await settleDrafts())) return false;
+      const targetId = compoundId ?? study?.active_id ?? propertiesRef.current.compound_id;
+      const comp = study?.compounds.find((c) => c.id === targetId);
+      const rawLabel = comp?.label || propertiesRef.current.label || "Compound";
+      const safeBase =
+        rawLabel
+          .trim()
+          .replace(/[^a-zA-Z0-9._-]+/g, "_")
+          .replace(/^_+|_+$/g, "") || "Compound";
+      const defaultName = `${safeBase}.chemz`;
+      try {
+        const path = await studySaveCompoundDialog(defaultName);
+        if (!path) {
+          setStatusMessage("Save compound cancelled");
+          return false;
+        }
+        const receipt = await studySaveCompound(path, targetId ?? null, includeRaw2dRef.current);
+        toast("ok", receipt.message || `Saved ${rawLabel} to ${fileNameOf(path)}`);
+        return true;
+      } catch (err) {
+        toast("error", `Save compound failed: ${errorText(err)}`);
+        return false;
+      }
+    },
+    [settleDrafts, study?.active_id, study?.compounds, toast],
+  );
+
+  const handleNewEmptyStudy = useCallback(async () => {
+    if (!(await settleDrafts())) return;
+    try {
+      const emptySt = await studyNewEmpty();
+      setStudyResetSeq((seq) => seq + 1);
+      setSpectrum2D(null);
+      setNmr2Frame(null);
+      setCrossPeaks2D([]);
+      setIs2DView(false);
+      setOverlayTraces([]);
+      setStackMode("single");
+      setSpectraByCompound({});
+      applyStudy(emptySt, true);
+      setDirty(false);
+      await refreshScene(emptySt.properties.active_style_id || "acs_journal_14_4pt");
+      toast("ok", "Started new empty study");
+    } catch (err) {
+      toast("error", `New empty study failed: ${errorText(err)}`);
+    }
+  }, [applyStudy, refreshScene, settleDrafts, toast]);
+
+  const handleLoadSampleStudyAspirin = useCallback(async () => {
+    try {
+      setHomeOpen(false);
+      const aspirinSmiles = "CC(=O)Oc1ccccc1C(=O)O";
+      const activeId = study?.active_id ?? propertiesRef.current.compound_id;
+      if (activeId) {
+        await renameCompound(activeId, "Aspirin").catch(() => undefined);
+      }
+      await loadSmiles(aspirinSmiles);
+      const st = await getStudyState();
+      if (st) applyStudy(st, false);
+      await refreshScene();
+      drawRef.current?.fitCamera();
+      scheduleRdkitRefresh();
+      const firstFix = devFixturesRef.current[0];
+      if (firstFix && activeModeRef.current === "spectra") {
+        const loaded = await openBruker1d(firstFix.path, false);
+        setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
+        void refreshMultipletsAndLinks();
+        void refreshCompoundSpectraFor();
+        void refreshStudy1DTraces();
+      }
+      toast("ok", "Loaded Sample Study (Aspirin)");
+    } catch (err) {
+      toast("error", `Load sample failed: ${errorText(err)}`);
+    }
+  }, [
+    applyStudy,
+    refreshCompoundSpectraFor,
+    refreshMultipletsAndLinks,
+    refreshScene,
+    refreshStudy1DTraces,
+    scheduleRdkitRefresh,
+    study?.active_id,
+    toast,
+  ]);
 
   const handleLoadMzmlPathRef = useRef<
     ((mzmlPath: string) => Promise<MzmlRunSummaryDto | null>) | null
@@ -2938,16 +3134,7 @@ export const App: React.FC = () => {
         if (cid) {
           try {
             const list = await listCompoundSpectra(cid);
-            const badges: CompoundSpectrumBadge[] = list.map((s) => ({
-              id: s.id,
-              kind: s.experiment ?? s.nucleus,
-              label: s.experiment ?? s.nucleus,
-              title: s.name,
-              solvent: s.solvent ?? undefined,
-              frequencyMhz: Number.isFinite(s.spectrometer_mhz)
-                ? Math.round(s.spectrometer_mhz)
-                : undefined,
-            }));
+            const badges: CompoundSpectrumBadge[] = list.map(spectrumSummaryToBadge);
             setSpectraByCompound((prev) => ({ ...prev, [cid]: badges }));
             const lcmsEntry = list.find((s) => s.dimension === "lcms" && s.source_path);
             if (lcmsEntry?.source_path) {
@@ -3946,24 +4133,8 @@ export const App: React.FC = () => {
     }
   }, [applyLoaded, refreshCompoundSpectraFor, refreshStudy1DTraces, toast]);
 
-  // Entering Spectra or Assign with nothing loaded opens the first built-in BMRB sample (when bundled).
-  useEffect(() => {
-    if ((activeMode !== "spectra" && activeMode !== "assign") || spectra.loadedFolder || autoLoadedRef.current) return;
-    const first = devFixtures[0];
-    if (!first) return;
-    autoLoadedRef.current = true;
-    spectraLoadSeqRef.current += 1;
-    const seq = spectraLoadSeqRef.current;
-    void openBruker1d(first.path, false)
-      .then((loaded) => {
-        if (seq !== spectraLoadSeqRef.current) return;
-        setSpectra((prev) => spectraPatchFromLoaded(loaded, prev));
-        void refreshMultipletsAndLinks();
-      })
-      .catch(() => {
-        autoLoadedRef.current = false;
-      });
-  }, [activeMode, devFixtures, refreshMultipletsAndLinks, spectra.loadedFolder]);
+  // Empty startup: never auto-load a sample spectrum silently on mode switch.
+  // Users can load data via Open NMR or click "Load Sample Study (Aspirin)".
 
   useEffect(() => {
     if (activeMode === "assign") {
@@ -4247,6 +4418,8 @@ export const App: React.FC = () => {
   );
 
   const handleFullSpectrum = useCallback(() => {
+    setManualPeakMode(false);
+    setPivotPickMode(false);
     setSpectra((prev) => ({
       ...prev,
       ppmLeft: prev.fullPpmLeft,
@@ -4299,25 +4472,30 @@ export const App: React.FC = () => {
 
   const handleAddStudyTraceToOverlay = useCallback(
     (traceId: string) => {
-      const tr = study1DTracesRef.current.find((t) => t.id === traceId);
+      const tr = study1DTracesRef.current.find(
+        (t) => uniqueStudyTraceKey(t) === traceId || t.id === traceId,
+      );
       if (!tr) {
         toast("error", "Selected study 1D trace is no longer available");
         return;
       }
       if (tr.ppm_points.length === 0 || tr.intensities.length === 0) {
-        toast("info", `${tr.label} has no 1D points to overlay`);
+        toast("info", `${tr.folder_name || tr.label} has no 1D points to overlay`);
         return;
       }
-      const label = `${tr.compound_label} · ${tr.label} (${tr.nucleus})`;
+      const uniqueId = uniqueStudyTraceKey(tr);
+      const folderOrLabel = tr.folder_name || tr.label;
+      const titleSuffix = tr.title ? ` — ${tr.title}` : "";
+      const label = `${tr.compound_label} · ${folderOrLabel}${titleSuffix} (${tr.nucleus})`;
       setOverlayTraces((prev) => {
-        if (prev.some((item) => item.id === tr.id)) {
-          return prev.map((item) => (item.id === tr.id ? { ...item, visible: true } : item));
+        if (prev.some((item) => item.id === uniqueId)) {
+          return prev.map((item) => (item.id === uniqueId ? { ...item, visible: true } : item));
         }
         const color = OVERLAY_TRACE_PALETTE[prev.length % OVERLAY_TRACE_PALETTE.length]!;
         return [
           ...prev,
           {
-            id: tr.id,
+            id: uniqueId,
             label,
             color,
             visible: true,
@@ -4869,10 +5047,6 @@ export const App: React.FC = () => {
     [autoAttachStudy1DProjectionsFor2D, refreshCompoundSpectraFor, toast],
   );
 
-  const handlePick2DFile = useCallback(() => {
-    void handleLoad2DSpectrum(undefined, false);
-  }, [handleLoad2DSpectrum]);
-
   const handleClearAll2DPeaks = useCallback(async () => {
     try {
       const updated = await nmrClear2DPeaks();
@@ -5409,6 +5583,244 @@ export const App: React.FC = () => {
     },
     [refreshMultipletsAndLinks, toast],
   );
+
+  const handlePickPeaksInRegion = useCallback(
+    async (ppmHigh: number, ppmLow: number, yThreshold: number) => {
+      try {
+        const nextPeaks = await spectraPickPeaksInRegion(ppmHigh, ppmLow, yThreshold);
+        if (Array.isArray(nextPeaks)) {
+          setManualPeaks(nextPeaks);
+          setDirty(true);
+          void refreshMultipletsAndLinks();
+          toast(
+            "ok",
+            `Picked peaks in δ ${ppmHigh.toFixed(2)}–${ppmLow.toFixed(2)} ppm (${nextPeaks.length} manual total)`,
+          );
+        }
+      } catch (err) {
+        toast("error", `Region peak pick failed: ${errorText(err)}`);
+      }
+    },
+    [refreshMultipletsAndLinks, toast],
+  );
+
+  const handleApply1DLinearPrediction = useCallback(
+    async (mode: string, order: number, forwardPoints: number, backwardPoints: number) => {
+      try {
+        const updated = await spectraSetLinearPrediction(
+          mode,
+          order,
+          forwardPoints,
+          backwardPoints,
+        );
+        setSpectra((prev) => ({
+          ...spectraPatchFromLoaded(updated, prev),
+          lpMode: updated.lp_mode ?? mode,
+          lpOrder: updated.lp_order ?? order,
+          lpForwardPoints: updated.lp_forward_points ?? forwardPoints,
+          lpBackwardPoints: updated.lp_backward_points ?? backwardPoints,
+        }));
+        setDirty(true);
+        invalidateAutoAssign();
+        void refreshMultipletsAndLinks();
+        void refreshStudy1DTraces();
+        toast("ok", mode === "off" ? "1D Linear Prediction disabled" : `Applied 1D LP (${mode}, order ${order})`);
+      } catch (err) {
+        toast("error", `1D Linear Prediction failed: ${errorText(err)}`);
+      }
+    },
+    [invalidateAutoAssign, refreshMultipletsAndLinks, refreshStudy1DTraces, toast],
+  );
+
+  const handleApply2DLinearPrediction = useCallback(
+    async (enabled: boolean, order: number, points: number) => {
+      try {
+        const rawUpdated = await nmrSet2dLinearPrediction(enabled, order, points);
+        const loaded = normalizeSpectrum2D(rawUpdated, rawUpdated.loaded_path || spectrum2DRef.current?.loaded_path || "2d");
+        setSpectrum2D(loaded);
+        setDirty(true);
+        const frameRes = await render2DFrameNmr2({
+          spectrum_id: loaded.id,
+          experiment: loaded.experiment,
+          base_level: Math.max(1e-4, (loaded.base_level || 0.12) * contourThresholdRef.current),
+          num_levels: contourLevelsRef.current,
+          include_negative: contourPolarityRef.current !== "positive",
+          f2_min_ppm: last2DViewportRef.current?.f2Low ?? loaded.f2_min_ppm,
+          f2_max_ppm: last2DViewportRef.current?.f2High ?? loaded.f2_max_ppm,
+          f1_min_ppm: last2DViewportRef.current?.f1Low ?? loaded.f1_min_ppm,
+          f1_max_ppm: last2DViewportRef.current?.f1High ?? loaded.f1_max_ppm,
+        });
+        setNmr2Frame(filterContourFrameByPolarity(frameRes.frame, contourPolarityRef.current));
+        toast("ok", enabled ? `Applied 2D F1 LP (order ${order}, +${points} pts)` : "2D F1 Linear Prediction disabled");
+      } catch (err) {
+        toast("error", `2D F1 Linear Prediction failed: ${errorText(err)}`);
+      }
+    },
+    [toast],
+  );
+
+  const displayLoaded2DSpectrum = useCallback(
+    async (rawLoaded: Spectrum2DLoadedDto, sourcePath: string) => {
+      const loaded = normalizeSpectrum2D(rawLoaded, sourcePath);
+      const shouldAutoPick = autoPick2DOnOpenRef.current;
+      const initialPeaks = shouldAutoPick ? adaptCrossPeaks2D(loaded.cross_peaks) : [];
+      setSpectrum2D(loaded);
+      setCrossPeaks2D(initialPeaks);
+      setIs2DView(true);
+      setHomeOpen(false);
+      setActiveMode("spectra");
+      setContourThreshold(1.0);
+      contourThresholdRef.current = 1.0;
+      last2DViewportRef.current = null;
+      setRequested2DView(null);
+      setActiveSpectrumId(loaded.id);
+      const [frameRes, peaksRes] = await Promise.all([
+        render2DFrameNmr2({
+          spectrum_id: loaded.id,
+          experiment: loaded.experiment,
+          base_level: Math.max(1e-4, loaded.base_level || 0.12),
+          num_levels: contourLevelsRef.current,
+          include_negative: contourPolarityRef.current !== "positive",
+          f2_min_ppm: loaded.f2_min_ppm,
+          f2_max_ppm: loaded.f2_max_ppm,
+          f1_min_ppm: loaded.f1_min_ppm,
+          f1_max_ppm: loaded.f1_max_ppm,
+        }),
+        shouldAutoPick
+          ? pick2DPeaks({ spectrum_id: loaded.id }).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      setNmr2Frame(filterContourFrameByPolarity(frameRes.frame, contourPolarityRef.current));
+      const pickedPeaks = shouldAutoPick ? adaptCrossPeaks2D(peaksRes) : [];
+      setCrossPeaks2D(pickedPeaks.length > 0 ? pickedPeaks : initialPeaks);
+      void autoAttachStudy1DProjectionsFor2D(loaded);
+    },
+    [autoAttachStudy1DProjectionsFor2D],
+  );
+
+  const handleOpenDetectedNmrSelection = useCallback(
+    async (sourcePath: string, selectedIds?: readonly string[]) => {
+      setNmrPickerState((prev) => (prev.open ? { ...prev, busy: true } : prev));
+      try {
+        const res = await spectraOpenDetectedNmr(
+          sourcePath,
+          selectedIds ?? null,
+          !autoPick2DOnOpenRef.current,
+        );
+        if (res.study) {
+          applyStudy(res.study, false);
+        }
+        const active1d = res.active_1d ?? res.opened_1d?.[0] ?? null;
+        const active2d = res.active_2d ?? res.opened_2d?.[0] ?? null;
+        if (res.active_dimension === "2d" || (active2d && !active1d)) {
+          if (active2d) {
+            await displayLoaded2DSpectrum(active2d, active2d.loaded_path || sourcePath);
+          }
+        } else if (active1d) {
+          setIs2DView(false);
+          applyLoaded(active1d);
+        } else if (active2d) {
+          await displayLoaded2DSpectrum(active2d, active2d.loaded_path || sourcePath);
+        }
+        setDirty(true);
+        void refreshCompoundSpectraFor();
+        void refreshStudy1DTraces();
+        const n1 = res.opened_1d?.length ?? (active1d ? 1 : 0);
+        const n2 = res.opened_2d?.length ?? (active2d ? 1 : 0);
+        toast(
+          "ok",
+          res.message ||
+            `Opened ${n1 + n2} NMR experiment${n1 + n2 === 1 ? "" : "s"}${n1 > 0 && n2 > 0 ? ` (${n1} 1D, ${n2} 2D)` : ""}`,
+        );
+        setNmrPickerState({ open: false, sourcePath: "", experiments: [], busy: false });
+      } catch (err) {
+        setNmrPickerState((prev) => ({ ...prev, busy: false }));
+        toast("error", `Open NMR failed: ${errorText(err)}`);
+      }
+    },
+    [applyLoaded, applyStudy, displayLoaded2DSpectrum, refreshCompoundSpectraFor, refreshStudy1DTraces, toast],
+  );
+
+  const handleScanAndOpenNmrPath = useCallback(
+    async (path: string) => {
+      const clean = path.trim();
+      if (!clean) return;
+      try {
+        const discovered = await spectraScanNmrPath(clean);
+        if (discovered.length === 1) {
+          await handleOpenDetectedNmrSelection(clean, [discovered[0]!.id]);
+          return;
+        }
+        if (discovered.length > 1) {
+          setHomeOpen(false);
+          setActiveMode("spectra");
+          setNmrPickerState({
+            open: true,
+            sourcePath: clean,
+            experiments: discovered,
+            busy: false,
+          });
+          return;
+        }
+      } catch {
+        // Fall through to legacy 1D/2D loaders if scan is unavailable
+      }
+      // Graceful fallback when scan finds 0 or backend command is unavailable
+      try {
+        const imp = await importBrukerPath(clean);
+        setIs2DView(false);
+        applyImport(imp);
+        void refreshCompoundSpectraFor();
+        void refreshStudy1DTraces();
+      } catch (err1d) {
+        try {
+          await handleLoad2DSpectrum(clean, true);
+        } catch {
+          toast("error", `Could not open NMR data at "${fileNameOf(clean)}": ${errorText(err1d)}`);
+        }
+      }
+    },
+    [
+      applyImport,
+      handleLoad2DSpectrum,
+      handleOpenDetectedNmrSelection,
+      refreshCompoundSpectraFor,
+      refreshStudy1DTraces,
+      toast,
+    ],
+  );
+
+  const handleOpenUnifiedNmrFolder = useCallback(async () => {
+    if (isDesktopNativeRuntime()) {
+      try {
+        const folder = await pick2DSpectrumPath(true);
+        if (!folder || !folder.trim()) return;
+        await handleScanAndOpenNmrPath(folder);
+      } catch (err) {
+        toast("error", `Open NMR folder failed: ${errorText(err)}`);
+      }
+      return;
+    }
+    await handlePickBruker(true);
+  }, [handlePickBruker, handleScanAndOpenNmrPath, toast]);
+
+  const handleOpenUnifiedNmrFiles = useCallback(async () => {
+    let paths: readonly string[] = [];
+    try {
+      paths = await pickBrukerFilesDialog();
+    } catch (err) {
+      toast("error", errorText(err));
+      return;
+    }
+    if (paths.length === 0) return;
+    if (paths.length === 1) {
+      await handleScanAndOpenNmrPath(paths[0]!);
+      return;
+    }
+    for (const p of paths) {
+      await handleScanAndOpenNmrPath(p);
+    }
+  }, [handleScanAndOpenNmrPath, toast]);
 
   const handleDeleteManualPeak = useCallback(
     async (peakId: string) => {
@@ -8393,6 +8805,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         case "study.save_as":
           await handleSave(true);
           return;
+        case "study.save_compound":
+          await handleSaveActiveCompound();
+          return;
         case "study.open":
           await handleOpen();
           return;
@@ -8452,6 +8867,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           await runAction("structure.cleanup_2d", undefined, "Clean 2D applied · ⌘Z to undo");
           return;
         case "spectra.phase_hud":
+          setManualPeakMode(false);
+          setPivotPickMode(false);
           setSpectra((p) => ({
             ...p,
             activeHud: p.activeHud === "phase" ? "none" : "phase",
@@ -8464,6 +8881,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           await handleAutoPhase();
           return;
         case "spectra.baseline_hud":
+          setManualPeakMode(false);
+          setPivotPickMode(false);
           setSpectra((p) => ({
             ...p,
             activeHud: p.activeHud === "baseline" ? "none" : "baseline",
@@ -8476,6 +8895,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           await handleSolventLockRef();
           return;
         case "spectra.manual_ref":
+          setManualPeakMode(false);
+          setPivotPickMode(false);
           setSpectra((p) => ({
             ...p,
             manualRefActive: !p.manualRefActive,
@@ -8488,6 +8909,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           await handleAnalyzeMultiplets();
           return;
         case "spectra.integrate_mode":
+          setManualPeakMode(false);
+          setPivotPickMode(false);
           setSpectra((p) => ({
             ...p,
             integrateActive: !p.integrateActive,
@@ -8508,7 +8931,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 integrateActive: false,
                 manualRefActive: false,
               }));
-              setStatusMessage("Manual peak mode: click to add peak · Shift+click or right-click to delete");
+              setStatusMessage("Manual peak mode: click to add · drag horizontally for threshold pick · Shift+click deletes · Esc exits");
             } else {
               setStatusMessage("Manual peak mode: OFF");
             }
@@ -8538,6 +8961,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           setSpectra((p) => ({ ...p, yScale: Math.max(0.15, p.yScale / 1.25) }));
           return;
         case "spectra.box_zoom":
+          setManualPeakMode(false);
+          setPivotPickMode(false);
           setSpectra((p) => ({
             ...p,
             boxZoomActive: !p.boxZoomActive,
@@ -8560,6 +8985,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           setSpectra((p) => ({ ...p, crosshairEnabled: !p.crosshairEnabled }));
           return;
         case "spectra.pointer":
+          setManualPeakMode(false);
+          setPivotPickMode(false);
           setSpectra((p) => ({
             ...p,
             boxZoomActive: false,
@@ -8600,6 +9027,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       handleOpenMzmlPicker,
       handleRunAutoAssign,
       handleSave,
+      handleSaveActiveCompound,
       handleSmartPaste,
       handleSolventLockRef,
       handleTogglePredictedShifts,
@@ -9094,51 +9522,14 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       return;
     }
 
-    toast("info", "Importing NMR data…");
+    toast("info", "Scanning NMR data…");
     void (async () => {
-      const collected: BrukerExperiment[] = [];
-      let lastImported: BrukerImport | null = null;
-      let succeededCount = 0;
-      const failures: Array<{ readonly name: string; readonly reason: string }> = [];
+      if (supportedNmrPaths.length === 1) {
+        await handleScanAndOpenNmrPath(supportedNmrPaths[0]!);
+        return;
+      }
       for (const p of supportedNmrPaths) {
-        try {
-          const imp = await importBrukerPath(p);
-          lastImported = imp;
-          succeededCount += 1;
-          for (const exp of imp.experiments ?? []) {
-            if (!collected.some((c) => c.path === exp.path)) collected.push(exp);
-          }
-        } catch (err) {
-          failures.push({ name: fileNameOf(p), reason: errorText(err) });
-        }
-      }
-      if (lastImported) {
-        applyLoaded(lastImported);
-        const found = collected.length > 0 ? collected : (lastImported.experiments ?? []);
-        setExperiments(found);
-        void refreshCompoundSpectraFor();
-        void refreshStudy1DTraces();
-      }
-      if (failures.length > 0) {
-        const failSummary = failures.map((f) => `${f.name} (${f.reason})`).join(", ");
-        if (succeededCount > 0) {
-          toast(
-            "error",
-            `Imported ${succeededCount} file${succeededCount === 1 ? "" : "s"} · ${failures.length} failed: ${failSummary}`,
-          );
-        } else {
-          toast("error", `Import failed (${failures.length}): ${failSummary}`);
-        }
-      } else if (lastImported) {
-        const foundCount = collected.length > 0 ? collected.length : (lastImported.experiments?.length ?? 0);
-        toast(
-          "ok",
-          succeededCount === 1
-            ? `Loaded ${lastImported.name} · ${lastImported.nucleus} ${lastImported.spectrometer_mhz.toFixed(0)} MHz${foundCount > 1 ? ` · ${foundCount} experiments found` : ""}`
-            : `Imported ${succeededCount} files · active: ${lastImported.name}`,
-        );
-      } else {
-        toast("error", "No supported structure or NMR file found in dropped items");
+        await handleScanAndOpenNmrPath(p);
       }
     })();
   };
@@ -9426,6 +9817,15 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
   }, []);
 
   const handleUpdateSpectra = useCallback((patch: Partial<SpectraState>) => {
+    if (
+      patch.boxZoomActive === true ||
+      patch.integrateActive === true ||
+      patch.manualRefActive === true ||
+      (patch.activeHud !== undefined && patch.activeHud !== "none")
+    ) {
+      setManualPeakMode(false);
+      setPivotPickMode(false);
+    }
     setSpectra((prev) => ({ ...prev, ...patch }));
   }, []);
 
@@ -9442,12 +9842,12 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
   );
 
   const handlePickBrukerFolder = useCallback(() => {
-    void handlePickBruker(true);
-  }, [handlePickBruker]);
+    void handleOpenUnifiedNmrFolder();
+  }, [handleOpenUnifiedNmrFolder]);
 
   const handlePickBrukerFile = useCallback(() => {
-    void handlePickBruker(false);
-  }, [handlePickBruker]);
+    void handleOpenUnifiedNmrFiles();
+  }, [handleOpenUnifiedNmrFiles]);
 
   const handleAutoPickMultiplets = useCallback(() => {
     void handleAnalyzeMultiplets();
@@ -9613,6 +10013,12 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           onOpenHome={() => setHomeOpen((v) => !v)}
           homeOpen={homeOpen}
           canvasEmpty={canvasEmpty}
+          includeRaw2d={includeRaw2d}
+          onToggleIncludeRaw2d={handleToggleIncludeRaw2d}
+          onSaveStudy={(saveAs) => void handleSave(saveAs)}
+          onSaveActiveCompound={() => void handleSaveActiveCompound()}
+          onOpenStudy={() => void handleOpen()}
+          onNewEmptyStudy={() => void handleNewEmptyStudy()}
         />
       )}
 
@@ -9746,6 +10152,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 setHomeOpen(false);
                 void requestOpen({ kind: "open_example", id });
               }}
+              onLoadSampleStudy={() => void handleLoadSampleStudyAspirin()}
             />
           </Suspense>
         )}
@@ -9861,6 +10268,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 onRenameCompound={handleRenameCompound}
                 onDuplicateCompound={handleDuplicateCompound}
                 onDeleteCompound={handleDeleteCompound}
+                onSaveCompound={(cid) => void handleSaveActiveCompound(cid)}
                 onInsertSample={(s) => {
                   void handleInsertSample(s);
                   if (isCompactMobile) setMobileToolsOpen(false);
@@ -9891,6 +10299,24 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
             defaultValue={DEFAULT_PANE_LAYOUT.treeWidth}
             onChange={(treeWidth) => updatePaneLayout({ treeWidth })}
           />
+        )}
+
+        {activeMode === "spectra" && spectraOnlyMode && (
+          <Suspense fallback={null}>
+            <SpectraNavigator
+              compounds={study?.compounds ?? []}
+              spectraByCompound={spectraByCompound}
+              activeSpectrumId={activeSpectrumId}
+              collapsed={spectraNavCollapsed}
+              onToggleCollapsed={() => setSpectraNavCollapsed((v) => !v)}
+              onNewCompound={handleNewCompound}
+              onSelectCompound={handleSelectCompound}
+              onSelectSpectrum={(cid, sid) => void handleSelectSpectrum(cid, sid)}
+              onSaveCompound={(cid) => void handleSaveActiveCompound(cid)}
+              onOpenNmrFolder={handlePickBrukerFolder}
+              onOpenNmrFiles={() => void handleOpenUnifiedNmrFiles()}
+            />
+          </Suspense>
         )}
 
         {effectiveShowToolRailInline && (
@@ -9976,12 +10402,23 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 onFindReactionConditions={() => openLookupWithMode("reactions")}
                 onCheckCompoundNovelty={() => openLookupWithMode("compound")}
               />
+              {canvasEmpty && !homeOpen && (
+                <div className="draw-empty-sample-cta" role="region" aria-label="Quick start structure">
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => void handleLoadSampleStudyAspirin()}
+                  >
+                    Load Sample Study (Aspirin)
+                  </button>
+                </div>
+              )}
             </>
           )}
 
           {activeMode === "spectra" && (
             <>
-              <div className="tool-options" role="toolbar" aria-label="Spectra workspace controls">
+              <div className="spectra-top-toolbar" role="toolbar" aria-label="Spectra workspace controls">
                 <button
                   type="button"
                   className={`tool-option ${!is2DView ? "is-active" : ""}`}
@@ -9996,33 +10433,35 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   aria-pressed={is2DView}
                   onClick={() => {
                     if (spectrum2D) setIs2DView(true);
-                    else void handleLoad2DSpectrum();
+                    else void handleOpenUnifiedNmrFolder();
                   }}
                 >
                   2D NMR{spectrum2D ? ` (${spectrum2D.experiment})` : ""}
                 </button>
+                <span className="tool-option-sep" aria-hidden="true" />
                 <button
                   type="button"
                   className="tool-option"
-                  onClick={() => void handleLoad2DSpectrum(undefined, true)}
-                  title="Load a 2D NMR folder (HSQC, HMBC, COSY, NOESY, TOCSY, DOSY)"
+                  onClick={handlePickBrukerFolder}
+                  title="Auto-detect 1D & 2D NMR experiments from any folder"
                 >
-                  Load 2D Folder…
+                  Open NMR Folder…
                 </button>
                 <button
                   type="button"
                   className="tool-option"
-                  onClick={handlePick2DFile}
-                  title="Open a 2D Bruker .zip archive or .ft2 file"
+                  onClick={() => void handleOpenUnifiedNmrFiles()}
+                  title="Auto-detect 1D & 2D NMR experiments from ZIP archives or spectrum files"
                 >
-                  Open 2D ZIP / File…
+                  Open NMR ZIP / File…
                 </button>
+                <span className="tool-option-sep" aria-hidden="true" />
                 <button
                   type="button"
                   className={`tool-option ${spectraOnlyMode ? "is-active" : ""}`}
                   aria-pressed={spectraOnlyMode}
                   onClick={() => handleToggleSpectraOnlyMode()}
-                  title="Full-width 1D/2D NMR mode (hides the Study/Structure sidebar)"
+                  title="Spectra-Only mode with collapsible Spectra Navigator"
                 >
                   Spectra-Only
                 </button>
@@ -10130,6 +10569,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 )}
               </div>
 
+              <div className="spectra-canvas-slot">
               <Suspense fallback={null}>
               {is2DView ? (
                 <Spectra2DCanvas
@@ -10164,7 +10604,14 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   requestedView={requested2DView}
                   subtitle={
                     spectrum2D
-                      ? `${spectrum2D.f2_mhz.toFixed(0)} MHz · ${spectrum2D.solvent || "CDCl3"}`
+                      ? [
+                          spectrum2D.folder_name,
+                          spectrum2D.title,
+                          `${spectrum2D.f2_mhz.toFixed(0)} MHz`,
+                          spectrum2D.solvent || "CDCl3",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
                       : undefined
                   }
                   onViewChange={handle2DViewChange}
@@ -10192,8 +10639,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onFullSpectrum={handleFullSpectrum}
                   onPickBrukerFolder={handlePickBrukerFolder}
                   onPickBrukerFile={handlePickBrukerFile}
-                  onPickBrukerFiles={() => void handlePickBrukerFiles()}
+                  onPickBrukerFiles={() => void handleOpenUnifiedNmrFiles()}
                   onOpenMultiVendorFile={() => void handleOpenMultiVendorSpectrum()}
+                  onLoadSampleStudy={() => void handleLoadSampleStudyAspirin()}
                   acqMeta={spectraAcqMeta}
                   onPreviewExperimental={() => setExpPreviewOpen(true)}
                   stackMode={stackMode}
@@ -10222,11 +10670,14 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                         integrateActive: false,
                         manualRefActive: false,
                       }));
-                      setStatusMessage("Manual peak mode: click to add peak · Shift+click or right-click to delete");
+                      setStatusMessage("Manual peak mode: click to add · drag horizontally for threshold pick · Shift+click deletes · Esc exits");
                     }
                   }}
                   manualPeaks={manualPeaks}
                   onAddManualPeak={(ppm) => void handleAddManualPeak(ppm)}
+                  onPickPeaksInRegion={(hi, lo, yThresh) =>
+                    void handlePickPeaksInRegion(hi, lo, yThresh)
+                  }
                   onDeleteManualPeak={(id) => void handleDeleteManualPeak(id)}
                   onClassifyMultipletFromPeaks={(multipletId, peakPpms) =>
                     void handleClassifyMultipletFromPeaks(multipletId, peakPpms)
@@ -10249,6 +10700,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 />
               )}
               </Suspense>
+              </div>
               {!is2DView && activeEicPlot && (
                 <EicChromatogramPanel
                   plot={activeEicPlot}
@@ -10262,7 +10714,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           {activeMode === "assign" && (
             is2DView ? (
               <div className="assign-workbench">
-                <div className="tool-options" role="toolbar" aria-label="2D assignment controls">
+                <div className="spectra-top-toolbar" role="toolbar" aria-label="2D assignment controls">
                   <button
                     type="button"
                     className="tool-option"
@@ -10776,9 +11228,9 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onLoadBrukerFolder={handleLoadBrukerFolder}
               onPickBrukerFolder={handlePickBrukerFolder}
               onPickBrukerFile={handlePickBrukerFile}
-              onPickBrukerFiles={() => void handlePickBrukerFiles()}
-              onLoad2DFolder={() => void handleLoad2DSpectrum(undefined, true)}
-              onOpen2DFile={handlePick2DFile}
+              onPickBrukerFiles={() => void handleOpenUnifiedNmrFiles()}
+              onLoad2DFolder={handlePickBrukerFolder}
+              onOpen2DFile={() => void handleOpenUnifiedNmrFiles()}
               experiments={experiments}
               onSelectExperiment={handleSelectExperimentClick}
               acqMeta={spectraAcqMeta}
@@ -10879,6 +11331,19 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               }}
               process2DBusy={process2DBusy}
               onRun2DProcess={handleRun2DProcess}
+              lp1DParams={{
+                mode: spectra.lpMode ?? "off",
+                order: spectra.lpOrder ?? 16,
+                forwardPoints: spectra.lpForwardPoints ?? 256,
+                backwardPoints: spectra.lpBackwardPoints ?? 3,
+              }}
+              onApply1DLinearPrediction={handleApply1DLinearPrediction}
+              lp2DParams={{
+                enabled: spectrum2D?.f1_lp_enabled ?? false,
+                order: spectrum2D?.f1_lp_order ?? 8,
+                points: spectrum2D?.f1_lp_points ?? 64,
+              }}
+              onApply2DLinearPrediction={handleApply2DLinearPrediction}
               external1DOptions={external1DOptions}
               selectedExternalF2Id={selectedExternalF2Id}
               selectedExternalF1Id={selectedExternalF1Id}
@@ -11299,6 +11764,21 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
             onClose={() => setKineticsModalOpen(false)}
             onImportFiles={handlePickBrukerFiles}
             onToast={toast}
+          />
+        </Suspense>
+      )}
+
+      {nmrPickerState.open && (
+        <Suspense fallback={null}>
+          <NmrExperimentPickerModal
+            open={nmrPickerState.open}
+            sourcePath={nmrPickerState.sourcePath}
+            experiments={nmrPickerState.experiments}
+            busy={nmrPickerState.busy}
+            onClose={() =>
+              setNmrPickerState({ open: false, sourcePath: "", experiments: [], busy: false })
+            }
+            onConfirm={(ids) => void handleOpenDetectedNmrSelection(nmrPickerState.sourcePath, ids)}
           />
         </Suspense>
       )}

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-set-linear-prediction"
+description = "Enables the spectra_set_linear_prediction command without any pre-configured scope."
+commands.allow = ["spectra_set_linear_prediction"]
+
+[[permission]]
+identifier = "deny-spectra-set-linear-prediction"
+description = "Denies the spectra_set_linear_prediction command without any pre-configured scope."
+commands.deny = ["spectra_set_linear_prediction"]

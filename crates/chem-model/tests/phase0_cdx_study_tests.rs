@@ -782,6 +782,9 @@ fn multi_compound_study_nmredata_sdf_exports_all_compounds_and_verifies_provenan
                 vendor: "bruker".to_owned(),
                 raw_ref: Some(format!("raw/{label}/fid")),
                 raw_sha256: sha256_hex(format!("fid-{label}").as_bytes()),
+                folder_name: None,
+                title: None,
+                raw_blob_key: None,
             },
             recipe: DspRecipe::default(),
             multiplets: vec![MultipletRecord {
@@ -798,6 +801,7 @@ fn multi_compound_study_nmredata_sdf_exports_all_compounds_and_verifies_provenan
                 j_hz: Vec::new(),
                 label: Some(format!("H1_{label}")),
             }],
+            manual_peaks: Vec::new(),
             raw_files: BTreeMap::new(),
         };
         cmpd.spectra.insert(spec.meta.id.clone(), spec);

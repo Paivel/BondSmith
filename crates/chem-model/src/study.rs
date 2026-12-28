@@ -362,6 +362,20 @@ pub struct DspRecipe {
     pub manual_delta_ppm: Option<f64>,
     #[serde(default)]
     pub flip_f1_sign: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lp_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lp_order: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lp_forward_points: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lp_backward_points: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f1_lp_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f1_lp_order: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f1_lp_points: Option<usize>,
 }
 
 impl Default for DspRecipe {
@@ -380,6 +394,13 @@ impl Default for DspRecipe {
             solvent_ref: None,
             manual_delta_ppm: None,
             flip_f1_sign: false,
+            lp_mode: None,
+            lp_order: None,
+            lp_forward_points: None,
+            lp_backward_points: None,
+            f1_lp_enabled: None,
+            f1_lp_order: None,
+            f1_lp_points: None,
         }
     }
 }
@@ -401,6 +422,26 @@ pub struct SpectrumMeta {
     /// Lowercase 64-character SHA-256 hex digest of the immutable raw FID file/archive.
     #[serde(default)]
     pub raw_sha256: String,
+    /// Original spectrometer acquisition folder name (e.g. `"10"`, `"sample_1H"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    /// Human-readable spectrum title (e.g. from Bruker `pdata/1/title` or user rename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Key into [`Study::raw_2d_blobs`] (`spectra_2d_raw/<key>`) for persisted raw 2D datasets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_blob_key: Option<String>,
+}
+
+/// Persisted manual peak marker stored alongside a spectrum (`spectra/<sid>/manual_peaks.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedManualPeak {
+    pub id: String,
+    pub ppm: f64,
+    #[serde(default)]
+    pub intensity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Persisted 1D NMR multiplet analysis record stored in `spectra/<sid>/multiplets.json`.
@@ -432,6 +473,8 @@ pub struct SpectrumRecord {
     pub recipe: DspRecipe,
     #[serde(default)]
     pub multiplets: Vec<MultipletRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_peaks: Vec<PersistedManualPeak>,
     /// Raw spectrometer files (e.g., `"fid"`, `"acqus"`, `"procs"`) stored separately under
     /// `spectra/<sid>/raw/<filename>` when permitted by [`RawDataPolicy`].
     #[serde(skip)]
@@ -912,6 +955,9 @@ pub struct Study {
     pub preview_svg: Option<String>,
     #[serde(default)]
     pub compounds: BTreeMap<String, Compound>,
+    /// Raw 2D binary blobs keyed by validated filename key, persisted under `spectra_2d_raw/<key>`.
+    #[serde(skip)]
+    pub raw_2d_blobs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Study {
@@ -922,6 +968,7 @@ impl Study {
             style: StyleDocument::default(),
             preview_svg: None,
             compounds: BTreeMap::new(),
+            raw_2d_blobs: BTreeMap::new(),
         }
     }
 

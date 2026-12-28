@@ -50,6 +50,12 @@ export interface TitleBarProps {
   readonly onOpenHome?: () => void;
   readonly homeOpen?: boolean;
   readonly canvasEmpty?: boolean;
+  readonly includeRaw2d?: boolean;
+  readonly onToggleIncludeRaw2d?: (include: boolean) => void;
+  readonly onSaveStudy?: (saveAs: boolean) => void;
+  readonly onSaveActiveCompound?: () => void;
+  readonly onOpenStudy?: () => void;
+  readonly onNewEmptyStudy?: () => void;
 }
 
 const SHORT_STYLE_CHIP: Record<StyleSheetId, string> = {
@@ -156,9 +162,16 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   onOpenHome,
   homeOpen = false,
   canvasEmpty = false,
+  includeRaw2d = true,
+  onToggleIncludeRaw2d,
+  onSaveStudy,
+  onSaveActiveCompound,
+  onOpenStudy,
+  onNewEmptyStudy,
 }) => {
-  const [openMenu, setOpenMenu] = useState<"none" | "style" | "export">("none");
+  const [openMenu, setOpenMenu] = useState<"none" | "file" | "style" | "export">("none");
   const menuHostRef = useRef<HTMLDivElement | null>(null);
+  const fileMenuHostRef = useRef<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {
     ensureTitleBarResponsiveStyles();
@@ -167,7 +180,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   useEffect(() => {
     if (openMenu === "none") return;
     const onPointerDown = (e: PointerEvent): void => {
-      if (menuHostRef.current && !menuHostRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const inRight = menuHostRef.current?.contains(target) ?? false;
+      const inFile = fileMenuHostRef.current?.contains(target) ?? false;
+      if (!inRight && !inFile) {
         setOpenMenu("none");
       }
     };
@@ -252,6 +268,111 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
               <path d="M2.5 7.5 8 2.8l5.5 4.7v6h-3.8V9.8H6.3v3.7H2.5v-6Z" />
             </svg>
           </button>
+        )}
+        {(onSaveStudy || onSaveActiveCompound || onOpenStudy || onNewEmptyStudy) && (
+          <div className="titlebar-popover-anchor" ref={fileMenuHostRef}>
+            <button
+              type="button"
+              className={`chrome-pill-btn ${openMenu === "file" ? "is-open" : ""}`}
+              onClick={() => setOpenMenu((m) => (m === "file" ? "none" : "file"))}
+              title="File & Save Study options (⌘S / ⇧⌘S / ⌥⌘S)"
+              aria-label="File menu"
+              aria-expanded={openMenu === "file"}
+            >
+              <span>File</span>
+              <span className="caret" aria-hidden="true">▾</span>
+            </button>
+            {openMenu === "file" && (
+              <div className="titlebar-popover file-popover" role="menu" aria-label="Study file menu">
+                {onNewEmptyStudy && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-action-row"
+                    onClick={() => {
+                      onNewEmptyStudy();
+                      setOpenMenu("none");
+                    }}
+                  >
+                    <span>New Empty Study</span>
+                  </button>
+                )}
+                {onOpenStudy && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-action-row"
+                    onClick={() => {
+                      onOpenStudy();
+                      setOpenMenu("none");
+                    }}
+                  >
+                    <span>Open Study…</span>
+                    <kbd>⌘O</kbd>
+                  </button>
+                )}
+                {(onNewEmptyStudy || onOpenStudy) && <div className="popover-divider" />}
+                {onSaveStudy && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="popover-action-row"
+                      onClick={() => {
+                        onSaveStudy(false);
+                        setOpenMenu("none");
+                      }}
+                    >
+                      <span>Save Study</span>
+                      <kbd>⌘S</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="popover-action-row"
+                      onClick={() => {
+                        onSaveStudy(true);
+                        setOpenMenu("none");
+                      }}
+                    >
+                      <span>Save Study As…</span>
+                      <kbd>⇧⌘S</kbd>
+                    </button>
+                  </>
+                )}
+                {onSaveActiveCompound && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-action-row"
+                    onClick={() => {
+                      onSaveActiveCompound();
+                      setOpenMenu("none");
+                    }}
+                  >
+                    <span>Save Active Compound…</span>
+                    <kbd>⌥⌘S</kbd>
+                  </button>
+                )}
+                {onToggleIncludeRaw2d && (
+                  <>
+                    <div className="popover-divider" />
+                    <label
+                      className="popover-checkbox-row"
+                      title="Embed raw 2D NMR matrices inside .chemz study archives so reopening restores full 2D spectra offline"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={includeRaw2d}
+                        onChange={(e) => onToggleIncludeRaw2d(e.target.checked)}
+                      />
+                      <span>Include raw 2D data in .chemz</span>
+                    </label>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         )}
         <div className="study-breadcrumb" data-tauri-drag-region title={dirty ? `${studyName} (unsaved changes)` : studyName}>
           {dirty && <span className="dirty-indicator" data-tauri-drag-region aria-label="Unsaved changes">●</span>}

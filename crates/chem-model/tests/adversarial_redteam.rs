@@ -736,6 +736,9 @@ fn p1_3_p2_3_dsp_recipe_fields_float_validation_and_package_hardening() {
             vendor: "bruker".to_owned(),
             raw_ref: None,
             raw_sha256: String::new(),
+            folder_name: None,
+            title: None,
+            raw_blob_key: None,
         },
         recipe: DspRecipe {
             auto_reference: false,
@@ -756,6 +759,7 @@ fn p1_3_p2_3_dsp_recipe_fields_float_validation_and_package_hardening() {
             j_hz: vec![],
             label: None,
         }],
+        manual_peaks: Vec::new(),
         raw_files: std::collections::BTreeMap::new(),
     };
     study

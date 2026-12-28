@@ -15,6 +15,8 @@ const FILE_COMMANDS: ReadonlySet<string> = new Set([
   "draw_import_file",
   "spectra_import_path",
   "spectra_load_overlay_path",
+  "spectra_scan_nmr_path",
+  "spectra_open_detected_nmr",
   "study_open_path",
   "nmr_load_2d_spectrum",
   "ms_load_mzml",

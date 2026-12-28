@@ -19,6 +19,9 @@ use crate::digital_filter::{
 };
 use crate::error::NmrDspError;
 use crate::fft::FftCache;
+use crate::linear_prediction::{
+    DEFAULT_LP_ORDER, LinearPredictionConfig, LinearPredictionMode, apply_linear_prediction_1d,
+};
 use crate::phase::{
     AutoPhaseConfig, AutoPhaseResult, NMR1_FLAG_AUTO_PHASED, NMR1_FLAG_BASELINE_APPLIED,
     NMR1_FLAG_SOLVENT_REFERENCED, PhaseParams, auto_phase_with_carrier, bin_real_viewport,
@@ -68,6 +71,10 @@ impl Default for SolventNotchConfig {
     }
 }
 
+fn default_lp_order() -> usize {
+    DEFAULT_LP_ORDER
+}
+
 /// Deterministic non-destructive 1D processing recipe.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DspRecipe1D {
@@ -97,6 +104,18 @@ pub struct DspRecipe1D {
     /// standard pipelines stay bit-exact on all BMRB / nmrglue oracle tests).
     #[serde(default)]
     pub solvent_notch: Option<SolventNotchConfig>,
+    /// Time-domain Burg AR linear prediction mode (disabled by default).
+    #[serde(default)]
+    pub lp_mode: LinearPredictionMode,
+    /// Burg AR linear prediction order (`0` resolves to `16`).
+    #[serde(default = "default_lp_order")]
+    pub lp_order: usize,
+    /// Number of complex points to extrapolate forward (`0..=8192`).
+    #[serde(default)]
+    pub lp_forward_points: usize,
+    /// Number of corrupted initial points to reconstruct backward (`0..=64`).
+    #[serde(default)]
+    pub lp_backward_points: usize,
 }
 
 impl Default for DspRecipe1D {
@@ -114,6 +133,10 @@ impl Default for DspRecipe1D {
             auto_reference: true,
             manual_shift_delta_ppm: 0.0,
             solvent_notch: None,
+            lp_mode: LinearPredictionMode::None,
+            lp_order: DEFAULT_LP_ORDER,
+            lp_forward_points: 0,
+            lp_backward_points: 0,
         }
     }
 }
@@ -177,6 +200,10 @@ impl DspRecipe1D {
             auto_reference: false,
             manual_shift_delta_ppm: 0.0,
             solvent_notch: None,
+            lp_mode: LinearPredictionMode::None,
+            lp_order: DEFAULT_LP_ORDER,
+            lp_forward_points: 0,
+            lp_backward_points: 0,
         };
         (recipe, warnings)
     }
@@ -1366,6 +1393,20 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
                 td_params.extend_from_slice(&off.to_bits().to_le_bytes());
             }
         }
+        td_params.push(match recipe.lp_mode {
+            LinearPredictionMode::None => 0,
+            LinearPredictionMode::Forward => 1,
+            LinearPredictionMode::Backward => 2,
+            LinearPredictionMode::BackwardAndForward => 3,
+        });
+        let eff_lp_order = if recipe.lp_order == 0 {
+            DEFAULT_LP_ORDER
+        } else {
+            recipe.lp_order
+        };
+        td_params.extend_from_slice(&(eff_lp_order as u64).to_le_bytes());
+        td_params.extend_from_slice(&(recipe.lp_forward_points as u64).to_le_bytes());
+        td_params.extend_from_slice(&(recipe.lp_backward_points as u64).to_le_bytes());
         let td_key = hash_stage(&raw_blake3, b"td_v2", &td_params);
 
         let td_tick = self.next_tick();
@@ -1416,6 +1457,15 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
                     );
                 }
             }
+            if recipe.lp_mode != LinearPredictionMode::None {
+                let lp_cfg = LinearPredictionConfig {
+                    mode: recipe.lp_mode,
+                    order: eff_lp_order,
+                    forward_points: recipe.lp_forward_points,
+                    backward_points: recipe.lp_backward_points,
+                };
+                work = apply_linear_prediction_1d(&work, &lp_cfg);
+            }
             if let Some(fcor) = recipe.fcor
                 && !matches!(recipe.digital_filter, DigitalFilterMode::ModeBTopSpinPostFft) {
                     apply_first_point_scale(&mut work, fcor);
@@ -1426,10 +1476,20 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
         };
 
         // Stage 2: Apodization + Zero-Fill + Bruker-ordered f64 FFT (+ Mode B post-FFT phase)
-        let si = recipe
+        let mut si = recipe
             .zero_fill_size
             .or_else(|| exp.procs().map(|p| p.si))
             .unwrap_or_else(|| next_pow2_min(td_cleaned.len().saturating_mul(2)));
+        if recipe.zero_fill_size.is_none()
+            && matches!(
+                recipe.lp_mode,
+                LinearPredictionMode::Forward | LinearPredictionMode::BackwardAndForward
+            )
+            && recipe.lp_forward_points > 0
+            && si < td_cleaned.len()
+        {
+            si = next_pow2_min(td_cleaned.len()).min(MAX_SI_POINTS);
+        }
         // `SI` comes from an untrusted `procs` file (or the recipe): `0` yields an empty spectrum
         // and a hostile `SI = 2^40` aborts the process on allocation failure.
         if si == 0 || si > MAX_SI_POINTS {
@@ -1682,5 +1742,32 @@ mod tests {
             expected.update(&z.im.to_le_bytes());
         }
         assert_eq!(hash_fid(&fid), *expected.finalize().as_bytes());
+    }
+
+    #[test]
+    fn pipeline_1d_linear_prediction_runs_and_invalidates_stage_hash() {
+        let exp = Bruker1D::read(bmrb_fixture("bmse000001_1H")).unwrap();
+        let mut pipe = Pipeline1D::new();
+
+        let base_recipe = DspRecipe1D {
+            manual_phase: Some(PhaseParams::default()),
+            baseline: BaselineMethod::None,
+            auto_reference: false,
+            ..DspRecipe1D::default()
+        };
+        let lp_recipe = DspRecipe1D {
+            lp_mode: LinearPredictionMode::BackwardAndForward,
+            lp_order: 16,
+            lp_forward_points: 256,
+            lp_backward_points: 4,
+            ..base_recipe.clone()
+        };
+
+        let base = pipe.process_bruker(&exp, &base_recipe).unwrap();
+        let with_lp = pipe.process_bruker(&exp, &lp_recipe).unwrap();
+
+        assert_ne!(base.stage_blake3, with_lp.stage_blake3);
+        assert!(with_lp.real.iter().all(|v| v.is_finite()));
+        assert_ne!(base.real.as_ref(), with_lp.real.as_ref());
     }
 }

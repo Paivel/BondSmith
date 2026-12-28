@@ -54,7 +54,7 @@ use spectra_io::mzml::{
     ChromatogramPeak, ChromatogramTrace, HrmsMatchReport, IsotopePeakMatch, MsSpectrum, Polarity,
 };
 
-use crate::backend::StudyStateDto;
+use crate::backend::{SpectraLoadedDto, StudyStateDto};
 
 /// Maximum path string length accepted by IPC file commands.
 pub const MAX_IPC_PATH_BYTES: usize = 4_096;
@@ -442,6 +442,16 @@ pub struct DspRecipe2DDto {
     pub group_delay_f2: f64,
     #[serde(default = "default_fcor_f1_opt", alias = "fcorF1")]
     pub fcor_f1: Option<f64>,
+    #[serde(default, alias = "f1LpEnabled")]
+    pub f1_lp_enabled: bool,
+    #[serde(default = "default_f1_lp_order_dto", alias = "f1LpOrder")]
+    pub f1_lp_order: usize,
+    #[serde(default, alias = "f1LpPoints")]
+    pub f1_lp_points: usize,
+}
+
+const fn default_f1_lp_order_dto() -> usize {
+    nmr_dsp::DEFAULT_LP_ORDER
 }
 
 impl Default for DspRecipe2DDto {
@@ -471,6 +481,9 @@ impl From<&DspRecipe2D> for DspRecipe2DDto {
             baseline_f1: r.baseline_f1,
             group_delay_f2: r.group_delay_f2,
             fcor_f1: Some(r.fcor_f1),
+            f1_lp_enabled: r.f1_lp_enabled,
+            f1_lp_order: r.f1_lp_order,
+            f1_lp_points: r.f1_lp_points,
         }
     }
 }
@@ -496,6 +509,9 @@ impl From<&DspRecipe2DDto> for DspRecipe2D {
             baseline_f1: dto.baseline_f1,
             group_delay_f2: dto.group_delay_f2,
             fcor_f1: dto.fcor_f1.unwrap_or(0.5),
+            f1_lp_enabled: dto.f1_lp_enabled,
+            f1_lp_order: dto.f1_lp_order,
+            f1_lp_points: dto.f1_lp_points,
             ..Self::default()
         }
     }
@@ -542,6 +558,12 @@ pub struct Process2DSpectrumRequestDto {
     pub group_delay_f2: Option<f64>,
     #[serde(default, alias = "fcorF1")]
     pub fcor_f1: Option<f64>,
+    #[serde(default, alias = "f1LpEnabled")]
+    pub f1_lp_enabled: Option<bool>,
+    #[serde(default, alias = "f1LpOrder")]
+    pub f1_lp_order: Option<usize>,
+    #[serde(default, alias = "f1LpPoints")]
+    pub f1_lp_points: Option<usize>,
 }
 
 impl Process2DSpectrumRequestDto {
@@ -571,6 +593,9 @@ impl Process2DSpectrumRequestDto {
             baseline_f1: self.baseline_f1.unwrap_or(base.baseline_f1),
             group_delay_f2: self.group_delay_f2.unwrap_or(base.group_delay_f2),
             fcor_f1: self.fcor_f1.unwrap_or(base.fcor_f1),
+            f1_lp_enabled: self.f1_lp_enabled.unwrap_or(base.f1_lp_enabled),
+            f1_lp_order: self.f1_lp_order.unwrap_or(base.f1_lp_order),
+            f1_lp_points: self.f1_lp_points.unwrap_or(base.f1_lp_points),
             f1_phase_explicit: base.f1_phase_explicit
                 || self.f1_ph0_deg.is_some()
                 || self.f1_ph1_deg.is_some(),
@@ -629,6 +654,10 @@ pub struct Spectrum2DSummaryDto {
     pub id: String,
     pub loaded_path: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub experiment: String,
     pub vendor: String,
     pub f2_nucleus: String,
@@ -652,8 +681,60 @@ pub struct Spectrum2DSummaryDto {
     pub f1_projection: Option<Projection1DTrackDto>,
     pub cross_peaks: Vec<CrossPeak2DDto>,
     pub recipe: DspRecipe2DDto,
+    #[serde(default)]
+    pub f1_lp_enabled: bool,
+    #[serde(default)]
+    pub f1_lp_order: usize,
+    #[serde(default)]
+    pub f1_lp_points: usize,
     pub warnings: Vec<String>,
     pub elapsed_ms: f64,
+}
+
+/// Discovered 1D or 2D NMR experiment returned by unified auto-detection scanning
+/// (`EngineCore::scan_nmr_path`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredNmrExperimentDto {
+    pub id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_entry: Option<String>,
+    pub folder_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expno: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `"1d"` or `"2d"`.
+    pub dimension: String,
+    pub nucleus: String,
+    pub experiment: String,
+    pub sf_mhz: f64,
+    pub spectrometer_mhz: f64,
+    pub solvent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulprog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+}
+
+/// Result of opening one or more auto-detected 1D/2D NMR experiments (`EngineCore::open_detected_nmr`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenDetectedNmrResultDto {
+    pub ok: bool,
+    pub opened_1d: Vec<SpectraLoadedDto>,
+    pub opened_2d: Vec<Spectrum2DSummaryDto>,
+    pub last_1d: Option<SpectraLoadedDto>,
+    pub last_2d: Option<Spectrum2DSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_1d: Option<SpectraLoadedDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_2d: Option<Spectrum2DSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_dimension: Option<String>,
+    pub errors: Vec<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -3043,6 +3124,9 @@ mod tests {
             baseline_f1: false,
             group_delay_f2: 67.98,
             fcor_f1: Some(0.5),
+            f1_lp_enabled: false,
+            f1_lp_order: nmr_dsp::DEFAULT_LP_ORDER,
+            f1_lp_points: 0,
         };
         let json = serde_json::to_string(&recipe).expect("serialize DspRecipe2DDto");
         assert!(json.contains("\"f2_apod\""));
