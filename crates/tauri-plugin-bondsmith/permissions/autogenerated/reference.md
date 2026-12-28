@@ -62,6 +62,10 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-add-integral-region`
 - `allow-spectra-delete-multiplet`
 - `allow-spectra-calibrate-integral`
+- `allow-spectra-update-integral-bias`
+- `allow-spectra-classify-multiplet-from-peaks`
+- `allow-spectra-get-study-1d-traces`
+- `allow-spectra-copy-to-compound`
 - `allow-spectra-draft-experimental`
 - `allow-spectra-export-figure`
 - `allow-spectra-set-view-state`
@@ -77,6 +81,7 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-nmr-process-2d-spectrum`
 - `allow-nmr-render-2d-frame-nmr2`
 - `allow-nmr-pick-2d-peaks`
+- `allow-nmr-clear-2d-peaks`
 - `allow-nmr-auto-assign-2d`
 - `allow-nmr-export-2d-figure`
 - `allow-nmr-compute-qnmr`
@@ -2188,6 +2193,32 @@ Denies the nmr_auto_assign_2d command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-nmr-clear-2d-peaks`
+
+</td>
+<td>
+
+Enables the nmr_clear_2d_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-clear-2d-peaks`
+
+</td>
+<td>
+
+Denies the nmr_clear_2d_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-nmr-compute-qnmr`
 
 </td>
@@ -2760,6 +2791,58 @@ Denies the spectra_calibrate_integral command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-spectra-classify-multiplet-from-peaks`
+
+</td>
+<td>
+
+Enables the spectra_classify_multiplet_from_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-classify-multiplet-from-peaks`
+
+</td>
+<td>
+
+Denies the spectra_classify_multiplet_from_peaks command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-copy-to-compound`
+
+</td>
+<td>
+
+Enables the spectra_copy_to_compound command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-copy-to-compound`
+
+</td>
+<td>
+
+Denies the spectra_copy_to_compound command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-spectra-delete-multiplet`
 
 </td>
@@ -2864,6 +2947,32 @@ Denies the spectra_get_multiplets command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-spectra-get-study-1d-traces`
+
+</td>
+<td>
+
+Enables the spectra_get_study_1d_traces command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-get-study-1d-traces`
+
+</td>
+<td>
+
+Denies the spectra_get_study_1d_traces command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-spectra-import-path`
 
 </td>
@@ -2935,6 +3044,32 @@ Enables the spectra_set_view_state command without any pre-configured scope.
 <td>
 
 Denies the spectra_set_view_state command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-update-integral-bias`
+
+</td>
+<td>
+
+Enables the spectra_update_integral_bias command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-update-integral-bias`
+
+</td>
+<td>
+
+Denies the spectra_update_integral_bias command without any pre-configured scope.
 
 </td>
 </tr>

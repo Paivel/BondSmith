@@ -542,7 +542,9 @@ test("every command the client sends exists in the engine or belongs to the nati
     "select_compound_spectrum",
     "set_layout_annotation_options",
     "spectra_pick_2d_dialog",
+    "spectra_pick_2d_file_dialog",
     "spectra_pick_batch_folder_dialog",
+    "spectra_pick_files_dialog",
     "spectra_pick_mzml_dialog",
     "write_autosave_snapshot",
   ]);
