@@ -364,6 +364,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           STAGE_DIR=""
@@ -544,6 +545,13 @@ jobs:
             rm -rf "$STAGE_DIR"
             STAGE_DIR=""
 
+            if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              TAR_PATH="release-artifacts/BondSmith-macOS-${ARCH}.app.tar.gz"
+              tar -czf "$TAR_PATH" -C "$(dirname "$APP_PATH")" "$(basename "$APP_PATH")"
+              TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" npx --yes @tauri-apps/cli@2 signer sign "$TAR_PATH"
+              test -s "${TAR_PATH}.sig"
+            fi
+
             if [ -n "$SIGN_IDENTITY" ]; then
               codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$DMG_PATH"
               if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
@@ -693,11 +701,25 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Sign Windows NSIS installer for Tauri updater (Ed25519)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          set -euo pipefail
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -f "release-artifacts/BondSmith-Windows-x64-Setup.exe" ]; then
+            npx --yes @tauri-apps/cli@2 signer sign "release-artifacts/BondSmith-Windows-x64-Setup.exe"
+            test -s "release-artifacts/BondSmith-Windows-x64-Setup.exe.sig"
+          fi
+
       - name: Build Linux x64 .deb & .AppImage with bundled libchem_rdkit.so & bondsmith-mcp wrapper
         if: runner.os == 'Linux'
         shell: bash
         env:
           NO_STRIP: 'true'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           chmod 0644 apps/desktop/src-tauri/libchem_rdkit/libchem_rdkit.so
@@ -800,6 +822,10 @@ jobs:
           assert_mcp_smoke "$APPIMG_MCP_OUT"
           cp "$DEB" release-artifacts/BondSmith-Linux-x64.deb
           cp "$APPIMG" release-artifacts/BondSmith-Linux-x64.AppImage
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" npx --yes @tauri-apps/cli@2 signer sign "release-artifacts/BondSmith-Linux-x64.AppImage"
+            test -s "release-artifacts/BondSmith-Linux-x64.AppImage.sig"
+          fi
           ls -lh release-artifacts/
 
       - name: Upload installer artifact
@@ -854,6 +880,55 @@ jobs:
           if [ -n "$MSI_MATCH" ] && [ -f "$MSI_MATCH" ]; then
             cp "$MSI_MATCH" "final-release/BondSmith-Windows-x64.msi"
             CHECKSUM_FILES+=("BondSmith-Windows-x64.msi")
+          fi
+          for updater_name in \
+            "BondSmith-macOS-arm64.app.tar.gz" \
+            "BondSmith-macOS-arm64.app.tar.gz.sig" \
+            "BondSmith-macOS-x64.app.tar.gz" \
+            "BondSmith-macOS-x64.app.tar.gz.sig" \
+            "BondSmith-Windows-x64-Setup.exe.sig" \
+            "BondSmith-Linux-x64.AppImage.sig"; do
+            U_MATCH=$(find dist-artifacts -type f -name "$updater_name" | head -n 1 || true)
+            if [ -n "$U_MATCH" ] && [ -f "$U_MATCH" ]; then
+              cp "$U_MATCH" "final-release/${updater_name}"
+              CHECKSUM_FILES+=("${updater_name}")
+            fi
+          done
+
+          node - "$TAG" "$GH_REPO" <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const [tag, repo] = process.argv.slice(2);
+          const version = tag.replace(/^v/, '');
+          const base = `https://github.com/${repo}/releases/download/${tag}`;
+          const dir = 'final-release';
+          const readSig = (file) => {
+            const p = path.join(dir, `${file}.sig`);
+            return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim() : null;
+          };
+          const platforms = {};
+          const add = (key, file) => {
+            if (!fs.existsSync(path.join(dir, file))) return;
+            const signature = readSig(file);
+            if (signature) platforms[key] = { signature, url: `${base}/${file}` };
+          };
+          add('darwin-aarch64', 'BondSmith-macOS-arm64.app.tar.gz');
+          add('darwin-x86_64', 'BondSmith-macOS-x64.app.tar.gz');
+          add('windows-x86_64', 'BondSmith-Windows-x64-Setup.exe');
+          add('linux-x86_64', 'BondSmith-Linux-x64.AppImage');
+          if (Object.keys(platforms).length > 0) {
+            const manifest = {
+              version,
+              notes: `BondSmith ${tag} — see GitHub Release notes for details.`,
+              pub_date: new Date().toISOString(),
+              platforms,
+            };
+            fs.writeFileSync(path.join(dir, 'latest.json'), JSON.stringify(manifest, null, 2) + '\n');
+            console.log(`Generated latest.json with platforms: ${Object.keys(platforms).join(', ')}`);
+          }
+          NODE
+          if [ -f "final-release/latest.json" ]; then
+            CHECKSUM_FILES+=("latest.json")
           fi
 
           python3 scripts/check_expansion_guardrails.py --strict

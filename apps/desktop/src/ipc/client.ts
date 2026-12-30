@@ -2836,6 +2836,12 @@ export async function appDownloadAndOpenUpdate(req: DownloadUpdateRequest): Prom
   return studioInvoke<DownloadUpdateResult>("app_download_and_open_update", { req });
 }
 
+export async function appInstallSignedUpdate(): Promise<void> {
+  if (isOsiMobileHost()) throw new Error("App updates on iOS are managed through the App Store / TestFlight");
+  if (!hasNativeBondSmithPlugin()) throw new Error(`Updating ${DESKTOP_ONLY}`);
+  await studioInvoke<void>("app_install_signed_update");
+}
+
 // =============================================================================
 // v0.3 · Direct CAD, Smart Import/Export, NMR Multiplets, Assign Links, AI Stream
 // =============================================================================

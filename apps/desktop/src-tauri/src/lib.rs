@@ -131,6 +131,8 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
         .unwrap_or_default();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(state)
         .manage(v05_session)
         .setup(move |app| {
@@ -402,6 +404,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             ai_bridge::mcp_install_client_config,
             ai_bridge::mcp_toggle_live_bridge,
             updater::app_check_update,
+            updater::app_install_signed_update,
             updater::app_download_and_open_update,
             updater::app_open_releases_page,
             updater::app_open_guide_book,

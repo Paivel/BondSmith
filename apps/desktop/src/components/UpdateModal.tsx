@@ -1,12 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import {
   appCheckUpdate,
   appDownloadAndOpenUpdate,
+  appInstallSignedUpdate,
   appOpenReleasesPage,
   RELEASES_PAGE_URL,
   type UpdateInfo,
 } from "../ipc/client";
+
+interface SignedUpdateProgressPayload {
+  readonly phase: "started" | "progress" | "finished";
+  readonly downloadedBytes: number;
+  readonly totalBytes?: number | null;
+}
 
 export const AUTO_CHECK_UPDATES_KEY = "bondsmith:autoCheckUpdates";
 export const LAST_UPDATE_CHECK_AT_KEY = "bondsmith:lastUpdateCheckAt";
@@ -68,10 +76,38 @@ function errorText(err: unknown): string {
 export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, currentVersion, info, onInfo, onToast }) => {
   const [checking, setChecking] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [progressText, setProgressText] = useState<string | null>(null);
   const [autoCheck, setAutoCheck] = useState<boolean>(readAutoCheckUpdates);
   const [result, setResult] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(open, dialogRef);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listen<SignedUpdateProgressPayload>("bondsmith:update-progress", (ev) => {
+      if (!active) return;
+      const p = ev.payload;
+      if (p.phase === "finished") {
+        setProgressText("Verifying Ed25519 signature & restarting…");
+      } else if (p.totalBytes && p.totalBytes > 0) {
+        const pct = Math.min(100, Math.round((p.downloadedBytes / p.totalBytes) * 100));
+        setProgressText(`Downloading signed update… ${pct}%`);
+      } else {
+        setProgressText("Downloading signed update…");
+      }
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -112,9 +148,41 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, current
   };
 
   const download = async (): Promise<void> => {
-    if (!info?.download_url || !info.sha256sums_url || !info.asset_name) return;
     setDownloading(true);
     setResult(null);
+    setProgressText("Checking Ed25519-signed release manifest…");
+    try {
+      await appInstallSignedUpdate();
+      setProgressText("Update installed — restarting…");
+      return;
+    } catch (signedErr) {
+      const msg = errorText(signedErr);
+      if (msg.startsWith("STRICT_OFFLINE_BLOCKED:")) {
+        setProgressText(null);
+        setResult(`Update blocked: ${msg}`);
+        onToast("error", "Updates are blocked in Strict Offline mode");
+        setDownloading(false);
+        return;
+      }
+      if (!msg.startsWith("NO_SIGNED_MANIFEST:") && !msg.startsWith("UP_TO_DATE:")) {
+        // Fall through to SHA-256 verified installer download if available; otherwise surface error.
+        if (!info?.download_url || !info.sha256sums_url || !info.asset_name) {
+          setProgressText(null);
+          setResult(`Signed update failed: ${msg}`);
+          onToast("error", `Update failed: ${msg}`);
+          setDownloading(false);
+          return;
+        }
+      }
+    }
+
+    setProgressText("Downloading SHA-256 verified installer…");
+    if (!info?.download_url || !info.sha256sums_url || !info.asset_name) {
+      setProgressText(null);
+      setResult("No signed updater manifest or platform installer found in this release.");
+      setDownloading(false);
+      return;
+    }
     try {
       const res = await appDownloadAndOpenUpdate({
         download_url: info.download_url,
@@ -129,6 +197,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, current
       setResult(`Download refused: ${errorText(err)}`);
       onToast("error", `Update download failed: ${errorText(err)}`);
     } finally {
+      setProgressText(null);
       setDownloading(false);
     }
   };
@@ -162,6 +231,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, current
         {info?.update_available && !info.download_url && (
           <p className="ai-warn">No installer for this platform in the release; use the releases page.</p>
         )}
+        {progressText && <p className="update-status">{progressText}</p>}
         {result && <p className="update-result">{result}</p>}
 
         <label className="update-auto">
@@ -198,9 +268,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ open, onClose, current
             type="button"
             className="chrome-pill-btn is-primary"
             onClick={() => void download()}
-            disabled={!canDownload || downloading || checking}
+            disabled={(!canDownload && !info?.update_available) || downloading || checking}
           >
-            {downloading ? "Downloading…" : "Download & Verify SHA-256"}
+            {downloading ? "Installing…" : "Install & Restart (Signed)"}
           </button>
         </div>
       </div>

@@ -60,8 +60,18 @@
         "mimeType": "application/vnd.bioforhumanity.bondsmith.archive"
       }
     ],
+    "createUpdaterArtifacts": false,
     "macOS": {
       "minimumSystemVersion": "13.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY4MjYyNzE2MkVEODM5RjIKUldUeU9kZ3VGaWNtK0xZT0VVOFQrSHluWThLRVQ0cndCQko1LzV4R1EzcjVaZXBXUHB0cmlHeisK",
+      "endpoints": [
+        "https://openscienceinfra.com/api/updates/bondsmith/latest.json",
+        "https://github.com/jameshyojaelee/BondSmith/releases/latest/download/latest.json"
+      ]
     }
   }
 }
