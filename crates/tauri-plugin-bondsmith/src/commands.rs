@@ -460,7 +460,12 @@ fn clear_study_session_and_snapshots(state: &BondSmithState, engine: &EngineCore
 pub fn document_open(path: String, state: BondSmith<'_>) -> Result<CompoundPropertiesDto, String> {
     let path = state.resolve_document_path(&path)?;
     state.with_engine(|e| {
-        let props = e.open_document(&path)?;
+        if let Some(existing_id) = e.find_open_file_by_path(&path) {
+            e.select_study_file(existing_id)?;
+            refresh_views(&state, e);
+            return Ok(e.properties.clone());
+        }
+        let props = e.open_in_new_file(|e| e.open_document(&path))?;
         clear_study_session_and_snapshots(&state, e);
         Ok(props)
     })
@@ -515,6 +520,12 @@ pub fn study_save_compound(
 pub fn study_open_path(path: String, state: BondSmith<'_>) -> Result<StudyStateDto, String> {
     let path = state.resolve_document_path(&path)?;
     state.with_engine(|e| {
+        if let Some(existing_id) = e.find_open_file_by_path(&path) {
+            e.select_study_file(existing_id)?;
+            refresh_views(&state, e);
+            let msg = format!("Switched to {}", e.document_name());
+            return Ok(e.study_state(msg));
+        }
         let study = e.open_in_new_file(|e| payload::open_study(e, &path))?;
         clear_study_session_and_snapshots(&state, e);
         Ok(study)
@@ -1021,9 +1032,12 @@ pub fn spectra_classify_multiplet_from_peaks(
 #[tauri::command]
 pub fn spectra_get_study_1d_traces(
     max_points: Option<usize>,
+    spectrum_id: Option<String>,
     state: BondSmith<'_>,
 ) -> Result<Vec<Study1DTraceDto>, String> {
-    state.with_engine(|e| Ok(e.get_study_1d_traces(max_points.unwrap_or(2048))))
+    state.with_engine(|e| {
+        Ok(e.get_study_1d_traces_filtered(max_points.unwrap_or(2048), spectrum_id.as_deref()))
+    })
 }
 
 #[tauri::command]

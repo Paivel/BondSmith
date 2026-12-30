@@ -357,6 +357,13 @@ fn validate_dsp_recipe_floats(cid: &str, sid: &str, recipe: &DspRecipe) -> Resul
         check_finite_f64(sr.delta_ppm, &format!("{pfx}:solvent_ref.delta_ppm"))?;
     }
     check_opt_finite_f64(recipe.manual_delta_ppm, &format!("{pfx}:manual_delta_ppm"))?;
+    check_opt_finite_f64(
+        recipe.vendor_shift_delta_ppm,
+        &format!("{pfx}:vendor_shift_delta_ppm"),
+    )?;
+    for (idx, &knot) in recipe.manual_baseline_knots_ppm.iter().enumerate() {
+        check_finite_f64(knot, &format!("{pfx}:manual_baseline_knots_ppm[{idx}]"))?;
+    }
     Ok(())
 }
 
@@ -1473,5 +1480,24 @@ mod reject_symlinks_tests {
     fn reject_symlinks_accepts_nonexistent_leaf_under_existing_temp_dir() {
         let p = std::env::temp_dir().join("bondsmith_nonexistent_probe_test.chemz");
         reject_symlinks(&p).expect("normal path under temp_dir must pass reject_symlinks");
+    }
+
+    #[test]
+    fn validate_dsp_recipe_floats_rejects_non_finite_manual_baseline_knots() {
+        let mut recipe = DspRecipe {
+            manual_baseline_knots_ppm: vec![10.0, f64::NAN, 0.0],
+            ..DspRecipe::default()
+        };
+        assert!(validate_dsp_recipe_floats("c1", "s1", &recipe).is_err());
+
+        recipe.manual_baseline_knots_ppm = vec![10.0, f64::INFINITY];
+        assert!(validate_dsp_recipe_floats("c1", "s1", &recipe).is_err());
+
+        recipe.manual_baseline_knots_ppm = vec![10.0, 5.0, 0.0];
+        recipe.vendor_shift_delta_ppm = Some(f64::NAN);
+        assert!(validate_dsp_recipe_floats("c1", "s1", &recipe).is_err());
+
+        recipe.vendor_shift_delta_ppm = Some(0.25);
+        assert!(validate_dsp_recipe_floats("c1", "s1", &recipe).is_ok());
     }
 }

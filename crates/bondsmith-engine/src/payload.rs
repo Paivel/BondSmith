@@ -412,6 +412,12 @@ fn import_as_new_study(engine: &mut EngineCore, path: &Path, ext: &str) -> Resul
     fresh.files = std::mem::take(&mut engine.files);
     fresh.canvas_clipboard = engine.canvas_clipboard.take();
     fresh.last_os_copy_scene_hash = engine.last_os_copy_scene_hash;
+    fresh.open_options = engine.open_options.clone();
+    fresh.autosave_enabled = engine.autosave_enabled;
+    fresh.sync_autosave_on_dirty = engine.sync_autosave_on_dirty;
+    fresh.recovery_pending = engine.recovery_pending;
+    fresh.autosave_throttle_secs = engine.autosave_throttle_secs;
+    fresh.autosave_dir_override = engine.autosave_dir_override.clone();
     fresh.snapshots = Arc::clone(&engine.snapshots);
     fresh.v05 = engine.v05.clone();
     fresh.v05.clear_study_session();

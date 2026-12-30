@@ -938,12 +938,10 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .opt("maxPoints")?
                 .or(args.opt("max_points")?)
                 .unwrap_or(2048);
-            let spectrum_id: Option<String> = args.opt("spectrumId")?;
-            let mut traces = e.get_study_1d_traces(max_points);
-            if let Some(id) = spectrum_id {
-                traces.retain(|t| t.spectrum_id == id);
-            }
-            reply(traces)
+            let spectrum_id: Option<String> = args
+                .opt("spectrumId")?
+                .or(args.opt("spectrum_id")?);
+            reply(e.get_study_1d_traces_filtered(max_points, spectrum_id.as_deref()))
         }
         "spectra_copy_to_compound" => {
             let spectrum_id: String = args

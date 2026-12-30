@@ -578,6 +578,7 @@ pub struct StudyUndoEntry {
     pub slots: Vec<CompoundSlot>,
     pub active_slot: usize,
     pub active_style_id: String,
+    pub spectrum_order: BTreeMap<String, Vec<String>>,
 }
 
 /// Persisted / analyzed 1D NMR multiplet exposed to the Spectra & Assign workbenches.
@@ -1529,11 +1530,25 @@ pub struct StudyStateDto {
 
 /// The open study files in display order. The active one has no parked engine: it IS the engine
 /// that holds this list.
-pub(crate) struct StudyFiles(Vec<(u32, Option<Box<EngineCore>>)>);
+pub(crate) struct StudyFiles {
+    entries: Vec<(u32, Option<Box<EngineCore>>)>,
+    next_file_id: u64,
+}
 
 impl Default for StudyFiles {
     fn default() -> Self {
-        Self(vec![(1, None)])
+        Self {
+            entries: vec![(1, None)],
+            next_file_id: 2,
+        }
+    }
+}
+
+impl StudyFiles {
+    fn alloc_id(&mut self) -> u32 {
+        let id = u32::try_from(self.next_file_id).unwrap_or(u32::MAX);
+        self.next_file_id = self.next_file_id.saturating_add(1);
+        id
     }
 }
 
@@ -2511,6 +2526,11 @@ impl EngineCore {
             active.extra_spectra = self.extra_spectra.clone();
             active.active_extra_spectrum_id = self.active_extra_spectrum_id.clone();
         }
+        let spectrum_order = self
+            .spectrum_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         StudyUndoEntry {
             seq: self.history_seq,
             last_select_seq: self.last_select_seq,
@@ -2518,6 +2538,7 @@ impl EngineCore {
             slots,
             active_slot: self.active_slot,
             active_style_id: self.active_style_id.clone(),
+            spectrum_order,
         }
     }
 
@@ -2591,6 +2612,10 @@ impl EngineCore {
         self.persisted_spectrum = None;
         self.extra_spectra.clear();
         self.active_extra_spectrum_id = None;
+        *self
+            .spectrum_order
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = entry.spectrum_order;
         self.activate(idx);
         desc
     }
@@ -4516,13 +4541,11 @@ impl EngineCore {
         }
     }
 
-    /// Resets the engine to a clean, empty single-compound study (`"Compound 1"`, empty canvas,
-    /// no spectra, no assignments, `dirty = false`, `document_path = None`).
     // ---- Several study files open at once ----
 
     pub fn study_files(&self) -> Vec<StudyFileDto> {
         self.files
-            .0
+            .entries
             .iter()
             .map(|(id, parked)| {
                 let engine = parked.as_deref().unwrap_or(self);
@@ -4551,6 +4574,41 @@ impl EngineCore {
             .collect()
     }
 
+    /// Returns `true` if any parked (non-active) open study file has unsaved changes.
+    #[must_use]
+    pub fn has_other_dirty_files(&self) -> bool {
+        self.files
+            .entries
+            .iter()
+            .any(|(_, parked)| parked.as_deref().is_some_and(|e| e.dirty))
+    }
+
+    fn canonical_path_key(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| crate::payload::resolve_system_symlink(path))
+    }
+
+    /// Returns the open file ID if `path` (canonicalized) is already open in `StudyFiles`
+    /// (active or parked).
+    #[must_use]
+    pub fn find_open_file_by_path(&self, path: &Path) -> Option<u32> {
+        let needle = Self::canonical_path_key(path);
+        self.files.entries.iter().find_map(|(fid, parked)| {
+            let engine = parked.as_deref().unwrap_or(self);
+            let doc_path = engine.document_path.as_deref()?;
+            (Self::canonical_path_key(doc_path) == needle).then_some(*fid)
+        })
+    }
+
+    fn find_parked_file_by_path(&self, path: &Path) -> Option<u32> {
+        let needle = Self::canonical_path_key(path);
+        self.files.entries.iter().find_map(|(fid, parked)| {
+            let engine = parked.as_deref()?;
+            let doc_path = engine.document_path.as_deref()?;
+            (Self::canonical_path_key(doc_path) == needle).then_some(*fid)
+        })
+    }
+
     /// An untouched blank study, which opening a file may replace.
     fn is_pristine(&self) -> bool {
         !self.dirty
@@ -4566,12 +4624,19 @@ impl EngineCore {
     /// not to a study (file list, clipboard, viewport snapshots, autosave switches) stays here.
     fn swap_study(&mut self, mut next: EngineCore) -> EngineCore {
         std::mem::swap(&mut self.files, &mut next.files);
-        next.snapshots = Arc::clone(&self.snapshots);
+        // Move the host's live `ViewportSnapshots` onto `next` and detach the parked engine so
+        // mutating a parked file can never overwrite the active 1D/2D/draw viewport snapshots.
+        std::mem::swap(&mut self.snapshots, &mut next.snapshots);
+        if Arc::ptr_eq(&self.snapshots, &next.snapshots) {
+            self.snapshots = Arc::new(crate::snapshots::ViewportSnapshots::new());
+        }
         // The host shares the session `Arc`, so exchange the contents and keep the `Arc` here.
         if let (Ok(mut a), Ok(mut b)) = (self.v05.inner.lock(), next.v05.inner.lock()) {
             std::mem::swap(&mut *a, &mut *b);
         }
         std::mem::swap(&mut self.v05, &mut next.v05);
+        next.v05.snapshots = Some(Arc::clone(&next.snapshots));
+        self.v05.snapshots = Some(Arc::clone(&self.snapshots));
         next.canvas_clipboard = self.canvas_clipboard.take();
         next.last_os_copy_scene_hash = self.last_os_copy_scene_hash;
         next.open_options = self.open_options.clone();
@@ -4583,6 +4648,7 @@ impl EngineCore {
         next.autosave_epoch = self.autosave_epoch.max(next.autosave_epoch).wrapping_add(1);
         let previous = std::mem::replace(self, next);
         self.invalidate_bsds_snapshot();
+        self.snapshots.clear_nmr2();
         self.sync_nmr1_snapshot();
         previous
     }
@@ -4591,37 +4657,57 @@ impl EngineCore {
     pub fn select_study_file(&mut self, id: u32) -> Result<(), String> {
         let at = self
             .files
-            .0
+            .entries
             .iter()
             .position(|(fid, _)| *fid == id)
             .ok_or_else(|| format!("study file {id} is not open"))?;
-        let Some(next) = self.files.0[at].1.take() else {
+        let Some(next) = self.files.entries[at].1.take() else {
             return Ok(()); // already active
         };
         // Two entries are empty now; the first that is not `at` belongs to the current study.
         let current = self
             .files
-            .0
+            .entries
             .iter()
             .enumerate()
             .position(|(i, (_, parked))| i != at && parked.is_none())
             .ok_or_else(|| "no active study file".to_owned())?;
         let previous = self.swap_study(*next);
-        self.files.0[current].1 = Some(Box::new(previous));
+        self.files.entries[current].1 = Some(Box::new(previous));
         Ok(())
     }
 
     fn study_file_mut(&mut self, id: u32) -> Result<&mut EngineCore, String> {
         let at = self
             .files
-            .0
+            .entries
             .iter()
             .position(|(fid, _)| *fid == id)
             .ok_or_else(|| format!("study file {id} is not open"))?;
-        if self.files.0[at].1.is_none() {
+        if self.files.entries[at].1.is_none() {
             return Ok(self);
         }
-        self.files.0[at].1.as_deref_mut().ok_or_else(|| format!("study file {id} is not open"))
+        self.files.entries[at]
+            .1
+            .as_deref_mut()
+            .ok_or_else(|| format!("study file {id} is not open"))
+    }
+
+    /// Saves a specific open study file by ID (focusing it if parked, or returning an error if it
+    /// was closed before the save completed — guarding async save dialogs against TOCTOU).
+    pub fn save_study_file_with_options(
+        &mut self,
+        id: u32,
+        path: &Path,
+        include_raw_2d: bool,
+    ) -> Result<StudySaveReceiptDto, String> {
+        if !self.files.entries.iter().any(|(fid, _)| *fid == id) {
+            return Err(format!("study file {id} was closed before saving"));
+        }
+        if self.active_file_id() != id {
+            self.select_study_file(id)?;
+        }
+        self.save_study_with_options(path, include_raw_2d)
     }
 
     /// Moves a spectrum with its analysis to a compound of another open file, before `before_id`
@@ -4652,6 +4738,7 @@ impl EngineCore {
         // The source compound joins the target study just for the move between compounds.
         let target = self.study_file_mut(target_file)?;
         target.slot_index(target_compound.trim())?;
+        let _ = target.list_compound_spectra(Some(target_compound));
         target.push_study_undo("Move spectrum from another file");
         target.slots.push(carrier);
         let moved = target.move_spectrum(spectrum_id, INCOMING, target_compound, before_id);
@@ -4673,7 +4760,7 @@ impl EngineCore {
             }
         };
         self.study_file_mut(source_file)?.remove_spectrum(spectrum_id, source_compound)?;
-        // A parked file shares the viewport snapshots, so publish the visible study again.
+        // Refresh the active study's viewport snapshots if it was modified by the cross-file move.
         self.invalidate_bsds_snapshot();
         self.sync_nmr1_snapshot();
         Ok(moved)
@@ -4688,16 +4775,18 @@ impl EngineCore {
         fresh.active_style_id = self.active_style_id.clone();
         fresh.new_empty_study();
         fresh.dirty = false;
-        let current = self.files.0.iter().position(|(_, parked)| parked.is_none());
-        let id = self.files.0.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+        let current = self.files.entries.iter().position(|(_, parked)| parked.is_none());
+        let id = self.files.alloc_id();
         let previous = self.swap_study(fresh);
         if let Some(current) = current {
-            self.files.0[current].1 = Some(Box::new(previous));
+            self.files.entries[current].1 = Some(Box::new(previous));
         }
-        self.files.0.push((id, None));
+        self.files.entries.push((id, None));
     }
 
     /// Runs `open` in a file of its own. When it fails, the study that was active comes back.
+    /// If the opened study's canonicalized `document_path` is already open in another tab,
+    /// closes the temporary tab and focuses the existing file instead of creating a duplicate.
     pub fn open_in_new_file<T>(
         &mut self,
         open: impl FnOnce(&mut EngineCore) -> Result<T, String>,
@@ -4709,39 +4798,59 @@ impl EngineCore {
         if result.is_err() && opened != before {
             self.close_study_file(opened)?;
             self.select_study_file(before)?;
+            return result;
+        }
+        if result.is_ok()
+            && opened != before
+            && let Some(existing_id) = self
+                .document_path
+                .as_deref()
+                .and_then(|p| self.find_parked_file_by_path(p))
+        {
+            self.close_study_file(opened)?;
+            self.select_study_file(existing_id)?;
         }
         result
     }
 
-    fn active_file_id(&self) -> u32 {
-        self.files.0.iter().find(|(_, parked)| parked.is_none()).map_or(1, |(id, _)| *id)
+    /// Returns the monotonic identifier of the currently active study file.
+    #[must_use]
+    pub fn active_file_id(&self) -> u32 {
+        self.files
+            .entries
+            .iter()
+            .find(|(_, parked)| parked.is_none())
+            .map_or(1, |(id, _)| *id)
     }
 
     /// Closes a file without saving. Closing the active one shows its neighbour; the last one
-    /// leaves a blank study.
+    /// leaves a blank study with a fresh monotonic ID.
     pub fn close_study_file(&mut self, id: u32) -> Result<(), String> {
         let at = self
             .files
-            .0
+            .entries
             .iter()
             .position(|(fid, _)| *fid == id)
             .ok_or_else(|| format!("study file {id} is not open"))?;
-        if self.files.0.len() == 1 {
+        if self.files.entries.len() == 1 {
             let mut fresh = EngineCore::new();
             fresh.active_style_id = self.active_style_id.clone();
             fresh.new_empty_study();
             fresh.dirty = false;
             let _ = self.swap_study(fresh);
+            self.files.entries[0].0 = self.files.alloc_id();
             return Ok(());
         }
-        if self.files.0[at].1.is_none() {
-            let neighbour = if at + 1 < self.files.0.len() { at + 1 } else { at - 1 };
-            self.select_study_file(self.files.0[neighbour].0)?;
+        if self.files.entries[at].1.is_none() {
+            let neighbour = if at + 1 < self.files.entries.len() { at + 1 } else { at - 1 };
+            self.select_study_file(self.files.entries[neighbour].0)?;
         }
-        self.files.0.remove(at);
+        self.files.entries.remove(at);
         Ok(())
     }
 
+    /// Resets the engine to a clean, empty single-compound study (`"Compound 1"`, empty canvas,
+    /// no spectra, no assignments, `dirty = false`, `document_path = None`).
     pub fn new_empty_study(&mut self) -> StudyStateDto {
         let style_id = self.active_style_id.clone();
         self.slots = vec![CompoundSlot {
@@ -5113,6 +5222,7 @@ impl EngineCore {
         }
 
         let moved_id = if source_idx == target_idx {
+            self.push_study_undo("Reorder spectra");
             spectrum_id.to_owned()
         } else {
             let known: Vec<String> = self
@@ -5814,7 +5924,7 @@ impl EngineCore {
         self.dirty = false;
         self.last_autosave_at = None;
         self.autosave_epoch = self.autosave_epoch.wrapping_add(1);
-        if self.autosave_enabled && !self.recovery_pending {
+        if self.autosave_enabled && !self.recovery_pending && !self.has_other_dirty_files() {
             let _ = match self.autosave_dir_override.as_deref() {
                 Some(dir) => Self::discard_autosave_recovery_in(dir),
                 None => default_autosave_recovery_dir()
@@ -6093,8 +6203,19 @@ impl EngineCore {
     }
 
     /// Discards any crash-recovery snapshot in the private per-user recovery directory and clears
-    /// `recovery_pending`.
+    /// `recovery_pending`. Preserves recovery on disk while any other open study file is dirty.
     pub fn discard_autosave_recovery(&mut self) -> Result<ActionReceipt, String> {
+        let started = Instant::now();
+        if self.has_other_dirty_files() {
+            self.recovery_pending = false;
+            self.autosave_epoch = self.autosave_epoch.wrapping_add(1);
+            return Ok(ActionReceipt {
+                ok: true,
+                message: "Preserved autosave recovery while another open study has unsaved changes"
+                    .to_owned(),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
         let dir = match self.autosave_dir_override.clone() {
             Some(d) => d,
             None => default_autosave_recovery_dir()?,
@@ -7228,8 +7349,10 @@ impl EngineCore {
         mark_dirty: bool,
     ) -> Result<SpectraLoadedDto, String> {
         let mut recipe = self.open_options.recipe(&exp);
-        // A folder without `1r` is processed from its FID.
+        // A folder without `1r` is processed from its FID; a `1r`-only folder without a raw FID
+        // stays in editable mode because the Reprocessed/TopSpin switch is hidden without a FID.
         recipe.use_pdata = self.open_options.use_topspin
+            && exp.has_fid()
             && exp.pdata_1r_available()
             && load_topspin_data(&mut exp, &BTreeMap::new()).is_ok();
         let processed = self.pipeline.process_bruker(&exp, &recipe).map_err(|e| {
@@ -7446,7 +7569,8 @@ impl EngineCore {
             return Err("no Bruker 1D spectrum loaded".to_owned());
         };
         let was_topspin = shows_topspin(&session.exp, &session.recipe);
-        let topspin = !req.restart && req.use_topspin.unwrap_or(was_topspin);
+        let topspin =
+            !req.restart && session.exp.has_fid() && req.use_topspin.unwrap_or(was_topspin);
         if topspin && req.changes_processing() {
             return Err(TOPSPIN_SHOWN.to_owned());
         }
@@ -9440,6 +9564,20 @@ impl EngineCore {
             m.ppm_center = m.lines_hz[0] / sf;
         } else {
             m.multiplicity = "m".to_owned();
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &hz in &m.lines_hz {
+                let p = hz / sf;
+                if p.is_finite() {
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+            }
+            if lo.is_finite()
+                && hi.is_finite()
+                && (!m.ppm_center.is_finite() || m.ppm_center < lo || m.ppm_center > hi)
+            {
+                m.ppm_center = 0.5 * (lo + hi);
+            }
         }
     }
 
@@ -9577,12 +9715,23 @@ impl EngineCore {
         Ok(self.get_multiplets())
     }
 
-    /// Returns downsampled (`<= max_points.clamp(256, 8192)`, default `2048` when `0`) 1D NMR
+    /// Returns downsampled (`<= max_points.clamp(256, 1 << 20)`, default `2048` when `0`) 1D NMR
     /// traces for the active 1D spectrum AND every stored 1D spectrum across all compounds in
     /// the study (`self.slots`, `self.extra_spectra`) for Overlay & 2D Projections
     /// (Issues #10, #13).
     #[must_use]
     pub fn get_study_1d_traces(&self, max_points: usize) -> Vec<Study1DTraceDto> {
+        self.get_study_1d_traces_filtered(max_points, None)
+    }
+
+    /// Returns downsampled 1D NMR traces, optionally filtered to a single `spectrum_id` BEFORE
+    /// allocating or downsampling any non-matching spectra in the study.
+    #[must_use]
+    pub fn get_study_1d_traces_filtered(
+        &self,
+        max_points: usize,
+        spectrum_id: Option<&str>,
+    ) -> Vec<Study1DTraceDto> {
         let limit = if max_points == 0 {
             2048
         } else {
@@ -9614,6 +9763,7 @@ impl EngineCore {
             };
 
             if let Some(sess) = bruker_opt
+                && spectrum_id.is_none_or(|wanted| wanted == sess.spectrum_id)
                 && seen_ids.insert((compound_id.clone(), sess.spectrum_id.clone()))
             {
                 let is_active = is_active_slot && active_extra_id.is_none();
@@ -9643,6 +9793,9 @@ impl EngineCore {
 
             for rec in extras {
                 if rec.kind != CompoundSpectrumKind::Nmr1D {
+                    continue;
+                }
+                if spectrum_id.is_some_and(|wanted| wanted != rec.id) {
                     continue;
                 }
                 let Some(sess) = rec.live_1d.as_ref() else {
@@ -12733,9 +12886,10 @@ fn resolve_bruker_path(raw: &str) -> PathBuf {
     candidate
 }
 
-/// Whether [`Pipeline1D::process_bruker`] shows `1r` for this recipe.
+/// Whether [`Pipeline1D::process_bruker`] shows TopSpin `1r` as a read-only vendor view.
+/// `1r`-only experiments (without raw FID) stay editable rather than locked behind `TOPSPIN_SHOWN`.
 fn shows_topspin(exp: &Bruker1D, recipe: &DspRecipe1D) -> bool {
-    recipe.use_pdata && exp.processed.as_ref().is_some_and(|p| !p.real.is_empty())
+    recipe.use_pdata && exp.has_fid() && exp.processed.as_ref().is_some_and(|p| !p.real.is_empty())
 }
 
 /// Reads `1r` of a spectrum opened without it: from its folder or, when that is gone, from the
@@ -14901,10 +15055,8 @@ fn dsp_recipe_to_model(recipe: &DspRecipe1D, processed: &Processed1D, zf_factor:
             max_iter,
         } => BaselineParams {
             method: ModelBaselineMethod::Arpls,
-            // `0` is read back as "automatic"; nothing was estimated while `1r` was shown.
-            lambda: lambda.unwrap_or_else(|| {
-                if recipe.use_pdata { 0.0 } else { processed.baseline.lambda.max(1.0e5) }
-            }),
+            // Package validation requires `baseline.lambda > 0.0` even while `1r` is shown.
+            lambda: lambda.unwrap_or_else(|| processed.baseline.lambda.max(1.0e5)),
             ratio,
             max_iter: (max_iter.max(1)) as u32,
         },
@@ -15200,7 +15352,8 @@ fn restore_bruker_session_from_record(
     })?;
 
     let (mut recipe, zf_factor) = dsp_recipe_from_model(&spec.recipe, &exp);
-    recipe.use_pdata = recipe.use_pdata && load_topspin_data(&mut exp, &raw_files).is_ok();
+    recipe.use_pdata =
+        recipe.use_pdata && exp.has_fid() && load_topspin_data(&mut exp, &raw_files).is_ok();
     let mut manual_baseline_knots_ppm = spec.recipe.manual_baseline_knots_ppm.clone();
     manual_baseline_knots_ppm.retain(|k| k.is_finite());
     manual_baseline_knots_ppm.truncate(256);
@@ -20489,6 +20642,547 @@ mod tests {
         assert!(opened_zip.errors.is_empty(), "zip errors: {:?}", opened_zip.errors);
         assert_eq!(opened_zip.opened_1d.len(), 1);
         assert_eq!(opened_zip.opened_2d.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr17_multi_file_open_dedup_select_close_monotonic_ids_and_save_toctou() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr17-multifile-{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path_a = tmp.join("study_a.chemz");
+        let path_b = tmp.join("study_b.chemz");
+
+        // Create two distinct `.chemz` studies on disk.
+        let mut maker = EngineCore::new();
+        maker.rename_compound("cmpd_001", "Alpha").unwrap();
+        maker.save_study(&path_a).unwrap();
+        let mut maker_b = EngineCore::new();
+        maker_b.rename_compound("cmpd_001", "Beta").unwrap();
+        maker_b.save_study(&path_b).unwrap();
+
+        let mut e = EngineCore::new();
+        e.new_empty_study();
+        e.open_in_new_file(|eng| eng.open_document(&path_a)).unwrap();
+        let id_a = e.active_file_id();
+        assert_eq!(e.study_files().len(), 1);
+        assert_eq!(e.properties.label, "Alpha");
+
+        e.open_in_new_file(|eng| eng.open_document(&path_b)).unwrap();
+        let id_b = e.active_file_id();
+        assert_ne!(id_a, id_b);
+        assert_eq!(e.study_files().len(), 2);
+        assert_eq!(e.properties.label, "Beta");
+
+        // Re-opening `study_a.chemz` via a non-canonical path (`./study_a.chemz`) must focus
+        // the existing tab instead of opening a duplicate tab bound to the same path.
+        let non_canonical_a = tmp.join(".").join("study_a.chemz");
+        e.open_in_new_file(|eng| eng.open_document(&non_canonical_a))
+            .unwrap();
+        assert_eq!(e.study_files().len(), 2, "must not duplicate already-open .chemz");
+        assert_eq!(e.active_file_id(), id_a, "must focus existing file tab");
+        assert_eq!(e.properties.label, "Alpha");
+
+        // Also test find_open_file_by_path finds both active and parked files.
+        assert_eq!(e.find_open_file_by_path(&non_canonical_a), Some(id_a));
+        assert_eq!(e.find_open_file_by_path(&path_b), Some(id_b));
+
+        // Save dialog TOCTOU helper: saving parked `id_b` by ID saves `id_b` (not `id_a`).
+        let path_b_copy = tmp.join("study_b_copy.chemz");
+        e.save_study_file_with_options(id_b, &path_b_copy, true).unwrap();
+        assert_eq!(e.active_file_id(), id_b);
+        assert_eq!(e.properties.label, "Beta");
+
+        // Closing the highest-ID file (`id_b`) and creating a new file must allocate a strictly
+        // greater monotonic ID, never reusing `id_b`.
+        e.close_study_file(id_b).unwrap();
+        assert_eq!(e.study_files().len(), 1);
+        assert_eq!(e.active_file_id(), id_a);
+
+        // Attempting to save the closed file ID must fail cleanly.
+        assert!(
+            e.save_study_file_with_options(id_b, &path_b, true).is_err(),
+            "saving a closed file ID must return an error"
+        );
+
+        e.new_study_file();
+        let id_c = e.active_file_id();
+        assert!(
+            id_c > id_b,
+            "monotonic counter must not reuse closed highest ID ({id_c} vs {id_b})"
+        );
+
+        // Closing the last remaining file also retires its ID.
+        e.close_study_file(id_a).unwrap();
+        e.close_study_file(id_c).unwrap();
+        let id_after_last_close = e.active_file_id();
+        assert!(
+            id_after_last_close > id_c,
+            "closing the last file must allocate a fresh monotonic ID"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr17_parked_engine_detached_snapshots_and_nmr2_cleared_on_swap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr17-snapshots-{}",
+            Uuid::now_v7().simple()
+        ));
+        let spec_a = tmp.join("file1_spec/1");
+        let spec_b = tmp.join("file2_spec/1");
+        let spec_c = tmp.join("file1_spec_extra/1");
+        write_synthetic_bruker_1d_dir(&spec_a, "File1 Spec A", 7.20);
+        write_synthetic_bruker_1d_dir(&spec_b, "File2 Spec B", 3.50);
+        write_synthetic_bruker_1d_dir(&spec_c, "File1 Spec C", 1.25);
+
+        let mut e = EngineCore::new();
+        let host_snaps = e.viewport_snapshots();
+        e.open_bruker_1d(spec_a.to_str().unwrap()).unwrap();
+        e.open_bruker_1d(spec_c.to_str().unwrap()).unwrap();
+        let file1_id = e.active_file_id();
+        let file1_specs = e.list_compound_spectra(Some("cmpd_001")).unwrap();
+        assert_eq!(file1_specs.len(), 2);
+
+        // Open a second file with its own 1D spectrum.
+        e.new_study_file();
+        let file2_id = e.active_file_id();
+        e.open_bruker_1d(spec_b.to_str().unwrap()).unwrap();
+        assert!(
+            Arc::ptr_eq(&e.snapshots, &host_snaps),
+            "active engine must retain the host's shared ViewportSnapshots Arc"
+        );
+
+        // Verify the parked engine has a DETACHED ViewportSnapshots Arc.
+        let parked_engine = e
+            .files
+            .entries
+            .iter()
+            .find_map(|(fid, parked)| (*fid == file1_id).then_some(parked.as_deref()).flatten())
+            .expect("file 1 must be parked");
+        assert!(
+            !Arc::ptr_eq(&parked_engine.snapshots, &host_snaps),
+            "parked engine MUST NOT share the active ViewportSnapshots Arc"
+        );
+
+        let active_nmr1_before = host_snaps
+            .read_nmr1()
+            .expect("active file 2 must have published nmr1");
+        let active_blake3_before = active_nmr1_before.stage_blake3;
+
+        // Mutating parked file 1 via `move_spectrum_between_files` (both same-file branch AND an
+        // error branch) must NOT overwrite the active viewport snapshot!
+        e.move_spectrum_between_files(
+            &file1_specs[1].id,
+            (file1_id, "cmpd_001"),
+            (file1_id, "cmpd_001"),
+            Some(&file1_specs[0].id),
+        )
+        .unwrap();
+        let _ = e.move_spectrum_between_files(
+            "nonexistent_spec",
+            (file1_id, "cmpd_001"),
+            (file1_id, "cmpd_001"),
+            None,
+        );
+        let active_nmr1_after = host_snaps
+            .read_nmr1()
+            .expect("active nmr1 must still be populated");
+        assert_eq!(
+            active_nmr1_after.stage_blake3, active_blake3_before,
+            "mutating parked file must never overwrite active nmr1 viewport snapshot"
+        );
+
+        // Load a real synthetic 2D NMR dataset on file 2 so `host_snaps.read_nmr2()` is populated,
+        // then verify switching files clears `nmr2` and syncs `nmr1` cleanly.
+        let spec_2d_dir = tmp.join("file2_hsqc/2");
+        write_synthetic_bruker_2d_dir(&spec_2d_dir, "HSQC File 2");
+        let opened_2d = e
+            .open_detected_nmr(spec_2d_dir.to_str().unwrap(), None, true)
+            .expect("open synthetic 2D NMR");
+        assert_eq!(opened_2d.opened_2d.len(), 1);
+        assert!(
+            host_snaps.read_nmr2().is_some(),
+            "loading 2D NMR on file 2 must populate nmr2 snapshot"
+        );
+
+        e.select_study_file(file1_id).unwrap();
+        assert!(
+            host_snaps.read_nmr2().is_none(),
+            "swap_study must clear stale nmr2 viewport snapshot on file switch"
+        );
+        let file1_nmr1 = host_snaps
+            .read_nmr1()
+            .expect("switching to file 1 must sync file 1 nmr1 snapshot");
+        assert_ne!(file1_nmr1.stage_blake3, active_blake3_before);
+
+        // Switching back to file 2 restores file 2's nmr1 snapshot cleanly.
+        e.select_study_file(file2_id).unwrap();
+        assert_eq!(
+            host_snaps.read_nmr1().unwrap().stage_blake3,
+            active_blake3_before
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr17_multi_file_dirty_state_and_autosave_preservation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr17-autosave-{}",
+            Uuid::now_v7().simple()
+        ));
+        let recovery_dir = tmp.join("recovery");
+        std::fs::create_dir_all(&recovery_dir).unwrap();
+
+        let mut e = EngineCore::new();
+        e.autosave_enabled = true;
+        e.autosave_throttle_secs = 0;
+        e.autosave_dir_override = Some(recovery_dir.clone());
+
+        // Make file 1 dirty -> writes autosave.chemz.
+        e.rename_compound("cmpd_001", "Dirty File 1").unwrap();
+        let file1_id = e.active_file_id();
+        assert!(e.is_dirty());
+        let autosave_file = recovery_dir.join("autosave.chemz");
+        assert!(autosave_file.exists(), "dirty edit must write autosave.chemz");
+
+        // Open file 2, make it dirty, and save file 2.
+        e.new_study_file();
+        e.rename_compound("cmpd_001", "Saved File 2").unwrap();
+        assert!(e.has_other_dirty_files(), "parked file 1 is still dirty");
+        let file2_path = tmp.join("file2.chemz");
+        e.save_study(&file2_path).unwrap();
+        assert!(!e.is_dirty());
+        assert!(
+            autosave_file.exists(),
+            "saving file 2 must NOT delete autosave.chemz while parked file 1 is still dirty"
+        );
+
+        // Calling discard_autosave_recovery while parked file 1 is dirty must also preserve it.
+        e.discard_autosave_recovery().unwrap();
+        assert!(
+            autosave_file.exists(),
+            "discard_autosave_recovery must NOT delete recovery while another open file is dirty"
+        );
+
+        // Switch back to file 1 and save it -> now no other open file is dirty, so autosave clears.
+        e.select_study_file(file1_id).unwrap();
+        assert!(!e.has_other_dirty_files());
+        let file1_path = tmp.join("file1.chemz");
+        e.save_study(&file1_path).unwrap();
+        assert!(
+            !autosave_file.exists(),
+            "saving the last dirty open file must clean up autosave.chemz"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr17_undo_restores_spectrum_order_on_same_compound_move() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr17-order-undo-{}",
+            Uuid::now_v7().simple()
+        ));
+        let s1_dir = tmp.join("s1/1");
+        let s2_dir = tmp.join("s2/1");
+        write_synthetic_bruker_1d_dir(&s1_dir, "Spec One", 7.10);
+        write_synthetic_bruker_1d_dir(&s2_dir, "Spec Two", 3.40);
+
+        let mut e = EngineCore::new();
+        e.open_bruker_1d(s1_dir.to_str().unwrap()).unwrap();
+        e.open_bruker_1d(s2_dir.to_str().unwrap()).unwrap();
+        let initial_order: Vec<String> = e
+            .list_compound_spectra(Some("cmpd_001"))
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(initial_order.len(), 2);
+
+        // Reorder second spectrum before the first within the same compound.
+        e.move_spectrum(
+            &initial_order[1],
+            "cmpd_001",
+            "cmpd_001",
+            Some(&initial_order[0]),
+        )
+        .unwrap();
+        let reordered: Vec<String> = e
+            .list_compound_spectra(Some("cmpd_001"))
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(reordered, vec![initial_order[1].clone(), initial_order[0].clone()]);
+
+        // Undo must restore the pre-move spectrum_order; redo restores reordered order.
+        e.undo().unwrap();
+        let after_undo: Vec<String> = e
+            .list_compound_spectra(Some("cmpd_001"))
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(after_undo, initial_order, "undo must restore spectrum_order");
+
+        e.redo().unwrap();
+        let after_redo: Vec<String> = e
+            .list_compound_spectra(Some("cmpd_001"))
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(after_redo, reordered, "redo must reapply spectrum_order");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr16_get_study_1d_traces_filtered_by_spectrum_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr16-trace-filter-{}",
+            Uuid::now_v7().simple()
+        ));
+        let s1_dir = tmp.join("s1/1");
+        let s2_dir = tmp.join("s2/1");
+        let s3_dir = tmp.join("s3/1");
+        write_synthetic_bruker_1d_dir(&s1_dir, "C1 First", 7.10);
+        write_synthetic_bruker_1d_dir(&s2_dir, "C1 Second", 4.20);
+        write_synthetic_bruker_1d_dir(&s3_dir, "C2 First", 2.10);
+
+        let mut e = EngineCore::new();
+        e.open_bruker_1d(s1_dir.to_str().unwrap()).unwrap();
+        let s1_id = e.bruker.as_ref().unwrap().spectrum_id.clone();
+        e.open_bruker_1d(s2_dir.to_str().unwrap()).unwrap();
+        let s2_id = e.bruker.as_ref().unwrap().spectrum_id.clone();
+        e.new_compound();
+        e.open_bruker_1d(s3_dir.to_str().unwrap()).unwrap();
+        let s3_id = e.bruker.as_ref().unwrap().spectrum_id.clone();
+
+        let all = e.get_study_1d_traces(512);
+        assert_eq!(all.len(), 3);
+
+        // `s2_id` is unique to compound 1 (`spec_02_1H`), so filtering returns strictly 1 trace.
+        let only_s2 = e.get_study_1d_traces_filtered(512, Some(&s2_id));
+        assert_eq!(only_s2.len(), 1);
+        assert_eq!(only_s2[0].spectrum_id, s2_id);
+        assert_eq!(only_s2[0].compound_id, "cmpd_001");
+
+        // `s1_id` and `s3_id` are compound-local primary IDs (`spec_01_1H`); filtering by `s1_id`
+        // returns every trace with that spectrum_id and excludes `s2_id`.
+        let matching_s1 = e.get_study_1d_traces_filtered(512, Some(&s1_id));
+        assert!(!matching_s1.is_empty());
+        assert!(matching_s1.iter().all(|t| t.spectrum_id == s1_id));
+        assert!(matching_s1.iter().all(|t| t.spectrum_id != s2_id));
+        assert_eq!(s1_id, s3_id);
+
+        assert!(
+            e.get_study_1d_traces_filtered(512, Some("does_not_exist"))
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr18_1r_only_no_lockout_and_topspin_chemz_persistence() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/oracle/fixtures/bmrb/bmse000001_1H");
+        assert!(
+            fixture.exists(),
+            "expected BMRB fixture at {}",
+            fixture.display()
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr18-topspin-{}",
+            Uuid::now_v7().simple()
+        ));
+
+        // 1. Copy fixture WITHOUT `fid` to build a `1r`-only Bruker folder.
+        let one_r_only = tmp.join("bmse_1r_only");
+        std::fs::create_dir_all(one_r_only.join("pdata/1")).unwrap();
+        for rel in ["acqus", "pdata/1/1r", "pdata/1/1i", "pdata/1/procs", "pdata/1/title"] {
+            std::fs::copy(fixture.join(rel), one_r_only.join(rel)).unwrap();
+        }
+        let mut e_1r = EngineCore::new();
+        e_1r.open_options.use_topspin = true;
+        let dto_1r = e_1r.open_bruker_1d(one_r_only.to_str().unwrap()).unwrap();
+        assert!(
+            !dto_1r.topspin_available,
+            "1r-only dataset has no FID so TopSpin/Reprocessed toggle is unavailable"
+        );
+        assert!(
+            !e_1r.bruker.as_ref().unwrap().recipe.use_pdata,
+            "1r-only dataset must NOT set use_pdata=true and lock out processing"
+        );
+        let updated_1r = e_1r
+            .reprocess_bruker_recipe(UpdateRecipeRequest {
+                arpls_enabled: Some(false),
+                manual_shift_delta_ppm: Some(0.10),
+                ..UpdateRecipeRequest::default()
+            })
+            .expect("1r-only dataset must allow processing updates without TOPSPIN_SHOWN lockout");
+        assert!((updated_1r.manual_shift_delta_ppm - 0.10).abs() < 1e-6);
+
+        // 2. Full fixture (FID + 1r): TopSpin <-> Reprocessed round-trip + .chemz persistence.
+        let mut e_full = EngineCore::new();
+        e_full.open_options.use_topspin = true;
+        let dto_top = e_full.open_bruker_1d(fixture.to_str().unwrap()).unwrap();
+        assert!(dto_top.topspin_available);
+        assert!(e_full.bruker.as_ref().unwrap().recipe.use_pdata);
+
+        // Shift in TopSpin mode updates `pdata_shift_delta_ppm`.
+        let shifted_top = e_full
+            .reprocess_bruker_recipe(UpdateRecipeRequest {
+                manual_shift_delta_ppm: Some(0.25),
+                ..UpdateRecipeRequest::default()
+            })
+            .unwrap();
+        assert!((shifted_top.manual_shift_delta_ppm - 0.25).abs() < 1e-6);
+
+        // Switch to Reprocessed mode and apply independent shift.
+        let shifted_reproc = e_full
+            .reprocess_bruker_recipe(UpdateRecipeRequest {
+                use_topspin: Some(false),
+                manual_shift_delta_ppm: Some(-0.15),
+                ..UpdateRecipeRequest::default()
+            })
+            .unwrap();
+        assert!(!e_full.bruker.as_ref().unwrap().recipe.use_pdata);
+        assert!((shifted_reproc.manual_shift_delta_ppm - (-0.15)).abs() < 1e-6);
+
+        // Switch back to TopSpin -> TopSpin shift (`0.25`) is preserved!
+        let back_to_top = e_full
+            .reprocess_bruker_recipe(UpdateRecipeRequest {
+                use_topspin: Some(true),
+                ..UpdateRecipeRequest::default()
+            })
+            .unwrap();
+        assert!(e_full.bruker.as_ref().unwrap().recipe.use_pdata);
+        assert!((back_to_top.manual_shift_delta_ppm - 0.25).abs() < 1e-6);
+
+        // Persist to `.chemz` and reopen in a fresh EngineCore.
+        let archive = tmp.join("topspin_roundtrip.chemz");
+        e_full.save_study(&archive).unwrap();
+
+        let mut reopened = EngineCore::new();
+        reopened.open_document(&archive).unwrap();
+        let sess = reopened.bruker.as_ref().expect("reopened Bruker session");
+        assert!(
+            sess.recipe.use_pdata,
+            "show_vendor_processed must persist across .chemz save/open"
+        );
+        assert!(
+            (sess.recipe.pdata_shift_delta_ppm - 0.25).abs() < 1e-6,
+            "vendor_shift_delta_ppm must persist across .chemz save/open"
+        );
+        assert!(
+            (sess.recipe.manual_shift_delta_ppm - (-0.15)).abs() < 1e-6,
+            "reprocessed manual_shift_delta_ppm must persist alongside vendor_shift_delta_ppm"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pr18_delete_peaks_in_region_multiplet_line_ppm_center_and_delete_multiplets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr18-peaks-{}",
+            Uuid::now_v7().simple()
+        ));
+        let spec_dir = tmp.join("peaks/1");
+        write_synthetic_bruker_1d_dir(&spec_dir, "Peak Edit Test", 7.20);
+
+        let mut e = EngineCore::new();
+        e.open_bruker_1d(spec_dir.to_str().unwrap()).unwrap();
+        let sf = e.bruker.as_ref().unwrap().processed.sf_mhz;
+
+        let m1_id = Uuid::now_v7();
+        let m2_id = Uuid::now_v7();
+        let m3_id = Uuid::now_v7();
+        e.multiplets = vec![
+            MultipletRecord {
+                id: m1_id,
+                k_start: 10,
+                k_end: 50,
+                ppm_center: 7.20,
+                ppm_high: 7.35,
+                ppm_low: 7.05,
+                raw_area: 4.0,
+                n_h: Some(4.0),
+                lines_hz: vec![7.10 * sf, 7.15 * sf, 7.25 * sf, 7.30 * sf],
+                multiplicity: "q".to_owned(),
+                j_hz: vec![7.5],
+                label: Some("H1".to_owned()),
+            },
+            MultipletRecord {
+                id: m2_id,
+                k_start: 60,
+                k_end: 80,
+                ppm_center: 4.10,
+                ppm_high: 4.20,
+                ppm_low: 4.00,
+                raw_area: 2.0,
+                n_h: Some(2.0),
+                lines_hz: vec![4.05 * sf, 4.15 * sf],
+                multiplicity: "d".to_owned(),
+                j_hz: vec![7.0],
+                label: Some("H2".to_owned()),
+            },
+            MultipletRecord {
+                id: m3_id,
+                k_start: 90,
+                k_end: 110,
+                ppm_center: 1.50,
+                ppm_high: 1.60,
+                ppm_low: 1.40,
+                raw_area: 3.0,
+                n_h: Some(3.0),
+                lines_hz: vec![1.50 * sf],
+                multiplicity: "s".to_owned(),
+                j_hz: vec![],
+                label: Some("H3".to_owned()),
+            },
+        ];
+        e.add_manual_peak(4.12).unwrap();
+        e.add_manual_peak(2.50).unwrap();
+
+        // 1. Delete the two upper lines (7.30, 7.25) from m1 -> remaining lines [7.10, 7.15] do
+        //    not bracket old ppm_center (7.20), so reset_pattern must recompute ppm_center inside
+        //    [7.10, 7.15] (`7.125`).
+        e.delete_multiplet_line(&m1_id.to_string(), 7.30).unwrap();
+        let after_two = e.delete_multiplet_line(&m1_id.to_string(), 7.25).unwrap();
+        let m1_after = after_two.iter().find(|m| m.id == m1_id.to_string()).unwrap();
+        assert_eq!(m1_after.lines_hz.len(), 2);
+        assert_eq!(m1_after.multiplicity, "m");
+        assert!(m1_after.j_hz.is_empty());
+        assert!(
+            (m1_after.ppm_center - 7.125).abs() < 1e-6,
+            "ppm_center must stay within remaining lines [7.10, 7.15], got {}",
+            m1_after.ppm_center
+        );
+
+        // 2. delete_peaks_in_region with single_lines=true removes manual peak 4.12 + line 4.15 of m2.
+        let removed_count = e.delete_peaks_in_region(4.20, 4.11, true).unwrap();
+        assert_eq!(removed_count, 2);
+        assert_eq!(e.manual_peaks.len(), 1);
+        assert!((e.manual_peaks[0].ppm - 2.50).abs() < 1e-6);
+        let m2_after = e.multiplets.iter().find(|m| m.id == m2_id).unwrap();
+        assert_eq!(m2_after.lines_hz.len(), 1);
+        assert_eq!(m2_after.multiplicity, "s");
+        assert!((m2_after.ppm_center - 4.05).abs() < 1e-6);
+
+        // 3. delete_multiplets deletes m1 and m3 in one step while keeping remaining manual peak.
+        let remaining = e.delete_multiplets(&[m1_id.to_string(), m3_id.to_string()]);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, m2_id.to_string());
+        assert_eq!(e.manual_peaks.len(), 1, "delete_multiplets must keep manual peaks");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

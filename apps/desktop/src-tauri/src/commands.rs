@@ -483,14 +483,22 @@ pub fn document_open(
     v05: State<'_, crate::v05_commands::V05SessionState>,
 ) -> Result<CompoundPropertiesDto, String> {
     let target = resolve_doc_path(&path)?;
-    let props = {
+    let (props, focused_existing) = {
         let mut engine = state
             .engine
             .lock()
             .map_err(|_| "engine lock poisoned".to_owned())?;
-        engine.open_in_new_file(|e| e.open_document(&target))?
+        if let Some(existing_id) = engine.find_open_file_by_path(&target) {
+            engine.select_study_file(existing_id)?;
+            (engine.properties.clone(), true)
+        } else {
+            let props = engine.open_in_new_file(|e| e.open_document(&target))?;
+            (props, false)
+        }
     };
-    v05.clear_study_session();
+    if !focused_existing {
+        v05.clear_study_session();
+    }
     Ok(props)
 }
 
@@ -835,11 +843,7 @@ pub fn spectra_get_study_1d_traces(
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    let mut traces = engine.get_study_1d_traces(max_points.unwrap_or(2048));
-    if let Some(id) = spectrum_id {
-        traces.retain(|t| t.spectrum_id == id);
-    }
-    Ok(traces)
+    Ok(engine.get_study_1d_traces_filtered(max_points.unwrap_or(2048), spectrum_id.as_deref()))
 }
 
 #[tauri::command]
@@ -855,20 +859,99 @@ pub fn spectra_copy_to_compound(
     engine.copy_spectrum_to_compound(&spectrum_id, &target_compound_id)
 }
 
+const MAX_VIEW_FIGURE_BYTES: usize = 64 * 1024 * 1024;
+
+fn infer_view_figure_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some("pdf");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = match trimmed.iter().position(|b| !b.is_ascii_whitespace()) {
+        Some(pos) => &trimmed[pos..],
+        None => &[],
+    };
+    if trimmed.starts_with(b"<svg") || trimmed.starts_with(b"<?xml") {
+        return Some("svg");
+    }
+    None
+}
+
+pub(crate) fn validate_view_figure_save_path(
+    raw: &str,
+    format: Option<&str>,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let parsed_raw = crate::v05_dto::validate_path_syntax(raw)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&parsed_raw)
+        && meta.file_type().is_dir()
+    {
+        return Err(format!(
+            "figure output path `{}` is a directory",
+            parsed_raw.display()
+        ));
+    }
+    let target = match format.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fmt) => {
+            let ext = match fmt.to_ascii_lowercase().as_str() {
+                "svg" => "svg",
+                "pdf" => "pdf",
+                "png" => "png",
+                _ => return Err(format!("unsupported figure format `{fmt}`")),
+            };
+            crate::v05_dto::validate_output_file_path(raw, &[ext], ext)?
+        }
+        None => {
+            let default_ext = infer_view_figure_format(bytes).unwrap_or("svg");
+            crate::v05_dto::validate_output_file_path(raw, &["svg", "pdf", "png"], default_ext)?
+        }
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symbolic link `{}`",
+                target.display()
+            ));
+        }
+        if meta.file_type().is_dir() {
+            return Err(format!(
+                "figure output path `{}` is a directory",
+                target.display()
+            ));
+        }
+    }
+    Ok(target)
+}
+
 /// Writes a figure drawn by the interface to the path chosen in the save dialog.
 #[tauri::command(async)]
-pub fn spectra_save_view_figure(path: String, bytes_base64: String) -> Result<(), String> {
-    let target = std::path::Path::new(path.trim());
-    let ext = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "svg" | "pdf" | "png") {
-        return Err(format!("unsupported figure format `{ext}`"));
+pub fn spectra_save_view_figure(
+    path: String,
+    bytes_base64: String,
+    format: Option<String>,
+) -> Result<(), String> {
+    let max_encoded = MAX_VIEW_FIGURE_BYTES.div_ceil(3) * 4;
+    let encoded_non_ws = bytes_base64
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .count();
+    if encoded_non_ws > max_encoded {
+        return Err(format!(
+            "figure payload exceeds maximum size of {} MiB",
+            MAX_VIEW_FIGURE_BYTES / (1024 * 1024)
+        ));
     }
     let bytes = crate::v05_dto::decode_base64(&bytes_base64)?;
-    std::fs::write(target, bytes).map_err(|e| format!("could not write {}: {e}", target.display()))
+    if bytes.len() > MAX_VIEW_FIGURE_BYTES {
+        return Err(format!(
+            "figure payload exceeds maximum size of {} MiB",
+            MAX_VIEW_FIGURE_BYTES / (1024 * 1024)
+        ));
+    }
+    let target = validate_view_figure_save_path(&path, format.as_deref(), &bytes)?;
+    std::fs::write(&target, bytes).map_err(|e| format!("could not write {}: {e}", target.display()))
 }
 
 /// Moves a spectrum within its compound or to another one (see `EngineCore::move_spectrum`).
@@ -2663,5 +2746,67 @@ mod v05_wiring_tests {
                 "{fn_name} must be #[tauri::command(async)]"
             );
         }
+    }
+
+    #[test]
+    fn pr16_spectra_save_view_figure_validates_paths_and_payload_cap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bondsmith-pr16-fig-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        let pdf_bytes = b"%PDF-1.4\n%%EOF\n";
+
+        // Rejects `..` traversal, NUL bytes, unsupported extension, and existing directories.
+        assert!(validate_view_figure_save_path("../escape.svg", Some("svg"), svg_bytes).is_err());
+        assert!(validate_view_figure_save_path("bad\0name.svg", Some("svg"), svg_bytes).is_err());
+        assert!(validate_view_figure_save_path(&tmp.to_string_lossy(), Some("svg"), svg_bytes).is_err());
+        assert!(
+            validate_view_figure_save_path(
+                &tmp.join("plot.exe").to_string_lossy(),
+                None,
+                svg_bytes
+            )
+            .is_err()
+        );
+
+        // Handles extensionless save paths cleanly using format or payload magic.
+        let extless_pdf = validate_view_figure_save_path(
+            &tmp.join("figure_no_ext").to_string_lossy(),
+            None,
+            pdf_bytes,
+        )
+        .unwrap();
+        assert_eq!(extless_pdf, tmp.join("figure_no_ext.pdf"));
+
+        let extless_png = validate_view_figure_save_path(
+            &tmp.join("figure_png").to_string_lossy(),
+            Some("png"),
+            b"\x89PNG\r\n\x1a\n",
+        )
+        .unwrap();
+        assert_eq!(extless_png, tmp.join("figure_png.png"));
+
+        // Writes valid SVG via command and rejects oversized payload > 64 MiB.
+        let out_svg = tmp.join("valid_view");
+        let svg_b64 = crate::v05_dto::encode_base64(svg_bytes);
+        spectra_save_view_figure(out_svg.to_string_lossy().into_owned(), svg_b64, None).unwrap();
+        assert_eq!(std::fs::read(tmp.join("valid_view.svg")).unwrap(), svg_bytes);
+
+        let huge_b64 = "A".repeat((MAX_VIEW_FIGURE_BYTES.div_ceil(3) * 4) + 4);
+        let err = spectra_save_view_figure(
+            tmp.join("huge.svg").to_string_lossy().into_owned(),
+            huge_b64,
+            Some("svg".to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("64 MiB"),
+            "expected 64 MiB payload cap error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

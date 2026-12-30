@@ -489,9 +489,19 @@ import {
 import { registerDroppedFiles } from "./ipc/wasmEngine";
 import { getEphemeralSnapshot, setEphemeralIpcTiming } from "./state/ephemeral";
 import {
+  EMPTY_PER_FILE_TRANSIENT,
   buildExperimentalHrmsRecord,
+  extractPerFileTransient,
   useStudyStore,
+  type PerFileTransientSlice,
 } from "./state/studyStore";
+import {
+  buildScopedOverlayTraceId,
+  computeTopspinViewport,
+  countOtherPendingDirtyFiles,
+  countRemovedMultiplets,
+  planMultiFileLeaveStep,
+} from "./state/workspaceHelpers";
 import { useUiStore, type ModalKey } from "./state/uiStore";
 import {
   applyThemeToDocument,
@@ -686,7 +696,12 @@ type PendingLeave = (
   | { readonly kind: "open_dialog" }
   | { readonly kind: "open_path"; readonly path: string }
   | { readonly kind: "open_example"; readonly id: LabExampleId }
-) & { /** Saved, but the check that nothing is left unsaved did not pass. */ readonly unconfirmed?: boolean };
+) & {
+  /** Saved, but the check that nothing is left unsaved did not pass. */
+  readonly unconfirmed?: boolean;
+  /** Open study file IDs whose unsaved edits the user already chose to discard in this leave flow. */
+  readonly discardedFileIds?: readonly number[];
+};
 
 // OSI v2 default Okabe–Ito colorblind-safe categorical overlay palette (matching `v04_dto.rs`).
 const OVERLAY_TRACE_PALETTE: readonly string[] = [
@@ -1907,6 +1922,18 @@ export const App: React.FC = () => {
     }
   }, [openOptions]);
   const [studyFiles, setStudyFiles] = useState<readonly StudyFileDto[]>([]);
+  const [foldedFileIds, setFoldedFileIds] = useState<ReadonlySet<number>>(() => new Set());
+  const perFileTransientRef = useRef<Map<number, PerFileTransientSlice>>(new Map());
+  const studyStateRef = useRef(studyState);
+  studyStateRef.current = studyState;
+  const activeStudyFileId = useMemo(
+    () => studyFiles.find((f) => f.active)?.id ?? null,
+    [studyFiles],
+  );
+  const activeStudyFileIdRef = useRef<number | null>(activeStudyFileId);
+  if (activeStudyFileId !== null) {
+    activeStudyFileIdRef.current = activeStudyFileId;
+  }
   const saveNameInputRef = useRef<HTMLInputElement | null>(null);
   const [saveNamePrompt, setSaveNamePrompt] = useState<{
     readonly stem: string;
@@ -2219,13 +2246,21 @@ export const App: React.FC = () => {
     setActiveEicPlot(null);
     setLitNmrOverlay(null);
     setActiveMzmlMeta(null);
+    patchStudy({
+      ...EMPTY_PER_FILE_TRANSIENT,
+      lastMzmlSummary: null,
+      selectedExternalF2Id: null,
+      selectedExternalF1Id: null,
+      f1FoldingWarnings: [],
+      nusInfo: null,
+    });
     loadedMzmlPathRef.current = null;
     conformerEnsembleSmilesRef.current = null;
     last2DViewportRef.current = null;
     if (!showPredictedShiftsRef.current) {
       setPredictedShifts([]);
     }
-  }, [invalidateAutoAssign]);
+  }, [invalidateAutoAssign, patchStudy]);
 
   useEffect(() => {
     return () => {
@@ -3218,7 +3253,24 @@ export const App: React.FC = () => {
     let stale = false;
     void getStudyFiles()
       .then((files) => {
-        if (!stale) setStudyFiles(files);
+        if (stale) return;
+        setStudyFiles(files);
+        const liveIds = new Set(files.map((f) => f.id));
+        const activeId = files.find((f) => f.active)?.id ?? null;
+        if (activeId !== null) activeStudyFileIdRef.current = activeId;
+        for (const cachedId of perFileTransientRef.current.keys()) {
+          if (!liveIds.has(cachedId)) perFileTransientRef.current.delete(cachedId);
+        }
+        setFoldedFileIds((prev) => {
+          if (prev.size === 0) return prev;
+          let changed = false;
+          const next = new Set<number>();
+          for (const id of prev) {
+            if (liveIds.has(id)) next.add(id);
+            else changed = true;
+          }
+          return changed ? next : prev;
+        });
       })
       .catch(() => undefined);
     return () => {
@@ -3228,10 +3280,40 @@ export const App: React.FC = () => {
 
   /** Shows a study that replaced the one on screen: opened, switched to, or left after a close. */
   const showStudy = useCallback(
-    async (next: StudyState) => {
+    async (
+      next: StudyState,
+      opts?: { readonly targetFileId?: number | null; readonly closedFileId?: number | null },
+    ) => {
+      const prevFileId = activeStudyFileIdRef.current;
+      if (opts?.closedFileId != null) {
+        perFileTransientRef.current.delete(opts.closedFileId);
+        setFoldedFileIds((prev) => {
+          if (!prev.has(opts.closedFileId!)) return prev;
+          const nextSet = new Set(prev);
+          nextSet.delete(opts.closedFileId!);
+          return nextSet;
+        });
+      } else if (prevFileId !== null && prevFileId !== opts?.targetFileId) {
+        perFileTransientRef.current.set(prevFileId, extractPerFileTransient(studyStateRef.current));
+      }
       resetTransientWorkspaceForNewStudy();
       // Compound ids repeat between files, so nothing of the previous file may stay.
       setSpectraByCompound({});
+      let nextFileId = opts?.targetFileId ?? null;
+      if (nextFileId === null) {
+        const files = await getStudyFiles().catch(() => []);
+        if (files.length > 0) {
+          setStudyFiles(files);
+          nextFileId = files.find((f) => f.active)?.id ?? null;
+        }
+      }
+      activeStudyFileIdRef.current = nextFileId;
+      if (nextFileId !== null) {
+        const restored = perFileTransientRef.current.get(nextFileId);
+        if (restored) {
+          patchStudy(restored);
+        }
+      }
       applyStudy(next, true);
       setDirty(next.dirty === true);
       drawRef.current?.clearSelection();
@@ -3240,14 +3322,21 @@ export const App: React.FC = () => {
       scheduleRdkitRefresh();
       void refreshStudy1DTraces();
     },
-    [applyStudy, refreshScene, refreshStudy1DTraces, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh],
+    [
+      applyStudy,
+      patchStudy,
+      refreshScene,
+      refreshStudy1DTraces,
+      resetTransientWorkspaceForNewStudy,
+      scheduleRdkitRefresh,
+    ],
   );
 
   const switchStudyFile = useCallback(
     async (id: number, compoundId?: string): Promise<boolean> => {
       if (!(await settleDrafts())) return false;
       try {
-        await showStudy(await selectStudyFile(id, compoundId));
+        await showStudy(await selectStudyFile(id, compoundId), { targetFileId: id });
         return true;
       } catch (err) {
         toast("error", `Could not switch file: ${errorText(err)}`);
@@ -3391,7 +3480,7 @@ export const App: React.FC = () => {
         setActiveMode("draw");
         await clearCanvas();
       } else if (leave.kind === "close_file") {
-        await showStudy(await closeStudyFile(leave.id));
+        await showStudy(await closeStudyFile(leave.id), { closedFileId: leave.id });
       } else if (leave.kind === "open_dialog") {
         await openStudyFromDialog();
       } else if (leave.kind === "open_path") {
@@ -3450,12 +3539,32 @@ export const App: React.FC = () => {
     leaveBusyRef.current = true;
     setLeaveBusy(true);
     try {
+      if (target.kind === "close" || target.kind === "hub") {
+        const files = await getStudyFiles().catch(() => studyFiles);
+        const step = planMultiFileLeaveStep(
+          files,
+          target.discardedFileIds ?? [],
+          "discard",
+          activeStudyFileIdRef.current,
+        );
+        if (!step.proceed) {
+          const switched = await switchStudyFile(step.nextFileId);
+          if (switched) {
+            setPendingLeave({
+              ...target,
+              discardedFileIds: step.discardedFileIds,
+              unconfirmed: false,
+            });
+          }
+          return;
+        }
+      }
       await proceedWithLeave(target);
     } finally {
       leaveBusyRef.current = false;
       setLeaveBusy(false);
     }
-  }, [pendingLeave, proceedWithLeave]);
+  }, [pendingLeave, proceedWithLeave, studyFiles, switchStudyFile]);
 
   const handleConfirmSaveAndLeave = useCallback(async () => {
     if (!pendingLeave || leaveBusyRef.current) return;
@@ -3470,9 +3579,17 @@ export const App: React.FC = () => {
         return;
       }
       if (target.kind === "close" || target.kind === "hub") {
-        const unsaved = (await getStudyFiles().catch(() => [])).find((f) => f.dirty);
-        if (unsaved) {
-          await switchStudyFile(unsaved.id); // the dialog stays and asks about the next file
+        const files = await getStudyFiles().catch(() => []);
+        const step = planMultiFileLeaveStep(files, target.discardedFileIds ?? [], "save");
+        if (!step.proceed) {
+          const switched = await switchStudyFile(step.nextFileId);
+          if (switched) {
+            setPendingLeave({
+              ...target,
+              discardedFileIds: step.discardedFileIds,
+              unconfirmed: false,
+            });
+          }
           return;
         }
       }
@@ -4301,20 +4418,15 @@ export const App: React.FC = () => {
         const loaded = await updateProcessingParams(restart ? { restart } : { use_topspin: show });
         setDirty(true);
         invalidateAutoAssign();
-        const before = spectraRef.current;
-        const shift = loaded.ppm_left - before.fullPpmLeft;
-        const wasFull = before.ppmLeft >= before.fullPpmLeft && before.ppmRight <= before.fullPpmRight;
-        setSpectra((prev) => ({
-          ...spectraPatchFromLoaded(loaded, prev),
-          // Keep looking at the same signals.
-          ...(wasFull
-            ? {}
-            : {
-                ppmLeft: Math.min(loaded.ppm_left, prev.ppmLeft + shift),
-                ppmRight: Math.max(loaded.ppm_right, prev.ppmRight + shift),
-              }),
-          yScale: prev.yScale,
-        }));
+        setSpectra((prev) => {
+          const viewport = computeTopspinViewport(prev, loaded);
+          return {
+            ...spectraPatchFromLoaded(loaded, prev),
+            ppmLeft: viewport.ppmLeft,
+            ppmRight: viewport.ppmRight,
+            yScale: prev.yScale,
+          };
+        });
         const knots = [...(loaded.manual_baseline_knots_ppm ?? [])];
         setBaselineKnotsPpm(knots);
         setBaselineMode(knots.length > 0 && !loaded.arpls_enabled ? "spline_knots" : "auto");
@@ -4332,7 +4444,10 @@ export const App: React.FC = () => {
   const handleCommitPhase = useCallback(
     async (ph0Deg: number, ph1Deg: number) => {
       if (topspinLocked()) return;
+      processingSeqRef.current += 1;
+      const seq = processingSeqRef.current;
       const updated = await updateSpectraRecipe({ ph0_deg: ph0Deg, ph1_deg: ph1Deg });
+      if (seq !== processingSeqRef.current) return;
       if (updated) {
         setDirty(true);
         invalidateAutoAssign();
@@ -4538,6 +4653,7 @@ export const App: React.FC = () => {
   const handleDeleteMultiplets = useCallback(
     async (ids: readonly string[], linePpm?: number) => {
       try {
+        const beforeMultiplets = multipletsRef.current;
         multipletsSeqRef.current += 1;
         const seq = multipletsSeqRef.current;
         const list = await (linePpm != null
@@ -4549,7 +4665,12 @@ export const App: React.FC = () => {
         setAssignLinks(freshLinks);
         invalidateAutoAssign();
         setDirty(true);
-        if (linePpm == null) toast("ok", `Deleted ${ids.length} signal${ids.length === 1 ? "" : "s"} · ⌘Z to undo`);
+        if (linePpm == null) {
+          const removedCount = countRemovedMultiplets(ids, beforeMultiplets, list);
+          if (removedCount > 0) {
+            toast("ok", `Deleted ${removedCount} signal${removedCount === 1 ? "" : "s"} · ⌘Z to undo`);
+          }
+        }
       } catch (err) {
         toast("error", errorText(err));
       }
@@ -4736,7 +4857,7 @@ export const App: React.FC = () => {
         toast("info", `${tr.folder_name || tr.label} has no 1D points to overlay`);
         return;
       }
-      const uniqueId = uniqueStudyTraceKey(tr);
+      const uniqueId = buildScopedOverlayTraceId(activeStudyFileIdRef.current, tr);
       const folderOrLabel = tr.folder_name || tr.label;
       const titleSuffix = tr.title ? ` — ${tr.title}` : "";
       const label = `${tr.compound_label} · ${folderOrLabel}${titleSuffix} (${tr.nucleus})`;
@@ -5809,6 +5930,7 @@ export const App: React.FC = () => {
   const handlePivotPpmChange = useCallback(
     (ppm: number) => {
       if (!Number.isFinite(ppm)) return;
+      if (topspinLocked()) return;
       const rounded = Number(ppm.toFixed(3));
       setSpectra((prev) => ({ ...prev, pivotPpm: rounded }));
       if (pivotPickModeRef.current) {
@@ -5823,7 +5945,7 @@ export const App: React.FC = () => {
         void handleUpdateProcessingParams({ pivotPpm: rounded });
       }, 90);
     },
-    [handleUpdateProcessingParams],
+    [handleUpdateProcessingParams, topspinLocked],
   );
 
   const handleAddManualPeak = useCallback(
@@ -6196,26 +6318,29 @@ export const App: React.FC = () => {
 
   const handleAddBaselineKnot = useCallback(
     (ppm?: number) => {
+      if (topspinLocked()) return;
       const val = Number.isFinite(ppm) ? Number(ppm!.toFixed(3)) : Number(spectraRef.current.pivotPpm.toFixed(3));
       const next = [...baselineKnotsPpm, val].sort((a, b) => b - a);
       setBaselineMode("spline_knots");
       setBaselineKnotsPpm(next);
       void handleUpdateProcessingParams({ baselineMode: "spline_knots", splineKnotsPpm: next });
     },
-    [baselineKnotsPpm, handleUpdateProcessingParams],
+    [baselineKnotsPpm, handleUpdateProcessingParams, topspinLocked],
   );
 
   const handleClearBaselineKnots = useCallback(() => {
+    if (topspinLocked()) return;
     setBaselineKnotsPpm([]);
     void handleUpdateProcessingParams({ baselineMode: "spline_knots", splineKnotsPpm: [] });
-  }, [handleUpdateProcessingParams]);
+  }, [handleUpdateProcessingParams, topspinLocked]);
 
   const handleBaselineKnotsChange = useCallback(
     (knots: number[]) => {
+      if (topspinLocked()) return;
       setBaselineKnotsPpm(knots);
       void handleUpdateProcessingParams({ baselineMode: "spline_knots", splineKnotsPpm: knots });
     },
-    [handleUpdateProcessingParams],
+    [handleUpdateProcessingParams, topspinLocked],
   );
 
   const handleDetectImpurities = useCallback(async () => {
@@ -6527,6 +6652,13 @@ export const App: React.FC = () => {
       if (file && !file.active && !file.dirty) {
         try {
           await closeStudyFile(fileId);
+          perFileTransientRef.current.delete(fileId);
+          setFoldedFileIds((prev) => {
+            if (!prev.has(fileId)) return prev;
+            const next = new Set(prev);
+            next.delete(fileId);
+            return next;
+          });
           setStudyFiles(await getStudyFiles());
         } catch (err) {
           toast("error", `Could not close file: ${errorText(err)}`);
@@ -6538,14 +6670,22 @@ export const App: React.FC = () => {
     [requestOpen, studyFiles, switchStudyFile, toast],
   );
 
-  const studyFileNodes = {
-    filesBefore: (
-      <StudyFiles files={studyFiles} part="before" onOpen={(f, c, sp) => void handleOpenStudyFile(f, c, sp)} onClose={(f) => void handleCloseStudyFile(f)} onMoveSpectrum={(move) => void handleMoveSpectrum(move)} />
-    ),
-    filesAfter: (
-      <StudyFiles files={studyFiles} part="after" onOpen={(f, c, sp) => void handleOpenStudyFile(f, c, sp)} onClose={(f) => void handleCloseStudyFile(f)} onMoveSpectrum={(move) => void handleMoveSpectrum(move)} />
-    ),
-  };
+  const handleToggleStudyFileFold = useCallback((fileId: number) => {
+    setFoldedFileIds((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(fileId)) next.add(fileId);
+      return next;
+    });
+  }, []);
+
+  const handleUnfoldStudyFile = useCallback((fileId: number) => {
+    setFoldedFileIds((prev) => {
+      if (!prev.has(fileId)) return prev;
+      const next = new Set(prev);
+      next.delete(fileId);
+      return next;
+    });
+  }, []);
 
   const handleReorderCompounds = useCallback(
     async (orderedIds: string[]) => {
@@ -6603,7 +6743,13 @@ export const App: React.FC = () => {
           });
           applyStudy(moved.study, wasShown);
           if (leaves) {
-            setOverlayTraces((prev) => prev.filter((t) => t.id !== `${move.sourceCompoundId}::${move.spectrumId}`));
+            const scopedId = buildScopedOverlayTraceId(sourceFileId, {
+              id: move.spectrumId,
+              compound_id: move.sourceCompoundId,
+              spectrum_id: move.spectrumId,
+            });
+            const legacyId = `${move.sourceCompoundId}::${move.spectrumId}`;
+            setOverlayTraces((prev) => prev.filter((t) => t.id !== scopedId && t.id !== legacyId));
           }
           setStudyFiles(await getStudyFiles());
           void refreshStudy1DTraces();
@@ -6632,6 +6778,65 @@ export const App: React.FC = () => {
     [activeSpectrumId, applyStudy, handleSelectSpectrum, refreshStudy1DTraces, showInsteadOf, spectraByCompound, studyFiles, toast],
   );
 
+  const onOpenStudyFile = useCallback(
+    (fileId: number, compoundId?: string, spectrumId?: string) => {
+      void handleOpenStudyFile(fileId, compoundId, spectrumId);
+    },
+    [handleOpenStudyFile],
+  );
+
+  const onCloseStudyFile = useCallback(
+    (fileId: number) => {
+      void handleCloseStudyFile(fileId);
+    },
+    [handleCloseStudyFile],
+  );
+
+  const onMoveStudyFileSpectrum = useCallback(
+    (move: SpectrumMove) => {
+      void handleMoveSpectrum(move);
+    },
+    [handleMoveSpectrum],
+  );
+
+  const studyFileNodes = useMemo(
+    () => ({
+      filesBefore: (
+        <StudyFiles
+          files={studyFiles}
+          part="before"
+          foldedFileIds={foldedFileIds}
+          onToggleFold={handleToggleStudyFileFold}
+          onUnfold={handleUnfoldStudyFile}
+          onOpen={onOpenStudyFile}
+          onClose={onCloseStudyFile}
+          onMoveSpectrum={onMoveStudyFileSpectrum}
+        />
+      ),
+      filesAfter: (
+        <StudyFiles
+          files={studyFiles}
+          part="after"
+          foldedFileIds={foldedFileIds}
+          onToggleFold={handleToggleStudyFileFold}
+          onUnfold={handleUnfoldStudyFile}
+          onOpen={onOpenStudyFile}
+          onClose={onCloseStudyFile}
+          onMoveSpectrum={onMoveStudyFileSpectrum}
+        />
+      ),
+    }),
+    [
+      foldedFileIds,
+      handleToggleStudyFileFold,
+      handleUnfoldStudyFile,
+      onCloseStudyFile,
+      onMoveStudyFileSpectrum,
+      onOpenStudyFile,
+      studyFiles,
+    ],
+  );
+
   const handleRemoveSpectrum = useCallback(
     async (compoundId: string, spectrumId: string) => {
       try {
@@ -6641,7 +6846,13 @@ export const App: React.FC = () => {
         const next = await removeSpectrum(compoundId, spectrumId);
         applyStudy(next, wasShown);
         setDirty(true);
-        setOverlayTraces((prev) => prev.filter((t) => t.id !== `${compoundId}::${spectrumId}`));
+        const scopedId = buildScopedOverlayTraceId(activeStudyFileIdRef.current, {
+          id: spectrumId,
+          compound_id: compoundId,
+          spectrum_id: spectrumId,
+        });
+        const legacyId = `${compoundId}::${spectrumId}`;
+        setOverlayTraces((prev) => prev.filter((t) => t.id !== scopedId && t.id !== legacyId));
         void refreshStudy1DTraces();
         if (wasShown) await showInsteadOf(compoundId, spectrumId, list);
         const name = [list[at]?.folderName, list[at]?.label ?? list[at]?.kind].filter(Boolean).join(" · ");
@@ -9772,7 +9983,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         break;
       case "file.new":
         setHomeOpen(false);
-        void requestOpen({ kind: "new_study" });
+        void handleNewEmptyStudy();
         break;
       case "file.new_compound":
         handleNewCompound();
@@ -11046,6 +11257,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 />
               ) : (
                 <SpectraCanvas
+                  activeFileId={activeStudyFileId}
+                  activeSpectrumId={activeSpectrumId}
                   renderFigureRef={renderFigureRef}
                   state={spectra}
                   multiplets={multiplets}
@@ -12326,6 +12539,19 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 continue anyway.
               </p>
             )}
+            {(pendingLeave.kind === "close" || pendingLeave.kind === "hub") &&
+              (() => {
+                const otherDirty = countOtherPendingDirtyFiles(
+                  studyFiles,
+                  pendingLeave.discardedFileIds ?? [],
+                );
+                return otherDirty > 0 ? (
+                  <p className="close-confirm-body">
+                    {otherDirty} other open study file{otherDirty === 1 ? "" : "s"} also{" "}
+                    {otherDirty === 1 ? "has" : "have"} unsaved changes and will be asked next.
+                  </p>
+                ) : null;
+              })()}
             <div className="close-confirm-actions">
               <button
                 type="button"
@@ -12341,15 +12567,18 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 aria-disabled={leaveBusy}
                 onClick={() => void handleDiscardAndLeave()}
               >
-                {pendingLeave.kind === "close"
-                  ? "Discard & Quit"
-                  : pendingLeave.kind === "close_file"
-                    ? "Discard & Close"
-                  : pendingLeave.kind === "new_study"
-                    ? "Discard & New"
-                    : leavesApp
-                      ? "Discard & Leave"
-                      : "Discard & Open"}
+                {(pendingLeave.kind === "close" || pendingLeave.kind === "hub") &&
+                countOtherPendingDirtyFiles(studyFiles, pendingLeave.discardedFileIds ?? []) > 0
+                  ? "Discard This File"
+                  : pendingLeave.kind === "close"
+                    ? "Discard & Quit"
+                    : pendingLeave.kind === "close_file"
+                      ? "Discard & Close"
+                      : pendingLeave.kind === "new_study"
+                        ? "Discard & New"
+                        : leavesApp
+                          ? "Discard & Leave"
+                          : "Discard & Open"}
               </button>
               <button
                 type="button"

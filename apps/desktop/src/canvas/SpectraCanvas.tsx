@@ -17,6 +17,11 @@ import {
   setEphemeralIpcTiming,
   setEphemeralTelemetry,
 } from "../state/ephemeral";
+import {
+  buildHeightLockRecipeKey,
+  computePngExportDimensions,
+  shouldDisarmInset,
+} from "../state/workspaceHelpers";
 import { canvasPalette, type ResolvedTheme } from "../theme";
 import { MAX_Y_SCALE } from "./heightScale";
 import { DemandScheduler, type SchedulerTelemetry } from "./scheduler";
@@ -568,6 +573,10 @@ export interface SpectraCanvasProps {
   readonly impurityMarkers?: readonly SpectraImpurityMarker[];
   /** Optional callback when an integral region's left/right bounds are dragged on canvas. */
   readonly onUpdateIntegralBounds?: (multipletId: string, ppmHigh: number, ppmLow: number) => void;
+  /** Active open study file ID, used to scope inset & vertical-height caches across files. */
+  readonly activeFileId?: number | null;
+  /** Active spectrum ID within the study, used to scope inset & vertical-height caches. */
+  readonly activeSpectrumId?: string;
   /** Filled in by the canvas so the figure export can redraw the current view. */
   readonly renderFigureRef?: React.MutableRefObject<RenderViewFigure | null>;
   /** Optional callback when an integral region's bias/slope tilt is adjusted on canvas. */
@@ -703,6 +712,8 @@ function hasPeakAbove(
   return false;
 }
 
+const PHASE_INPUT_COMMIT_DEBOUNCE_MS = 300;
+
 /**
  * One phase angle: a number to type or step by 0.1 degree, and a slider that covers only `reach`
  * degrees on each side of the last value, so that it moves smoothly.
@@ -727,16 +738,51 @@ function PhaseControl({
   const [draft, setDraft] = useState<string | null>(null);
   // Middle of the slider while it is being dragged; otherwise it follows the value.
   const [held, setHeld] = useState<number | null>(null);
+  const commitTimerRef = useRef<number | null>(null);
+  const pendingCommitRef = useRef<number | null>(null);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
   const middle = held ?? value;
   const clamp = (v: number): number => Math.round(Math.max(-limit, Math.min(limit, v)) * 100) / 100;
-  const apply = (v: number): void => {
-    onLive(clamp(v));
-    onCommit(clamp(v));
+  const clearScheduledCommit = (): void => {
+    if (commitTimerRef.current !== null) {
+      window.clearTimeout(commitTimerRef.current);
+      commitTimerRef.current = null;
+    }
   };
+  const flushCommit = (overrideValue?: number): void => {
+    clearScheduledCommit();
+    const target = overrideValue !== undefined ? clamp(overrideValue) : pendingCommitRef.current;
+    pendingCommitRef.current = null;
+    if (target !== null) {
+      onCommitRef.current(target);
+    }
+  };
+  const scheduleCommit = (v: number): void => {
+    const next = clamp(v);
+    onLive(next);
+    pendingCommitRef.current = next;
+    clearScheduledCommit();
+    commitTimerRef.current = window.setTimeout(() => {
+      commitTimerRef.current = null;
+      const target = pendingCommitRef.current;
+      pendingCommitRef.current = null;
+      if (target !== null) {
+        onCommitRef.current(target);
+      }
+    }, PHASE_INPUT_COMMIT_DEBOUNCE_MS);
+  };
+  useEffect(() => {
+    return () => {
+      clearScheduledCommit();
+    };
+  }, []);
   const finish = (v: number): void => {
+    clearScheduledCommit();
+    pendingCommitRef.current = null;
     onDragging(false);
     setHeld(null);
-    onCommit(clamp(v));
+    onCommitRef.current(clamp(v));
   };
   return (
     <div className="hud-slider">
@@ -753,15 +799,29 @@ function PhaseControl({
           onChange={(e) => {
             setDraft(e.target.value);
             const v = Number(e.target.value);
-            if (e.target.value.trim() !== "" && Number.isFinite(v)) apply(v);
+            if (e.target.value.trim() !== "" && Number.isFinite(v)) scheduleCommit(v);
           }}
-          onBlur={() => setDraft(null)}
+          onBlur={() => {
+            setDraft(null);
+            flushCommit();
+          }}
           onKeyDown={(e) => {
             const up = e.key === "ArrowUp" ? 1 : e.key === "ArrowDown" ? -1 : 0;
             if (up !== 0) {
               e.preventDefault();
               setDraft(null);
-              apply(value + up * (e.shiftKey ? 1 : 0.1));
+              scheduleCommit(value + up * (e.shiftKey ? 1 : 0.1));
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              const parsed = draft !== null && draft.trim() !== "" ? Number(draft) : NaN;
+              setDraft(null);
+              if (Number.isFinite(parsed)) {
+                const next = clamp(parsed);
+                onLive(next);
+                flushCommit(next);
+              } else {
+                flushCommit();
+              }
             }
             e.stopPropagation();
           }}
@@ -776,18 +836,21 @@ function PhaseControl({
         step="any"
         value={value}
         onPointerDown={() => {
+          clearScheduledCommit();
+          pendingCommitRef.current = null;
           setHeld(value);
           onDragging(true);
         }}
         onPointerUp={(e) => finish(Number((e.target as HTMLInputElement).value))}
         onPointerCancel={() => finish(value)}
+        onBlur={() => flushCommit()}
         onKeyDown={(e) => {
           const step =
             e.key === "ArrowUp" || e.key === "ArrowRight" ? 1 : e.key === "ArrowDown" || e.key === "ArrowLeft" ? -1 : 0;
           if (step === 0) return;
           e.preventDefault();
           e.stopPropagation();
-          apply(value + step * (e.shiftKey ? 1 : 0.1));
+          scheduleCommit(value + step * (e.shiftKey ? 1 : 0.1));
         }}
         onChange={(e) => onLive(clamp(Number(e.target.value)))}
       />
@@ -1311,6 +1374,8 @@ export interface ViewFigureOptions {
 export type RenderViewFigure = (format: ViewFigureFormat, opts: ViewFigureOptions) => Promise<Uint8Array>;
 
 export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
+  activeFileId = null,
+  activeSpectrumId,
   renderFigureRef,
   state,
   multiplets,
@@ -1404,6 +1469,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const [insetArmed, setInsetArmed] = useState(false);
   const insetArmedRef = useRef(false);
   insetArmedRef.current = insetArmed;
+  const activeFileIdRef = useRef<number | null>(activeFileId);
+  activeFileIdRef.current = activeFileId;
+  const activeSpectrumIdRef = useRef<string | undefined>(activeSpectrumId);
+  activeSpectrumIdRef.current = activeSpectrumId;
   const localIntegralBoundsRef = useRef<Map<string, { ppmHigh: number; ppmLow: number }>>(new Map());
   const localIntegralBiasesRef = useRef<Map<string, IntegralBiasParams>>(new Map());
   const hoveredIntegralHandleRef = useRef<{ id: string; part: "left" | "right" | "bias" } | null>(null);
@@ -1731,8 +1800,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         // moving and zooming, until "Fit Vertical Height" is asked for.
         const eps = 1e-4 * Math.abs(s.fullPpmLeft - s.fullPpmRight);
         const whole = req.ppm_left >= s.fullPpmLeft - eps && req.ppm_right <= s.fullPpmRight + eps;
-        const sourceKey = [s.loadedFolder, s.rawSha256, s.nucleus].join("|");
-        const recipeKey = [s.recipeVersion, s.topspinShown, s.fullPpmLeft, s.fullPpmRight].join("|");
+        const sourceKey = [
+          activeFileIdRef.current ?? "",
+          activeSpectrumIdRef.current ?? "",
+          s.loadedFolder,
+          s.rawSha256,
+          s.nucleus,
+        ].join("|");
+        const recipeKey = buildHeightLockRecipeKey(s);
         const windowMax = Math.max(1e-30, Math.abs(envelope.yMax), Math.abs(envelope.yMin));
         const lock = heightLockRef.current;
         const held =
@@ -1844,11 +1919,42 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   ]);
 
   useEffect(() => {
+    if (
+      insetArmed &&
+      shouldDisarmInset({
+        boxZoomActive: state.boxZoomActive,
+        integrateActive: state.integrateActive,
+        manualRefActive: state.manualRefActive,
+        activeHud: state.activeHud,
+        manualPeakMode: effectiveManualPeakMode,
+        pivotPickMode,
+        assignMode,
+      })
+    ) {
+      insetArmedRef.current = false;
+      setInsetArmed(false);
+    }
+  }, [
+    insetArmed,
+    state.boxZoomActive,
+    state.integrateActive,
+    state.manualRefActive,
+    state.activeHud,
+    effectiveManualPeakMode,
+    pivotPickMode,
+    assignMode,
+  ]);
+
+  useEffect(() => {
     const onEsc = (e: KeyboardEvent): void => {
       if (e.key === "Escape") {
         if (peakThresholdDragRef.current) {
           peakThresholdDragRef.current = null;
           schedulerRef.current?.markDirty();
+        }
+        if (insetArmedRef.current) {
+          insetArmedRef.current = false;
+          setInsetArmed(false);
         }
         if (displayPopoverOpen) setDisplayPopoverOpen(false);
         if (!onToggleManualPeakMode && localManualPeakMode) setLocalManualPeakMode(false);
@@ -4164,6 +4270,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     interface InsetView {
       readonly canvas: HTMLCanvasElement;
       env: DecodedNmrEnvelope | null;
+      envScope: string;
       rasterKey: string;
       rasterEnv: DecodedNmrEnvelope | null;
       busy: Promise<void> | null;
@@ -4243,6 +4350,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         view = {
           canvas: document.createElement("canvas"),
           env: null,
+          envScope: "",
           rasterKey: "",
           rasterEnv: null,
           busy: null,
@@ -4257,14 +4365,41 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       return view;
     };
 
+    const insetScope = (): string =>
+      [
+        activeFileIdRef.current ?? "",
+        activeSpectrumIdRef.current ?? "",
+        stateRef.current.rawSha256 ?? "",
+        stateRef.current.loadedFolder ?? "",
+        stateRef.current.nucleus,
+      ].join("|");
+
     /** Brings the inset's data up to date: the main trace has too few points per ppm to enlarge. */
     const loadInset = (inset: ZoomInsetBox): InsetView => {
       const view = insetViewOf(inset.id);
       const s = stateRef.current;
+      const scope = insetScope();
+      if (view.envScope !== scope) {
+        view.env = null;
+        view.rasterEnv = null;
+        view.rasterKey = "";
+        view.envScope = scope;
+      }
       const hi = Math.max(inset.ppmHigh, inset.ppmLow);
       const lo = Math.min(inset.ppmHigh, inset.ppmLow);
       const keyOf = (a: number, b: number): string =>
-        [a, b, s.loadedFolder, s.nucleus, s.recipeVersion, s.ph0Deg, s.ph1Deg, s.pivotPpm, s.arplsEnabled, s.arplsLog10Lambda, s.solventRefPpm].join("|");
+        [
+          scope,
+          a,
+          b,
+          s.recipeVersion,
+          s.ph0Deg,
+          s.ph1Deg,
+          s.pivotPpm,
+          s.arplsEnabled,
+          s.arplsLog10Lambda,
+          s.solventRefPpm ?? "",
+        ].join("|");
       // With a fixed height an enlarged inset keeps the scale of the range it was made with.
       const homeHi = inset.homeHigh ?? hi;
       const homeLo = inset.homeLow ?? lo;
@@ -4439,6 +4574,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
       const ppmL = envelopeRef.current?.ppmLeft ?? stateRef.current.ppmLeft;
       const ppmR = envelopeRef.current?.ppmRight ?? stateRef.current.ppmRight;
+      const allInsets = extraInsetsRef.current ?? localInsetsRef.current;
+      if (insetViews.size > 0) {
+        const liveIds = new Set(allInsets.map((i) => i.id));
+        for (const [id, view] of insetViews) {
+          if (!liveIds.has(id)) {
+            view.canvas.width = 0;
+            view.canvas.height = 0;
+            insetViews.delete(id);
+          }
+        }
+      }
       const rawInsets = shownInsets();
       const insetHits: ZoomInsetHit[] = [];
       if (!assignModeRef.current && !chromatogramOverlayRef.current && rawInsets.length > 0) {
@@ -4633,10 +4779,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
       try {
         if (format === "png") {
-          const scale = 4;
+          const { scale, bitmapWidth, bitmapHeight } = computePngExportDimensions(width, height, 4);
           const bitmap = document.createElement("canvas");
-          bitmap.width = width * scale;
-          bitmap.height = height * scale;
+          bitmap.width = bitmapWidth;
+          bitmap.height = bitmapHeight;
           const ctx = bitmap.getContext("2d");
           if (!ctx) throw new Error("2D canvas is unavailable");
           draw(ctx, scale);
@@ -6298,6 +6444,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       // Alt+drag spawns an on-canvas WYSIWYG zoom inset box (outside Phase HUD)
       if (!assignModeRef.current && !chromatogramOverlayRef.current && (e.altKey || insetArmedRef.current) && e.button === 0 && s.activeHud !== "phase") {
+        insetArmedRef.current = false;
         setInsetArmed(false);
         canvas.setPointerCapture(e.pointerId);
         boxZoomDragRef.current = {
@@ -7138,6 +7285,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         hoveredInsetActionRef.current = null;
         hoverCleared = true;
       }
+      if (hoverPaneIdRef.current !== null) {
+        hoverPaneIdRef.current = null;
+        hoverCleared = true;
+      }
       updateDynamicCursor();
       if (
         hoverCleared ||
@@ -7203,6 +7354,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       cancelLongPress();
       activeTouches.clear();
       rejectedTouchIds.clear();
+      if (renderFigureRef && renderFigureRef.current === renderFigure) {
+        renderFigureRef.current = null;
+      }
+      for (const view of insetViews.values()) {
+        view.canvas.width = 0;
+        view.canvas.height = 0;
+      }
+      insetViews.clear();
+      insetEnvelopes.clear();
       if (!assignModeRef.current) {
         setEphemeralCursorPpm(null);
       }
@@ -7221,6 +7381,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     if (!effectiveManualPeakMode) return;
     if (onToggleManualPeakMode) onToggleManualPeakMode(false);
     else setLocalManualPeakMode(false);
+  };
+  const clearInsetArmedIfActive = (): void => {
+    if (!insetArmedRef.current) return;
+    insetArmedRef.current = false;
+    setInsetArmed(false);
   };
   const acqFolder = acqMeta?.folderName?.trim() || "";
   const acqTitle = acqMeta?.title?.trim() || "";
@@ -8050,6 +8215,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               className={`pill-action ${state.activeHud === "phase" ? "is-active" : ""}`}
               onClick={() => {
                 clearManualPeakIfActive();
+                clearInsetArmedIfActive();
                 onUpdateState({
                   activeHud: state.activeHud === "phase" ? "none" : "phase",
                   boxZoomActive: false,
@@ -8068,6 +8234,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               className={`pill-action ${state.activeHud === "baseline" ? "is-active" : ""}`}
               onClick={() => {
                 clearManualPeakIfActive();
+                clearInsetArmedIfActive();
                 onUpdateState({
                   activeHud: state.activeHud === "baseline" ? "none" : "baseline",
                   boxZoomActive: false,
@@ -8086,6 +8253,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               className={`pill-action ${state.manualRefActive ? "is-active" : ""}`}
               onClick={() => {
                 clearManualPeakIfActive();
+                clearInsetArmedIfActive();
                 onUpdateState({
                   manualRefActive: !state.manualRefActive,
                   boxZoomActive: false,
@@ -8110,6 +8278,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               className={`pill-action ${effectiveManualPeakMode ? "is-active" : ""}`}
               aria-pressed={effectiveManualPeakMode}
               onClick={() => {
+                clearInsetArmedIfActive();
                 const next = !effectiveManualPeakMode;
                 if (onToggleManualPeakMode) {
                   onToggleManualPeakMode(next);
@@ -8134,6 +8303,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               className={`pill-action ${state.integrateActive ? "is-active" : ""}`}
               onClick={() => {
                 clearManualPeakIfActive();
+                clearInsetArmedIfActive();
                 onUpdateState({
                   integrateActive: !state.integrateActive,
                   boxZoomActive: false,
@@ -8163,6 +8333,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               className={`pill-action ${state.boxZoomActive ? "is-active" : ""}`}
               onClick={() => {
                 clearManualPeakIfActive();
+                clearInsetArmedIfActive();
                 onUpdateState({
                   boxZoomActive: !state.boxZoomActive,
                   manualRefActive: false,
@@ -8180,7 +8351,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               aria-pressed={insetArmed}
               onClick={() => {
                 clearManualPeakIfActive();
-                setInsetArmed(!insetArmed);
+                const next = !insetArmedRef.current;
+                insetArmedRef.current = next;
+                setInsetArmed(next);
                 onUpdateState({
                   boxZoomActive: false,
                   manualRefActive: false,

@@ -52,6 +52,35 @@ export interface ExperimentalHrmsRecord {
   readonly isotopeCosine?: number | null;
 }
 
+/** Per-file frontend transient state isolated across open study files. */
+export interface PerFileTransientSlice {
+  readonly experimentalHrmsByCompound: Readonly<Record<string, ExperimentalHrmsRecord>>;
+  readonly extraInsets: readonly ZoomInsetBox[];
+  readonly integralBiases: Readonly<Record<string, IntegralBiasParams>>;
+  readonly chromatogramOverlay: ChromatogramOverlayView | null;
+}
+
+export const EMPTY_PER_FILE_TRANSIENT: PerFileTransientSlice = {
+  experimentalHrmsByCompound: {},
+  extraInsets: [],
+  integralBiases: {},
+  chromatogramOverlay: null,
+};
+
+export function extractPerFileTransient(
+  state: Pick<
+    StudyWorkspaceState,
+    "experimentalHrmsByCompound" | "extraInsets" | "integralBiases" | "chromatogramOverlay"
+  >,
+): PerFileTransientSlice {
+  return {
+    experimentalHrmsByCompound: state.experimentalHrmsByCompound,
+    extraInsets: state.extraInsets,
+    integralBiases: state.integralBiases,
+    chromatogramOverlay: state.chromatogramOverlay,
+  };
+}
+
 export const INITIAL_COMPOUND_PROPERTIES: CompoundPropertiesDto = {
   compound_id: "cmpd_001",
   label: "Compound 1",

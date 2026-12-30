@@ -474,8 +474,6 @@ export interface UpdateRecipeRequest {
   readonly lb_hz?: number;
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
-  readonly topspin_shown?: boolean;
-  readonly topspin_available?: boolean;
   readonly manual_peaks?: readonly ManualPeakDto[];
   readonly folder_name?: string | null;
   readonly lp_mode?: string;
@@ -6034,9 +6032,6 @@ export async function deleteManualPeak(peakId: string): Promise<readonly ManualP
 export async function editMultiplet(
   req: EditMultipletRequest,
 ): Promise<readonly MultipletDto[]> {
-  if (isOsiMobileHost()) {
-    throw desktopOnlyError("Multiplet editing");
-  }
   if (isTauriRuntime()) {
     return studioInvoke<MultipletDto[]>("nmr_edit_multiplet", { req });
   }
@@ -6077,9 +6072,6 @@ export async function deleteMultiplets(ids: readonly string[]): Promise<readonly
 export async function mergeMultiplets(
   ids: readonly string[],
 ): Promise<readonly MultipletDto[]> {
-  if (isOsiMobileHost()) {
-    throw desktopOnlyError("Multiplet merging");
-  }
   if (isTauriRuntime()) {
     return studioInvoke<MultipletDto[]>("nmr_merge_multiplets", { ids: [...ids] });
   }
@@ -6102,9 +6094,6 @@ export async function splitMultiplet(
   id: string,
   splitPpm: number,
 ): Promise<readonly MultipletDto[]> {
-  if (isOsiMobileHost()) {
-    throw desktopOnlyError("Multiplet splitting");
-  }
   if (isTauriRuntime()) {
     return studioInvoke<MultipletDto[]>("nmr_split_multiplet", { id, splitPpm });
   }
@@ -6117,9 +6106,6 @@ export async function splitMultiplet(
 export async function updateProcessingParams(
   req: UpdateNmrProcessingParamsRequest,
 ): Promise<SpectraLoadedDto> {
-  if (isOsiMobileHost()) {
-    throw desktopOnlyError("Advanced NMR processing");
-  }
   if (isTauriRuntime()) {
     return studioInvoke<SpectraLoadedDto>("nmr_update_processing_params", { req });
   }

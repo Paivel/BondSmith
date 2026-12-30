@@ -74,9 +74,13 @@ pub fn study_save_dialog(
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<DialogOutcome<StudyStateDto>, String> {
-    let (existing, default_name) = {
+    let (file_id, existing, default_name) = {
         let engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
-        (engine.document_path.clone(), engine.document_name())
+        (
+            engine.active_file_id(),
+            engine.document_path.clone(),
+            engine.document_name(),
+        )
     };
     let target = match existing {
         Some(p) if !save_as => p,
@@ -103,7 +107,11 @@ pub fn study_save_dialog(
         }
     };
     let mut engine = state.engine.lock().map_err(|_| "engine lock poisoned".to_owned())?;
-    let receipt = engine.save_study_with_options(&target, include_raw_2d.unwrap_or(true))?;
+    let receipt = engine.save_study_file_with_options(
+        file_id,
+        &target,
+        include_raw_2d.unwrap_or(true),
+    )?;
     Ok(DialogOutcome {
         cancelled: false,
         message: receipt.message.clone(),
@@ -198,15 +206,18 @@ pub fn study_open_dialog(
 
     match ext.as_str() {
         "cdx" | "cdxml" | "mol" | "sdf" => {
-            let mut engine = state
-                .engine
-                .lock()
-                .map_err(|_| "engine lock poisoned".to_owned())?;
-            let receipt = engine.import_file(&path, true)?;
+            let study = {
+                let mut engine = state
+                    .engine
+                    .lock()
+                    .map_err(|_| "engine lock poisoned".to_owned())?;
+                engine.open_in_new_file(|e| bondsmith_engine::payload::open_study(e, &path))?
+            };
+            v05.clear_study_session();
             Ok(DialogOutcome {
                 cancelled: false,
-                message: receipt.message.clone(),
-                result: Some(engine.study_state(receipt.message)),
+                message: study.message.clone(),
+                result: Some(study),
             })
         }
         "jdx" | "dx" | "jcamp" | "jdf" | "csv" | "tsv" => {
@@ -260,22 +271,31 @@ pub fn study_open_dialog(
             })
         }
         _ => {
-            let (msg, study) = {
+            let (msg, study, focused_existing) = {
                 let mut engine = state
                     .engine
                     .lock()
                     .map_err(|_| "engine lock poisoned".to_owned())?;
-                engine.open_in_new_file(|e| e.open_document(&path))?;
-                let msg = format!(
-                    "Opened {} ({} compound{})",
-                    engine.document_name(),
-                    engine.slots.len(),
-                    if engine.slots.len() == 1 { "" } else { "s" }
-                );
-                let study = engine.study_state(msg.clone());
-                (msg, study)
+                if let Some(existing_id) = engine.find_open_file_by_path(&path) {
+                    engine.select_study_file(existing_id)?;
+                    let msg = format!("Switched to {}", engine.document_name());
+                    let study = engine.study_state(msg.clone());
+                    (msg, study, true)
+                } else {
+                    engine.open_in_new_file(|e| e.open_document(&path))?;
+                    let msg = format!(
+                        "Opened {} ({} compound{})",
+                        engine.document_name(),
+                        engine.slots.len(),
+                        if engine.slots.len() == 1 { "" } else { "s" }
+                    );
+                    let study = engine.study_state(msg.clone());
+                    (msg, study, false)
+                }
             };
-            v05.clear_study_session();
+            if !focused_existing {
+                v05.clear_study_session();
+            }
             Ok(DialogOutcome {
                 cancelled: false,
                 message: msg,

@@ -1078,6 +1078,12 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
             reason: format!("must be finite (got {})", recipe.manual_shift_delta_ppm),
         });
     }
+    if !recipe.pdata_shift_delta_ppm.is_finite() {
+        return Err(NmrDspError::InvalidParameter {
+            param: "pdata_shift_delta_ppm",
+            reason: format!("must be finite (got {})", recipe.pdata_shift_delta_ppm),
+        });
+    }
     if let Some(p) = recipe.manual_phase
         && (!p.ph0_deg.is_finite()
             || !p.ph1_deg.is_finite()
@@ -1814,5 +1820,22 @@ mod tests {
         assert_ne!(base.stage_blake3, with_lp.stage_blake3);
         assert!(with_lp.real.iter().all(|v| v.is_finite()));
         assert_ne!(base.real.as_ref(), with_lp.real.as_ref());
+    }
+
+    #[test]
+    fn validate_recipe_rejects_non_finite_pdata_shift_delta() {
+        let exp = Bruker1D::read(bmrb_fixture("bmse000001_1H")).unwrap();
+        let mut pipe = Pipeline1D::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let recipe = DspRecipe1D {
+                pdata_shift_delta_ppm: bad,
+                ..DspRecipe1D::default()
+            };
+            let err = pipe.process_bruker(&exp, &recipe).unwrap_err();
+            assert!(
+                matches!(err, NmrDspError::InvalidParameter { param: "pdata_shift_delta_ppm", .. }),
+                "expected InvalidParameter for pdata_shift_delta_ppm={bad}, got {err:?}"
+            );
+        }
     }
 }

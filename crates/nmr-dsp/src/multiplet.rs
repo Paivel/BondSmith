@@ -3081,8 +3081,9 @@ pub fn format_signal(m: &Multiplet1D, nucleus: &str) -> String {
         parts.push(format!("J = {} Hz", js.join(", ")));
     }
     if let Some(n) = m.normalized_h.filter(|n| n.is_finite() && *n > 0.0) {
-        // Integrals count nuclei of the observed kind: `3H` in 1H, `3F` in 19F.
-        let element = nucleus.trim_matches(|c: char| c.is_ascii_digit());
+        // Integrals count nuclei of the observed kind: `3H` in 1H, `3F` in 19F, `1P` in 31P{1H}.
+        let observed = crate::heteronuclei::normalize_nucleus(nucleus);
+        let element = observed.trim_matches(|c: char| c.is_ascii_digit());
         let unit = if element.is_empty() { "H" } else { element };
         parts.push(format!("{:.0}{unit}", n.round().max(1.0)));
     }
@@ -3775,5 +3776,48 @@ mod tests {
         );
         assert!(is_in_windows(0.69, &cd3cn_c13));
         assert!(is_in_windows(1.95, &cd3cn_c13));
+    }
+
+    #[test]
+    fn pr18_format_signal_heteronuclear_tags() {
+        let sig = |ppm: f64, mult: &str, js: Vec<f64>, n_h: Option<f64>| Multiplet1D {
+            id: "M1".into(),
+            k_start: 0,
+            k_end: 10,
+            ppm_center: ppm,
+            ppm_high: ppm + 0.05,
+            ppm_low: ppm - 0.05,
+            raw_area: 1.0,
+            normalized_h: n_h,
+            lines_hz: vec![ppm * 202.46],
+            multiplicity: mult.into(),
+            j_hz: js,
+        };
+
+        // Proton-decoupled 31P{1H} must emit `1P`, never mangled `1P{1H}`.
+        assert_eq!(
+            format_signal(&sig(24.35, "s", vec![], Some(1.0)), "31P{1H}"),
+            "24.35 (s, 1P)"
+        );
+        assert_eq!(
+            format_signal(&sig(-12.40, "d", vec![15.2], Some(2.0)), "<31P{1H}>"),
+            "-12.40 (d, J = 15.2 Hz, 2P)"
+        );
+        assert_eq!(
+            format_signal(&sig(-62.50, "s", vec![], Some(3.0)), "19F"),
+            "-62.50 (s, 3F)"
+        );
+        assert_eq!(
+            format_signal(&sig(-62.50, "q", vec![8.4], Some(3.0)), "19F{1H}"),
+            "-62.50 (q, J = 8.4 Hz, 3F)"
+        );
+        assert_eq!(
+            format_signal(&sig(170.24, "s", vec![], Some(1.0)), "13C"),
+            "170.2"
+        );
+        assert_eq!(
+            format_signal(&sig(7.48, "d", vec![8.3], Some(6.0)), "1H"),
+            "7.48 (d, J = 8.3 Hz, 6H)"
+        );
     }
 }

@@ -20,6 +20,7 @@ import {
   type Study1DTraceDto,
 } from "../ipc/client";
 import { useEphemeralIpcTiming } from "../state/ephemeral";
+import { pruneSelectedMultipletIds } from "../state/workspaceHelpers";
 import {
   SpectraStackBar,
   type SpectraOverlayItem,
@@ -1032,6 +1033,9 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   // Manual peak & multiplet editing state
   const [localManualPeakMode, setLocalManualPeakMode] = useState<boolean>(false);
   const [selectedMultipletIds, setSelectedMultipletIds] = useState<readonly string[]>([]);
+  useEffect(() => {
+    setSelectedMultipletIds((prev) => pruneSelectedMultipletIds(prev, multiplets));
+  }, [multiplets]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState<string>("");
   const [editMult, setEditMult] = useState<string>("");
@@ -1353,8 +1357,12 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                   aria-checked={openOptions.useTopspin === useTopspin}
                   className={`choice-btn ${openOptions.useTopspin === useTopspin ? "is-active" : ""}`}
                   onClick={() => {
-                    onChangeOpenOptions({ ...openOptions, useTopspin });
-                    onShowTopspin?.(useTopspin);
+                    if (openOptions.useTopspin !== useTopspin) {
+                      onChangeOpenOptions({ ...openOptions, useTopspin });
+                    }
+                    if (Boolean(state.topspinShown) !== useTopspin) {
+                      onShowTopspin?.(useTopspin);
+                    }
                   }}
                 >
                   {label}

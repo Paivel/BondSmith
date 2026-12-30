@@ -5,6 +5,36 @@
 const ATTEMPTS = 4;
 /** Give up on an attempt when no data has arrived for this long. */
 const STALL_MS = 15_000;
+/** Fallback expected engine size when the server omits Content-Length. */
+export const FALLBACK_ENGINE_BYTES = 13.6e6;
+
+/** Checks the 4-byte WebAssembly binary magic header (`\0asm`). */
+export function hasWasmMagic(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d;
+}
+
+/** Throws if `bytes` is not a valid WebAssembly module (e.g. HTML error page or truncated payload). */
+export function assertWasmMagic(bytes: Uint8Array): Uint8Array {
+  if (!hasWasmMagic(bytes)) {
+    throw new Error("the server did not send the engine file");
+  }
+  return bytes;
+}
+
+/** Parses a positive numeric `Content-Length` header value, or returns `null` if unavailable/invalid. */
+export function parseContentLength(headers?: Pick<Headers, "get"> | null): number | null {
+  const raw = headers?.get("content-length");
+  if (!raw) return null;
+  const parsed = Number(raw.trim());
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** Computes download progress fraction in `[0, 1]`, preferring server `Content-Length` over fallback size. */
+export function computeDownloadFraction(loadedBytes: number, totalBytes: number | null): number {
+  const denom = totalBytes !== null && totalBytes > 0 ? totalBytes : FALLBACK_ENGINE_BYTES;
+  if (!Number.isFinite(loadedBytes) || loadedBytes <= 0) return 0;
+  return Math.min(1, loadedBytes / denom);
+}
 
 function progressCard(): { update: (text: string, done?: number) => void; fail: (text: string) => void; remove: () => void } {
   // Outside a page (tests) there is nothing to draw on.
@@ -52,7 +82,10 @@ function progressCard(): { update: (text: string, done?: number) => void; fail: 
   };
 }
 
-async function fetchOnce(url: string, onBytes: (loaded: number) => void): Promise<Uint8Array> {
+async function fetchOnce(
+  url: string,
+  onBytes: (loaded: number, totalBytes: number | null) => void,
+): Promise<Uint8Array> {
   const abort = new AbortController();
   let stall: ReturnType<typeof setTimeout> | undefined;
   const alive = (): void => {
@@ -63,7 +96,12 @@ async function fetchOnce(url: string, onBytes: (loaded: number) => void): Promis
   try {
     const res = await fetch(url, { signal: abort.signal });
     if (!res.ok) throw new Error(`the server answered ${res.status}`);
-    if (!res.body) return new Uint8Array(await res.arrayBuffer());
+    const totalBytes = parseContentLength(res.headers);
+    if (!res.body) {
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      onBytes(bytes.length, totalBytes);
+      return assertWasmMagic(bytes);
+    }
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
     let loaded = 0;
@@ -73,7 +111,7 @@ async function fetchOnce(url: string, onBytes: (loaded: number) => void): Promis
       alive();
       chunks.push(value);
       loaded += value.length;
-      onBytes(loaded);
+      onBytes(loaded, totalBytes);
     }
     const bytes = new Uint8Array(loaded);
     let at = 0;
@@ -82,10 +120,7 @@ async function fetchOnce(url: string, onBytes: (loaded: number) => void): Promis
       at += chunk.length;
     }
     // "\0asm": anything else is an error page or a cut-off file.
-    if (bytes[0] !== 0 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
-      throw new Error("the server did not send the engine file");
-    }
-    return bytes;
+    return assertWasmMagic(bytes);
   } finally {
     clearTimeout(stall);
   }
@@ -98,9 +133,10 @@ export async function downloadEngine<T>(url: string, start: (bytes: Uint8Array) 
     const label = attempt === 1 ? "Loading the engine" : `Loading the engine, attempt ${attempt} of ${ATTEMPTS}`;
     card.update(`${label}…`);
     try {
-      const bytes = await fetchOnce(url, (loaded) => {
+      const bytes = await fetchOnce(url, (loaded, totalBytes) => {
         const mb = loaded / 1e6;
-        card.update(`${label}… ${mb.toFixed(1)} MB`, Math.min(1, mb / 13.6));
+        const suffix = totalBytes !== null ? ` / ${(totalBytes / 1e6).toFixed(1)} MB` : " MB";
+        card.update(`${label}… ${mb.toFixed(1)}${suffix}`, computeDownloadFraction(loaded, totalBytes));
       });
       card.update("Starting the engine…", 1);
       const result = await start(bytes);

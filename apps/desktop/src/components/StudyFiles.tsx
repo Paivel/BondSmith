@@ -6,14 +6,26 @@ interface StudyFilesProps {
   readonly files: readonly StudyFileDto[];
   /** Files listed above the open compounds end with the active one; the rest go below. */
   readonly part: "before" | "after";
+  /** Folded file IDs shared across the `before` and `after` splits so switching active files preserves fold state. */
+  readonly foldedFileIds: ReadonlySet<number>;
+  readonly onToggleFold: (fileId: number) => void;
+  readonly onUnfold: (fileId: number) => void;
   readonly onOpen: (fileId: number, compoundId?: string, spectrumId?: string) => void;
   readonly onClose: (fileId: number) => void;
   readonly onMoveSpectrum: (move: SpectrumMove) => void;
 }
 
 /** Top level of the sidebar tree: study file, then its compounds, then their spectra. */
-export const StudyFiles: React.FC<StudyFilesProps> = ({ files, part, onOpen, onClose, onMoveSpectrum }) => {
-  const [folded, setFolded] = useState<ReadonlySet<number>>(new Set());
+export const StudyFiles: React.FC<StudyFilesProps> = ({
+  files,
+  part,
+  foldedFileIds,
+  onToggleFold,
+  onUnfold,
+  onOpen,
+  onClose,
+  onMoveSpectrum,
+}) => {
   /** Drop place: before `beforeId`, or last in the compound when `null`. */
   const [drop, setDrop] = useState<{ readonly key: string; readonly beforeId: string | null } | null>(null);
   /** Handlers that let a compound of a file that is not on screen take a spectrum. */
@@ -61,14 +73,14 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({ files, part, onOpen, onC
     <>
       {shown.map((file) => {
         const name = file.name.replace(/\.(chemz|chem)$/i, "");
-        const isOpen = file.active || !folded.has(file.id);
+        const isOpen = file.active || !foldedFileIds.has(file.id);
         return (
           <div key={file.id} className="study-file" role="group" aria-label={`File ${name}`}>
             <div
               className={`study-file-head ${file.active ? "is-active" : ""}`}
               onDragEnter={() => {
-                if (spectrumDrag.current && folded.has(file.id)) {
-                  setFolded((prev) => new Set([...prev].filter((id) => id !== file.id)));
+                if (spectrumDrag.current && foldedFileIds.has(file.id)) {
+                  onUnfold(file.id);
                 }
               }}
             >
@@ -78,13 +90,7 @@ export const StudyFiles: React.FC<StudyFilesProps> = ({ files, part, onOpen, onC
                 disabled={file.active}
                 aria-expanded={isOpen}
                 aria-label={`${isOpen ? "Fold" : "Unfold"} ${name}`}
-                onClick={() =>
-                  setFolded((prev) => {
-                    const next = new Set(prev);
-                    if (!next.delete(file.id)) next.add(file.id);
-                    return next;
-                  })
-                }
+                onClick={() => onToggleFold(file.id)}
               >
                 {isOpen ? "▾" : "▸"}
               </button>
