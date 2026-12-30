@@ -1176,6 +1176,17 @@ pub fn assign_delete_link(
     engine.delete_assignment_link(&id)
 }
 
+#[tauri::command]
+pub fn spectra_set_open_options(
+    options: bondsmith_engine::backend::SpectrumOpenOptions,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    with_engine(&state, |e| {
+        e.open_options = options;
+        Ok(())
+    })
+}
+
 #[tauri::command(async)]
 pub fn spectra_auto_phase(state: State<'_, DesktopState>) -> Result<AutoPhaseDto, String> {
     let mut engine = state
@@ -1657,6 +1668,36 @@ pub fn nmr_edit_multiplet(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<MultipletDto>, String> {
     with_engine(&state, |e| e.edit_multiplet_full(&req))
+}
+
+#[tauri::command]
+pub fn nmr_delete_peaks_in_region(
+    hi: f64,
+    lo: f64,
+    single_lines: bool,
+    state: State<'_, DesktopState>,
+) -> Result<(usize, Vec<bondsmith_engine::backend::ManualPeakDto>), String> {
+    with_engine(&state, |e| {
+        let count = e.delete_peaks_in_region(hi, lo, single_lines)?;
+        Ok((count, e.list_manual_peaks()))
+    })
+}
+
+#[tauri::command]
+pub fn nmr_delete_multiplet_line(
+    id: String,
+    ppm: f64,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.delete_multiplet_line(&id, ppm))
+}
+
+#[tauri::command]
+pub fn nmr_delete_multiplets(
+    ids: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| Ok(e.delete_multiplets(&ids)))
 }
 
 #[tauri::command]

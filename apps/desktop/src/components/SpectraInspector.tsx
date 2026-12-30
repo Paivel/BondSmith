@@ -1,3 +1,4 @@
+import type { SpectrumOpenOptions } from "../ipc/client";
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import type { ChiralCertifiedResultDto } from "../ipc/client";
 
@@ -316,6 +317,13 @@ export interface SpectraInspectorProps {
     readonly forwardPoints: number;
     readonly backwardPoints: number;
   };
+  readonly onDeleteMultiplets?: (ids: readonly string[]) => void;
+  readonly openOptions?: SpectrumOpenOptions;
+  readonly onChangeOpenOptions?: (options: SpectrumOpenOptions) => void;
+  readonly onShowTopspin?: (show: boolean) => void;
+  readonly onReprocess?: () => void;
+  readonly baselineKnotsHidden?: boolean;
+  readonly onHideBaselineKnots?: (hidden: boolean) => void;
   readonly onApply1DLinearPrediction?: (
     mode: string,
     order: number,
@@ -776,6 +784,16 @@ const SCOPED_STYLES = `
 }
 `;
 
+const OPEN_STEP_CHOICES: readonly (readonly [
+  "autoPhase" | "baseline" | "solventReference" | "lineBroadening",
+  string,
+])[] = [
+  ["autoPhase", "Automatic phase"],
+  ["baseline", "Baseline (arPLS)"],
+  ["solventReference", "Solvent reference"],
+  ["lineBroadening", "Line broadening (EM)"],
+];
+
 export interface ViewFigureLabels {
   readonly peakLabels: boolean;
   readonly integrals: boolean;
@@ -929,6 +947,13 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   process2DBusy = false,
   onRun2DProcess,
   lp1DParams,
+  onDeleteMultiplets,
+  openOptions,
+  onChangeOpenOptions,
+  onShowTopspin,
+  onReprocess,
+  baselineKnotsHidden = false,
+  onHideBaselineKnots,
   onApply1DLinearPrediction,
   lp2DParams,
   onApply2DLinearPrediction,
@@ -1313,6 +1338,69 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
           >
             Open JCAMP / Varian / CSV…
           </button>
+        )}
+        {!is2DMode && openOptions && onChangeOpenOptions && (
+          <details className="spectra-open-options">
+            <summary>
+              When opening: <strong>{openOptions.useTopspin ? "TopSpin result" : "reprocess"}</strong>
+            </summary>
+            <div className="segmented-choice" role="radiogroup" aria-label="How to open Bruker spectra">
+              {([[true, "TopSpin result"], [false, "Reprocess FID"]] as const).map(([useTopspin, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  role="radio"
+                  aria-checked={openOptions.useTopspin === useTopspin}
+                  className={`choice-btn ${openOptions.useTopspin === useTopspin ? "is-active" : ""}`}
+                  onClick={() => {
+                    onChangeOpenOptions({ ...openOptions, useTopspin });
+                    onShowTopspin?.(useTopspin);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="bs-spec-label">Reprocessing includes</span>
+            {OPEN_STEP_CHOICES.map(([key, label]) => (
+              <label key={key} className="inspector-checkbox">
+                <input
+                  type="checkbox"
+                  checked={openOptions[key]}
+                  onChange={(e) => onChangeOpenOptions({ ...openOptions, [key]: e.target.checked })}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+            <label className="inspector-checkbox">
+              <span>Zero-fill</span>
+              <select
+                className="solvent-select"
+                aria-label="Zero-fill when opening"
+                value={openOptions.zeroFill}
+                onChange={(e) => onChangeOpenOptions({ ...openOptions, zeroFill: Number(e.target.value) })}
+              >
+                <option value={0}>Default</option>
+                <option value={1}>1x</option>
+                <option value={2}>2x</option>
+                <option value={4}>4x</option>
+              </select>
+            </label>
+            <p className="panel-hint">
+              TopSpin result or Reprocess FID also switches the spectrum on screen. The boxes apply to spectra
+              opened from now on, or to this one with the button.
+            </p>
+            {onReprocess && (
+              <button
+                type="button"
+                className="secondary-btn"
+                title="Process the FID again with these settings. Phase and baseline points set by hand are dropped (undo brings them back)."
+                onClick={onReprocess}
+              >
+                Apply to This Spectrum
+              </button>
+            )}
+          </details>
         )}
         {!is2DMode && onOpenKineticsSeries && (
           <div className="inspector-row-actions" style={{ marginTop: 4 }}>
@@ -2543,7 +2631,17 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 Spline Knots
               </button>
             </div>
-            {effectiveBaselineMode === "spline_knots" && (
+            {effectiveBaselineMode === "spline_knots" && baselineKnotsHidden && (
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ marginTop: 4, padding: "4px 6px", fontSize: 10.5 }}
+                onClick={() => onHideBaselineKnots?.(false)}
+              >
+                Edit Knots ({effectiveSplineKnots.length})
+              </button>
+            )}
+            {effectiveBaselineMode === "spline_knots" && !baselineKnotsHidden && (
               <div style={{ display: "flex", flexDirection: "column", gap: 5, marginTop: 4 }}>
                 <div className="bs-spec-row">
                   <input
@@ -2608,6 +2706,18 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                       </span>
                     ))}
                   </div>
+                )}
+                {onHideBaselineKnots && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    style={{ padding: "4px 6px", fontSize: 10.5 }}
+                    disabled={effectiveSplineKnots.length < 2}
+                    title="Keep the baseline correction and hide its points"
+                    onClick={() => onHideBaselineKnots(true)}
+                  >
+                    Done
+                  </button>
                 )}
               </div>
             )}
@@ -2719,6 +2829,23 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             >
               Split
             </button>
+            {onDeleteMultiplets && (
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+                disabled={multiplets.length === 0}
+                title="Delete the checked signals, or all of them when none is checked. Manual peaks stay."
+                onClick={() => {
+                  onDeleteMultiplets(
+                    selectedMultipletIds.length > 0 ? selectedMultipletIds : multiplets.map((m) => m.id),
+                  );
+                  setSelectedMultipletIds([]);
+                }}
+              >
+                {selectedMultipletIds.length > 0 ? `Delete (${selectedMultipletIds.length})` : "Delete All"}
+              </button>
+            )}
           </div>
         )}
 

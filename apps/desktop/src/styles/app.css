@@ -533,6 +533,27 @@
   gap: 12px;
 }
 
+.hud-phase-value {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-phase-value input {
+  width: 66px;
+  padding: 2px 5px;
+  font: inherit;
+  color: var(--ink-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+}
+
+.hud-slider input[type="range"] {
+  width: 100%;
+  min-width: 170px;
+}
+
 .hud-slider {
   display: flex;
   flex-direction: column;
@@ -11464,6 +11485,23 @@ html.osi-mobile-host .ai-drawer-foot {
   flex-direction: column;
   gap: 3px;
   padding: 5px;
+}
+
+.spectra-open-options {
+  margin-top: 6px;
+  font-size: 11.5px;
+}
+
+.spectra-open-options summary {
+  cursor: pointer;
+}
+
+.spectra-open-options > :not(summary) {
+  margin-top: 6px;
+}
+
+.spectra-open-options .inspector-checkbox {
+  display: flex;
 }
 
 .study-file {

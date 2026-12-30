@@ -14,8 +14,8 @@ use tauri::ipc::{InvokeResponseBody, Response};
 
 use crate::RuntimeCapabilities;
 use crate::backend::{
-    ActionReceipt, AssignmentLinkDto, CompoundSpectrumSummaryDto, SelectCompoundSpectrumResultDto,
- StudyFileDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
+    ActionReceipt, AssignmentLinkDto, CompoundSpectrumSummaryDto, EditMultipletSpec, SelectCompoundSpectrumResultDto,
+    SpectrumOpenOptions, StudyFileDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
     EditPreviewDto, EditReceipt, EngineCore, ManualPeakDto, MultipletDto, PreparedBrukerImport,
     SpectraFrameRequest, SpectraLoadedDto, Study1DTraceDto, StudySaveReceiptDto, StudyStateDto,
     UpdateRecipeRequest, prepare_bruker_import_confined,
@@ -1104,6 +1104,80 @@ pub fn study_file_close(id: u32, state: BondSmith<'_>) -> Result<StudyStateDto, 
         refresh_views(&state, e);
         Ok(e.study_state("Closed study file"))
     })
+}
+
+#[tauri::command]
+pub fn spectra_set_open_options(
+    options: SpectrumOpenOptions,
+    state: BondSmith<'_>,
+) -> Result<(), String> {
+    state.with_engine(|e| {
+        e.open_options = options;
+        Ok(())
+    })
+}
+
+#[tauri::command(async)]
+pub fn nmr_update_processing_params(
+    req: UpdateRecipeRequest,
+    state: BondSmith<'_>,
+) -> Result<SpectraLoadedDto, String> {
+    state.with_engine(|e| e.reprocess_bruker_recipe(req))
+}
+
+#[tauri::command]
+pub fn nmr_edit_multiplet(
+    req: EditMultipletSpec,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| e.edit_multiplet_full(&req))
+}
+
+#[tauri::command]
+pub fn nmr_merge_multiplets(
+    ids: Vec<String>,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| e.merge_multiplets(&ids))
+}
+
+#[tauri::command]
+pub fn nmr_delete_multiplets(
+    ids: Vec<String>,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| Ok(e.delete_multiplets(&ids)))
+}
+
+#[tauri::command]
+pub fn nmr_delete_multiplet_line(
+    id: String,
+    ppm: f64,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| e.delete_multiplet_line(&id, ppm))
+}
+
+#[tauri::command]
+pub fn nmr_delete_peaks_in_region(
+    hi: f64,
+    lo: f64,
+    single_lines: bool,
+    state: BondSmith<'_>,
+) -> Result<(usize, Vec<ManualPeakDto>), String> {
+    state.with_engine(|e| {
+        let count = e.delete_peaks_in_region(hi, lo, single_lines)?;
+        Ok((count, e.list_manual_peaks()))
+    })
+}
+
+#[tauri::command]
+pub fn nmr_split_multiplet(
+    id: String,
+    split_ppm: f64,
+    state: BondSmith<'_>,
+) -> Result<Vec<MultipletDto>, String> {
+    state.with_engine(|e| e.split_multiplet(&id, split_ppm))
 }
 
 #[tauri::command]

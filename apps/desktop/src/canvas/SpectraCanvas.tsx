@@ -18,6 +18,7 @@ import {
   setEphemeralTelemetry,
 } from "../state/ephemeral";
 import { canvasPalette, type ResolvedTheme } from "../theme";
+import { MAX_Y_SCALE } from "./heightScale";
 import { DemandScheduler, type SchedulerTelemetry } from "./scheduler";
 import { attachSpectraTrackpadNormalizer } from "./trackpad";
 
@@ -88,7 +89,7 @@ export interface SpectraDisplayPrefs {
   readonly traceColor: string;
   readonly traceLineWidth: number;
   readonly baselineMode: SpectraBaselineDisplayMode;
-  /** `fixed` keeps peak heights while panning; `auto` refits them to the visible window. */
+  /** `fixed` keeps peak heights while moving and zooming; `auto` refits them to the visible window. */
   readonly panIntensityMode: "fixed" | "auto";
   readonly baselineOffsetPct: number;
   readonly deptBaselineOffsetPct: number;
@@ -446,6 +447,8 @@ export interface SpectraState {
   readonly fullPpmLeft: number;
   readonly fullPpmRight: number;
   readonly yScale: number;
+  /** Counts requests to fit the height to the visible signals. */
+  readonly fitHeight?: number;
   readonly ph0Deg: number;
   readonly ph1Deg: number;
   readonly pivotPpm: number;
@@ -454,6 +457,9 @@ export interface SpectraState {
   readonly lbHz: number;
   readonly zfFactor: number;
   readonly manualShiftDeltaPpm: number;
+  /** TopSpin's `1r` is on screen instead of the reprocessed FID. */
+  readonly topspinShown?: boolean;
+  readonly topspinAvailable?: boolean;
   readonly solventName: string;
   readonly solventRefPpm: number | null;
   readonly solventRefMatched: boolean;
@@ -539,9 +545,13 @@ export interface SpectraCanvasProps {
   /** Fires with the snapped local-extremum ppm when adding a manual peak. */
   readonly onAddManualPeak?: (ppm: number) => void;
   /** Fires when horizontal threshold-drag peak picking finishes in Manual Peak mode. */
+  /** `singleLines`: labels stand for separate lines, so only the lines in the range go. */
+  readonly onDeletePeaksInRegion?: (ppmHigh: number, ppmLow: number, singleLines: boolean) => void;
   readonly onPickPeaksInRegion?: (ppmHigh: number, ppmLow: number, yThreshold: number) => void;
   /** Fires with the target peak/multiplet id when deleting a peak marker. */
   readonly onDeleteManualPeak?: (peakId: string) => void;
+  /** `linePpm` is set when the label stands for one line of the signal, not for the whole signal. */
+  readonly onDeleteAutoPeak?: (id: string, linePpm?: number) => void;
   /** Optional 1-click sample study loader displayed on the empty Spectra import card. */
   readonly onLoadSampleStudy?: () => void;
   /** Fires when manual peaks are placed/edited inside an existing integral region to reclassify multiplicity & J. */
@@ -567,6 +577,7 @@ export interface SpectraCanvasProps {
   /** Optional WYSIWYG zoom inset boxes (created via Alt+drag or supplied by host). */
   readonly extraInsets?: readonly ZoomInsetBox[];
   readonly onAddZoomInset?: (inset: ZoomInsetBox) => void;
+  readonly onShowTopspin?: (show: boolean) => void;
   readonly onUpdateZoomInset?: (inset: ZoomInsetBox) => void;
   readonly onRemoveZoomInset?: (id: string) => void;
   /** Optional 1D Chromatography (UV-DAD / ELSD) or Chiral HPLC/SFC %ee mirror overlay. */
@@ -671,6 +682,117 @@ interface PredictedStickHit {
   readonly x: number;
   readonly yTop: number;
   readonly yBase: number;
+}
+
+/** Whether the trace has a maximum above `threshold` between two horizontal positions. */
+function hasPeakAbove(
+  env: DecodedNmrEnvelope | null,
+  x1: number,
+  x2: number,
+  plotW: number,
+  threshold: number,
+): boolean {
+  if (!env || env.numBins < 3) return false;
+  const last = env.numBins - 1;
+  const from = Math.max(1, Math.floor(((x1 - PAD_LEFT) / plotW) * last));
+  const to = Math.min(last - 1, Math.ceil(((x2 - PAD_LEFT) / plotW) * last));
+  for (let i = from; i <= to; i++) {
+    const v = env.minMaxBins[i * 2 + 1]!;
+    if (v >= threshold && v >= env.minMaxBins[i * 2 - 1]! && v > env.minMaxBins[i * 2 + 3]!) return true;
+  }
+  return false;
+}
+
+/**
+ * One phase angle: a number to type or step by 0.1 degree, and a slider that covers only `reach`
+ * degrees on each side of the last value, so that it moves smoothly.
+ */
+function PhaseControl({
+  name,
+  value,
+  limit,
+  reach,
+  onDragging,
+  onLive,
+  onCommit,
+}: {
+  readonly name: string;
+  readonly value: number;
+  readonly limit: number;
+  readonly reach: number;
+  readonly onDragging: (on: boolean) => void;
+  readonly onLive: (value: number) => void;
+  readonly onCommit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  // Middle of the slider while it is being dragged; otherwise it follows the value.
+  const [held, setHeld] = useState<number | null>(null);
+  const middle = held ?? value;
+  const clamp = (v: number): number => Math.round(Math.max(-limit, Math.min(limit, v)) * 100) / 100;
+  const apply = (v: number): void => {
+    onLive(clamp(v));
+    onCommit(clamp(v));
+  };
+  const finish = (v: number): void => {
+    onDragging(false);
+    setHeld(null);
+    onCommit(clamp(v));
+  };
+  return (
+    <div className="hud-slider">
+      <label className="hud-phase-value">
+        <span>{name}</span>
+        <input
+          type="number"
+          step={0.1}
+          min={-limit}
+          max={limit}
+          aria-label={`${name} in degrees`}
+          title="Arrow keys: 0.1°, with Shift 1°"
+          value={draft ?? value.toFixed(1)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            const v = Number(e.target.value);
+            if (e.target.value.trim() !== "" && Number.isFinite(v)) apply(v);
+          }}
+          onBlur={() => setDraft(null)}
+          onKeyDown={(e) => {
+            const up = e.key === "ArrowUp" ? 1 : e.key === "ArrowDown" ? -1 : 0;
+            if (up !== 0) {
+              e.preventDefault();
+              setDraft(null);
+              apply(value + up * (e.shiftKey ? 1 : 0.1));
+            }
+            e.stopPropagation();
+          }}
+        />
+        <span>°</span>
+      </label>
+      <input
+        type="range"
+        aria-label={`${name} slider`}
+        min={middle - reach}
+        max={middle + reach}
+        step="any"
+        value={value}
+        onPointerDown={() => {
+          setHeld(value);
+          onDragging(true);
+        }}
+        onPointerUp={(e) => finish(Number((e.target as HTMLInputElement).value))}
+        onPointerCancel={() => finish(value)}
+        onKeyDown={(e) => {
+          const step =
+            e.key === "ArrowUp" || e.key === "ArrowRight" ? 1 : e.key === "ArrowDown" || e.key === "ArrowLeft" ? -1 : 0;
+          if (step === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          apply(value + step * (e.shiftKey ? 1 : 0.1));
+        }}
+        onChange={(e) => onLive(clamp(Number(e.target.value)))}
+      />
+    </div>
+  );
 }
 
 interface PeakMarkerHit {
@@ -1235,8 +1357,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   onToggleManualPeakMode,
   manualPeaks,
   onAddManualPeak,
+  onDeletePeaksInRegion,
   onPickPeaksInRegion,
   onDeleteManualPeak,
+  onDeleteAutoPeak,
   onLoadSampleStudy,
   onClassifyMultipletFromPeaks,
   baselineKnotsPpm,
@@ -1249,6 +1373,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   integralBiases,
   extraInsets,
   onAddZoomInset,
+  onShowTopspin,
   onUpdateZoomInset,
   onRemoveZoomInset,
   chromatogramOverlay = null,
@@ -1461,6 +1586,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     startX: number;
     curX: number;
     curY: number;
+    /** Started with Shift: the range deletes marked peaks whatever its height. */
+    remove: boolean;
     active: boolean;
   } | null>(null);
   const panDragRef = useRef<{
@@ -1486,12 +1613,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const draggingPhaseRef = useRef<boolean>(false);
   const draggingLambdaRef = useRef<boolean>(false);
   const inFlightRef = useRef<boolean>(false);
-  /** Vertical scale kept while the window is panned at constant width. */
-  const panScaleRef = useRef<{
-    readonly dataKey: string;
-    readonly span: number;
-    readonly ppmLeft: number;
-    readonly panned: boolean;
+  /** Vertical scale on screen, kept while moving and zooming with a fixed height. */
+  const heightLockRef = useRef<{
+    readonly sourceKey: string;
+    readonly recipeKey: string;
+    readonly fitHeight: number;
+    /** Highest signal of the last window, to notice a change of units after reprocessing. */
+    readonly windowMax: number;
     readonly yMin: number;
     readonly yMax: number;
   } | null>(null);
@@ -1521,8 +1649,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onClickPredictedShift,
     onPivotPpmChange,
     onAddManualPeak,
+    onDeletePeaksInRegion,
     onPickPeaksInRegion,
     onDeleteManualPeak,
+    onDeleteAutoPeak,
     onClassifyMultipletFromPeaks,
     onBaselineKnotsChange,
     onUpdateIntegralBounds,
@@ -1548,8 +1678,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     onClickPredictedShift,
     onPivotPpmChange,
     onAddManualPeak,
+    onDeletePeaksInRegion,
     onPickPeaksInRegion,
     onDeleteManualPeak,
+    onDeleteAutoPeak,
     onClassifyMultipletFromPeaks,
     onBaselineKnotsChange,
     onUpdateIntegralBounds,
@@ -1594,26 +1726,34 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         };
         const { envelope, ipcMs } = await fetchSpectraFrameBinary(req);
         if (disposed) return;
-        // The engine reports the extrema of the visible window. Refit the height to them after a
-        // zoom, but keep it while panning: moving along the axis must not change intensities.
-        const span = req.ppm_left - req.ppm_right;
-        const dataKey = [s.loadedFolder, s.nucleus, s.recipeVersion, s.fullPpmLeft, s.fullPpmRight].join("|");
-        const lock = panScaleRef.current;
-        const sameWindow =
-          lock !== null && lock.dataKey === dataKey && Math.abs(lock.span - span) <= 0.002 * lock.span;
-        const panned =
-          displayPrefsRef.current.panIntensityMode === "fixed" && sameWindow && (lock.panned || Math.abs(lock.ppmLeft - req.ppm_left) > 1e-6);
-        const yMin = panned ? lock.yMin : envelope.yMin;
-        const yMax = panned ? lock.yMax : envelope.yMax;
-        panScaleRef.current = {
-          dataKey,
-          span: panned ? lock.span : span,
-          ppmLeft: req.ppm_left,
-          panned,
+        // The engine reports the extrema of the visible window. With `auto` they always set the
+        // height. With `fixed` the height is taken from the whole spectrum and stays the same while
+        // moving and zooming, until "Fit Vertical Height" is asked for.
+        const eps = 1e-4 * Math.abs(s.fullPpmLeft - s.fullPpmRight);
+        const whole = req.ppm_left >= s.fullPpmLeft - eps && req.ppm_right <= s.fullPpmRight + eps;
+        const sourceKey = [s.loadedFolder, s.rawSha256, s.nucleus].join("|");
+        const recipeKey = [s.recipeVersion, s.topspinShown, s.fullPpmLeft, s.fullPpmRight].join("|");
+        const windowMax = Math.max(1e-30, Math.abs(envelope.yMax), Math.abs(envelope.yMin));
+        const lock = heightLockRef.current;
+        const held =
+          displayPrefsRef.current.panIntensityMode === "fixed" &&
+          !whole &&
+          lock !== null &&
+          lock.sourceKey === sourceKey &&
+          lock.fitHeight === (s.fitHeight ?? 0);
+        // Reprocessing can change the units: then keep the height relative to the visible signals.
+        const units = held && lock.recipeKey !== recipeKey ? windowMax / lock.windowMax : 1;
+        const yMin = held ? lock.yMin * units : envelope.yMin;
+        const yMax = held ? lock.yMax * units : envelope.yMax;
+        heightLockRef.current = {
+          sourceKey,
+          recipeKey,
+          fitHeight: s.fitHeight ?? 0,
+          windowMax,
           yMin,
           yMax,
         };
-        envelopeRef.current = panned ? { ...envelope, yMin, yMax } : envelope;
+        envelopeRef.current = held ? { ...envelope, yMin, yMax } : envelope;
         layer0DirtyRef.current = true;
         setLastIpcMs(ipcMs);
         setLastPayloadBytes(envelope.byteLength);
@@ -1655,6 +1795,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     state.arplsLog10Lambda,
     state.solventRefPpm,
     state.recipeVersion,
+    state.fitHeight,
   ]);
 
   useLayoutEffect(() => {
@@ -4122,18 +4263,28 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const s = stateRef.current;
       const hi = Math.max(inset.ppmHigh, inset.ppmLow);
       const lo = Math.min(inset.ppmHigh, inset.ppmLow);
-      const key = [hi, lo, s.loadedFolder, s.nucleus, s.recipeVersion, s.ph0Deg, s.ph1Deg, s.pivotPpm, s.arplsEnabled, s.arplsLog10Lambda, s.solventRefPpm].join("|");
-      const ready = insetEnvelopes.get(key);
-      if (ready) {
-        view.env = ready;
+      const keyOf = (a: number, b: number): string =>
+        [a, b, s.loadedFolder, s.nucleus, s.recipeVersion, s.ph0Deg, s.ph1Deg, s.pivotPpm, s.arplsEnabled, s.arplsLog10Lambda, s.solventRefPpm].join("|");
+      // With a fixed height an enlarged inset keeps the scale of the range it was made with.
+      const homeHi = inset.homeHigh ?? hi;
+      const homeLo = inset.homeLow ?? lo;
+      const fixed = displayPrefsRef.current.panIntensityMode === "fixed";
+      const ready = insetEnvelopes.get(keyOf(hi, lo));
+      const home = fixed ? insetEnvelopes.get(keyOf(homeHi, homeLo)) : ready;
+      if (ready && home) {
+        if (view.env?.minMaxBins !== ready.minMaxBins || view.env.yMax !== home.yMax || view.env.yMin !== home.yMin) {
+          view.env = home === ready ? ready : { ...ready, yMax: home.yMax, yMin: home.yMin };
+        }
         return view;
       }
+      const [wantHi, wantLo] = ready ? [homeHi, homeLo] : [hi, lo];
+      const key = keyOf(wantHi, wantLo);
       // One request at a time per inset; the redraw after it asks for the newest window.
       if (view.busy) return view;
       view.busy = fetchSpectraFrameBinary({
         num_bins: 1024,
-        ppm_left: hi,
-        ppm_right: lo,
+        ppm_left: wantHi,
+        ppm_right: wantLo,
         ph0_deg: s.ph0Deg,
         ph1_deg: s.ph1Deg,
         pivot_ppm: s.pivotPpm,
@@ -4922,7 +5073,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
         // Detect and highlight local maxima above curY inside [x1, x2]
         let previewCount = 0;
-        if (env && env.numBins >= 3) {
+        const markedCount = peakMarkerHitsRef.current.filter((h) => h.x >= x1 && h.x <= x2).length;
+        const removes = drag.remove || (markedCount > 0 && !hasPeakAbove(env, x1, x2, plotW, yThreshold));
+        if (!removes && env && env.numBins >= 3) {
           const nBins = env.numBins;
           const bins = env.minMaxBins;
           const iStart = Math.max(1, Math.floor(((x1 - PAD_LEFT) / plotW) * (nBins - 1)));
@@ -4960,18 +5113,20 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
 
         // Live HUD readout
-        const hudText = `Threshold: ${pct.toFixed(1)}% · ${previewCount} peak${previewCount === 1 ? "" : "s"}`;
+        const hudText = removes
+          ? `Delete ${markedCount} peak${markedCount === 1 ? "" : "s"}`
+          : `Threshold: ${pct.toFixed(1)}% · ${previewCount} peak${previewCount === 1 ? "" : "s"}`;
         const hw = Math.ceil(hudText.length * 5.8 + 14);
         const hh = 18;
         const hx = Math.max(PAD_LEFT + 4, Math.min(cssW - PAD_RIGHT - hw - 4, x2 - hw));
         const hy = Math.max(metrics.padTop + 4, Math.min(metrics.expPlotBottom - hh - 4, threshY - hh - 5));
         traceRoundedRectPath(ctx, hx, hy, hw, hh, 4);
-        ctx.fillStyle = pal.pillBg;
+        ctx.fillStyle = removes ? pal.danger : pal.pillBg;
         ctx.fill();
         ctx.strokeStyle = pal.accent;
         ctx.lineWidth = 1;
         ctx.stroke();
-        ctx.fillStyle = pal.pillText;
+        ctx.fillStyle = removes ? "#ffffff" : pal.pillText;
         ctx.font = '600 9.5px "JetBrains Mono", monospace';
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
@@ -5415,13 +5570,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const paneId = hoverPaneIdRef.current;
         if (paneId !== null && splitPanesRef.current.some((p) => p.id === paneId)) {
           const cur = paneYScaleRef.current.get(paneId) ?? 1;
-          paneYScaleRef.current.set(paneId, Math.max(0.15, Math.min(64, cur * factor)));
+          paneYScaleRef.current.set(paneId, Math.max(0.15, Math.min(MAX_Y_SCALE, cur * factor)));
           layer0DirtyRef.current = true;
           scheduler.markDirty();
           return;
         }
         const s = stateRef.current;
-        const nextY = Math.max(0.15, Math.min(64, s.yScale * factor));
+        const nextY = Math.max(0.15, Math.min(MAX_Y_SCALE, s.yScale * factor));
         callbacksRef.current.onUpdateState({ yScale: nextY });
       }),
     });
@@ -5552,6 +5707,19 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
       return best;
+    };
+
+    /** Removes the peak a label stands for: a hand-picked one, or an automatic signal. */
+    const deletePeak = (hit: PeakMarkerHit): void => {
+      if (manualPeaksRef.current?.some((pk) => pk.id === hit.id)) {
+        callbacksRef.current.onDeleteManualPeak?.(hit.id);
+        notifyClassifyMultipletForPpm(hit.ppm, { kind: "remove", id: hit.id });
+      } else {
+        callbacksRef.current.onDeleteAutoPeak?.(
+          hit.id,
+          displayPrefsRef.current.peakLabelMode === "all_peaks" ? hit.ppm : undefined,
+        );
+      }
     };
 
     const findImpurityPillAt = (xCss: number, yCss: number): number | null => {
@@ -5784,8 +5952,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const hitPeak = findPeakMarkerNear(e.clientX - rect.left, e.clientY - rect.top, false);
         if (hitPeak) {
           lastRightClickActionMsRef.current = performance.now();
-          callbacksRef.current.onDeleteManualPeak?.(hitPeak.id);
-          notifyClassifyMultipletForPpm(hitPeak.ppm, { kind: "remove", id: hitPeak.id });
+          deletePeak(hitPeak);
         }
         return;
       }
@@ -6030,13 +6197,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         if (e.shiftKey) {
           const hitPeak = findPeakMarkerNear(xCss, yCss, touchOrPen);
           if (hitPeak) {
-            callbacksRef.current.onDeleteManualPeak?.(hitPeak.id);
-            notifyClassifyMultipletForPpm(hitPeak.ppm, { kind: "remove", id: hitPeak.id });
+            deletePeak(hitPeak);
             if (touchOrPen) triggerOsiHaptic("light");
             scheduler.markDirty();
             return;
           }
-        } else {
+        }
           const metrics = plotMetricsRef.current;
           const inPlot =
             xCss >= PAD_LEFT &&
@@ -6051,12 +6217,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               startX: xCss,
               curX: xCss,
               curY: yCss,
+              remove: e.shiftKey,
               active: false,
             };
             scheduler.markDirty();
             return;
           }
-        }
       }
 
       // Predicted shift stick click (works in both Spectra and Assign modes when not in a drag/ref tool)
@@ -6546,14 +6712,19 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             });
           }
         } else {
-          const deltaDeg = dy * 0.45 + dx * 0.15;
+          // About 10 degrees per 70 px, and five times finer with Shift. The start point moves
+          // along, so pressing or releasing Shift in the middle of a drag causes no jump.
+          const gain = (e.shiftKey ? 0.03 : 0.15) * (drag.isPh1 ? 2 : 1);
+          const deltaDeg = dy * gain + dx * gain * 0.33;
+          drag.startX = e.clientX;
+          drag.startY = e.clientY;
           if (drag.isPh1) {
             callbacksRef.current.onUpdateState({
-              ph1Deg: Math.max(-360, Math.min(360, drag.origPh1 + deltaDeg)),
+              ph1Deg: (drag.origPh1 = Math.max(-360, Math.min(360, drag.origPh1 + deltaDeg))),
             });
           } else {
             callbacksRef.current.onUpdateState({
-              ph0Deg: Math.max(-180, Math.min(180, drag.origPh0 + deltaDeg)),
+              ph0Deg: (drag.origPh0 = Math.max(-180, Math.min(180, drag.origPh0 + deltaDeg))),
             });
           }
         }
@@ -6719,7 +6890,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           const rect = cachedRectRef.current;
           const metrics = plotMetricsRef.current;
           const plotW = Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
-          if (Math.abs(drag.curX - drag.startX) < 6) {
+          if (drag.remove && Math.abs(drag.curX - drag.startX) < 6) {
+            // Shift+click beside a peak: nothing to delete, and it must not add one.
+          } else if (Math.abs(drag.curX - drag.startX) < 6) {
             const rawPpm = xToPpm(drag.curX, rect.width);
             const snapped = snapToLocalExtremum(envelopeRef.current, rawPpm, plotW, stateRef.current.nucleus);
             // Clicking a peak that is already picked removes it (toggle).
@@ -6727,7 +6900,19 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             const picked = (manualPeaksRef.current ?? [])
               .filter((pk) => Number.isFinite(pk.ppm) && Math.abs(pk.ppm - snapped.ppm) <= 2 * ppmPerPx)
               .sort((a, b) => Math.abs(a.ppm - snapped.ppm) - Math.abs(b.ppm - snapped.ppm))[0];
-            if (picked) {
+            // The number itself, or the peak that a label marks. Other lines of a multiplet can
+            // still be picked by hand.
+            const shown = peakMarkerHitsRef.current;
+            const marked =
+              shown.find(
+                (h) =>
+                  Math.abs(drag.startX - h.labelX) <= h.labelW * 0.5 + 2 &&
+                  drag.curY >= h.labelY - 2 &&
+                  drag.curY <= h.labelY + (h.labelH ?? 18) + 2,
+              ) ?? (picked ? undefined : shown.find((h) => Math.abs(h.ppm - snapped.ppm) <= 2 * ppmPerPx));
+            if (marked) {
+              deletePeak(marked);
+            } else if (picked) {
               callbacksRef.current.onDeleteManualPeak?.(picked.id);
               notifyClassifyMultipletForPpm(picked.ppm, { kind: "remove", id: picked.id });
             } else {
@@ -6746,7 +6931,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             const envMaxAbs = env ? Math.max(1e-6, Math.abs(env.yMax), Math.abs(env.yMin)) : 1;
             const yPxPerUnit = metrics.activeYRange / envMaxAbs;
             const yThreshold = (metrics.activeBaselineY - clampedCurY) / Math.max(1e-9, yPxPerUnit);
-            callbacksRef.current.onPickPeaksInRegion?.(ppmHigh, ppmLow, yThreshold);
+            const marked = peakMarkerHitsRef.current.some(
+              (h) => h.x >= Math.min(clampedX1, clampedX2) && h.x <= Math.max(clampedX1, clampedX2),
+            );
+            if (
+              drag.remove ||
+              (marked &&
+                !hasPeakAbove(env, Math.min(clampedX1, clampedX2), Math.max(clampedX1, clampedX2), plotW, yThreshold))
+            ) {
+              if (marked) {
+                callbacksRef.current.onDeletePeaksInRegion?.(
+                  ppmHigh,
+                  ppmLow,
+                  displayPrefsRef.current.peakLabelMode === "all_peaks",
+                );
+              }
+            } else {
+              callbacksRef.current.onPickPeaksInRegion?.(ppmHigh, ppmLow, yThreshold);
+            }
           }
           if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("selection");
         }
@@ -7091,9 +7293,38 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 {state.nucleus} {state.spectrometerMhz.toFixed(1)} MHz · {state.solventName} (
                 {state.solventRefMatched && state.solventRefPpm != null
                   ? `${state.solventRefPpm.toFixed(2)} ppm · Fulmer 2010`
-                  : "unreferenced"}
+                  : state.topspinShown
+                    ? "TopSpin reference"
+                    : "unreferenced"}
                 )
               </span>
+              {state.topspinAvailable && onShowTopspin && (
+                <span
+                  className="spectra-seg-group"
+                  role="group"
+                  aria-label="Processing shown"
+                  style={{ pointerEvents: "auto" }}
+                >
+                  <button
+                    type="button"
+                    className={`spectra-seg-btn ${state.topspinShown ? "" : "is-active"}`}
+                    aria-pressed={!state.topspinShown}
+                    title="Spectrum processed here from the FID"
+                    onClick={() => state.topspinShown && onShowTopspin(false)}
+                  >
+                    Reprocessed
+                  </button>
+                  <button
+                    type="button"
+                    className={`spectra-seg-btn ${state.topspinShown ? "is-active" : ""}`}
+                    aria-pressed={state.topspinShown === true}
+                    title="Spectrum as TopSpin saved it (pdata 1r)"
+                    onClick={() => !state.topspinShown && onShowTopspin(true)}
+                  >
+                    TopSpin
+                  </button>
+                </span>
+              )}
             </>
           )}
           {!hasLoadedSpectrum && !chromatogramOverlay && (
@@ -7259,60 +7490,32 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             <div className="spectra-floating-hud">
               <div className="hud-header">
                 <strong>Phase</strong>
-                <span className="hud-hint">Drag: PH0 · ⌥/Right-drag: PH1 · Drag pivot line</span>
+                <span className="hud-hint">Drag: PH0 · ⌥/Right-drag: PH1 · Shift: finer · Drag pivot line</span>
                 <span className="hud-metric">Rust: {lastIpcMs.toFixed(2)} ms</span>
               </div>
               <div className="hud-controls">
-                <label className="hud-slider">
-                  <span>PH0 {state.ph0Deg.toFixed(1)}°</span>
-                  <input
-                    type="range"
-                    min={-180}
-                    max={180}
-                    step={0.5}
-                    value={state.ph0Deg}
-                    onPointerDown={() => {
-                      draggingPhaseRef.current = true;
-                    }}
-                    onPointerUp={(e) => {
-                      draggingPhaseRef.current = false;
-                      onCommitPhase(Number((e.target as HTMLInputElement).value), state.ph1Deg);
-                    }}
-                    onPointerCancel={() => {
-                      draggingPhaseRef.current = false;
-                      onCommitPhase(stateRef.current.ph0Deg, stateRef.current.ph1Deg);
-                    }}
-                    onKeyUp={(e) => {
-                      onCommitPhase(Number((e.target as HTMLInputElement).value), state.ph1Deg);
-                    }}
-                    onChange={(e) => onUpdateState({ ph0Deg: Number(e.target.value) })}
-                  />
-                </label>
-                <label className="hud-slider">
-                  <span>PH1 {state.ph1Deg.toFixed(1)}°</span>
-                  <input
-                    type="range"
-                    min={-360}
-                    max={360}
-                    step={0.5}
-                    value={state.ph1Deg}
-                    onPointerDown={() => {
-                      draggingPhaseRef.current = true;
-                    }}
-                    onPointerUp={(e) => {
-                      draggingPhaseRef.current = false;
-                      onCommitPhase(state.ph0Deg, Number((e.target as HTMLInputElement).value));
-                    }}
-                    onPointerCancel={() => {
-                      draggingPhaseRef.current = false;
-                      onCommitPhase(stateRef.current.ph0Deg, stateRef.current.ph1Deg);
-                    }}
-                    onKeyUp={(e) => {
-                      onCommitPhase(state.ph0Deg, Number((e.target as HTMLInputElement).value));
-                    }}
-                    onChange={(e) => onUpdateState({ ph1Deg: Number(e.target.value) })}
-                  />
-                </label>
+                <PhaseControl
+                  name="PH0"
+                  value={state.ph0Deg}
+                  limit={180}
+                  reach={15}
+                  onDragging={(on) => {
+                    draggingPhaseRef.current = on;
+                  }}
+                  onLive={(v) => onUpdateState({ ph0Deg: v })}
+                  onCommit={(v) => onCommitPhase(v, stateRef.current.ph1Deg)}
+                />
+                <PhaseControl
+                  name="PH1"
+                  value={state.ph1Deg}
+                  limit={360}
+                  reach={45}
+                  onDragging={(on) => {
+                    draggingPhaseRef.current = on;
+                  }}
+                  onLive={(v) => onUpdateState({ ph1Deg: v })}
+                  onCommit={(v) => onCommitPhase(stateRef.current.ph0Deg, v)}
+                />
                 <button type="button" className="hud-btn" onClick={onAutoPhase}>
                   ⇧P Auto
                 </button>
@@ -7485,11 +7688,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                     <div className="spectra-display-row">
                       <span
                         className="spectra-display-label"
-                        title="Fixed keeps peak heights when you move along the ppm axis. Auto refits them to the tallest visible peak."
+                        title="Fixed keeps peak heights when you move or zoom along the ppm axis (H fits them once). Auto always refits them to the tallest visible peak."
                       >
-                        Height When Moving
+                        Height on Zoom / Move
                       </span>
-                      <div className="spectra-seg-group" role="group" aria-label="Peak height when moving along the axis">
+                      <div className="spectra-seg-group" role="group" aria-label="Peak height on zoom and move">
                         <button
                           type="button"
                           className={`spectra-seg-btn ${displayPrefs.panIntensityMode === "fixed" ? "is-active" : ""}`}

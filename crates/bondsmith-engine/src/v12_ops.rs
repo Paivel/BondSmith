@@ -141,6 +141,8 @@ fn empty_recipe_req() -> UpdateRecipeRequest {
         baseline_method: None,
         manual_baseline_knots_ppm: None,
         push_undo: None,
+        use_topspin: None,
+        restart: false,
     }
 }
 

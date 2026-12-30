@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-edit-multiplet"
+description = "Enables the nmr_edit_multiplet command without any pre-configured scope."
+commands.allow = ["nmr_edit_multiplet"]
+
+[[permission]]
+identifier = "deny-nmr-edit-multiplet"
+description = "Denies the nmr_edit_multiplet command without any pre-configured scope."
+commands.deny = ["nmr_edit_multiplet"]

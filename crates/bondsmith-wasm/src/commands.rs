@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bondsmith_engine::RuntimeCapabilities;
-use bondsmith_engine::backend::{EngineCore, prepare_bruker_import};
+use bondsmith_engine::backend::{EditMultipletSpec, EngineCore, prepare_bruker_import};
 use bondsmith_engine::draw_ops::{self, DrawOp};
 use bondsmith_engine::multi_spectra_import::{
     DetectedVendorFormat, detect_vendor_format, load_multi_vendor_1d,
@@ -123,6 +123,14 @@ pub const JSON_COMMANDS: &[&str] = &[
     "spectra_load_overlay_path",
     "spectra_update_recipe",
     "spectra_auto_phase",
+    "spectra_set_open_options",
+    "nmr_update_processing_params",
+    "nmr_edit_multiplet",
+    "nmr_merge_multiplets",
+    "nmr_delete_multiplets",
+    "nmr_delete_multiplet_line",
+    "nmr_delete_peaks_in_region",
+    "nmr_split_multiplet",
     "spectra_analyze_multiplets",
     "spectra_get_multiplets",
     "spectra_add_integral_region",
@@ -867,6 +875,31 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         }
         "spectra_load_overlay_path" => load_overlay(args.file()?.path()),
         "spectra_update_recipe" => reply(e.reprocess_bruker_recipe(args.req("req")?)?),
+        "nmr_update_processing_params" => reply(e.reprocess_bruker_recipe(args.req("req")?)?),
+        "nmr_edit_multiplet" => {
+            reply(e.edit_multiplet_full(&args.req::<EditMultipletSpec>("req")?)?)
+        }
+        "nmr_delete_peaks_in_region" => {
+            let count = e.delete_peaks_in_region(
+                args.req::<f64>("hi")?,
+                args.req::<f64>("lo")?,
+                args.req::<bool>("singleLines")?,
+            )?;
+            reply((count, e.list_manual_peaks()))
+        }
+        "nmr_delete_multiplet_line" => reply(
+            e.delete_multiplet_line(&args.req::<String>("id")?, args.req::<f64>("ppm")?)?,
+        ),
+        "nmr_delete_multiplets" => reply(e.delete_multiplets(&args.req::<Vec<String>>("ids")?)),
+        "nmr_merge_multiplets" => reply(e.merge_multiplets(&args.req::<Vec<String>>("ids")?)?),
+        "nmr_split_multiplet" => {
+            let split_ppm = args.req("splitPpm")?;
+            reply(e.split_multiplet(&args.req::<String>("id")?, split_ppm)?)
+        }
+        "spectra_set_open_options" => {
+            e.open_options = args.req("options")?;
+            Ok(Value::Null)
+        }
         "spectra_auto_phase" => reply(e.run_auto_phase()?),
         "spectra_analyze_multiplets" => reply(e.analyze_multiplets(args.opt("expectedTotalH")?)?),
         "spectra_get_multiplets" => reply(e.get_multiplets()),

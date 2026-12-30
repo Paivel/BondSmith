@@ -23,6 +23,7 @@ import type {
   ViewFigureFormat,
   ZoomInsetBox,
 } from "./canvas/SpectraCanvas";
+import { MAX_Y_SCALE } from "./canvas/heightScale";
 import type {
   CrossPeak2DItem,
   Nmr2DExperiment,
@@ -352,6 +353,11 @@ import {
   renderTlcSvg,
   moveSpectrum,
   removeSpectrum,
+  deleteMultipletLine,
+  deletePeaksInRegion,
+  deleteMultiplets,
+  setSpectrumOpenOptions,
+  type SpectrumOpenOptions,
   moveSpectrumBetweenFiles,
   getStudyFiles,
   newStudyFile,
@@ -527,6 +533,34 @@ function writeAutoPick2DOnOpen(enabled: boolean): void {
 interface OverlayTraceWithTransform extends SpectraOverlayTrace {
   readonly ppmOffset?: number;
   readonly scaleY?: number;
+}
+
+const OPEN_OPTIONS_KEY = "bondsmith.spectra.openOptions.v1";
+const DEFAULT_OPEN_OPTIONS: SpectrumOpenOptions = {
+  useTopspin: false,
+  autoPhase: true,
+  baseline: true,
+  solventReference: true,
+  lineBroadening: true,
+  zeroFill: 0,
+};
+function readOpenOptions(): SpectrumOpenOptions {
+  try {
+    const saved: unknown = JSON.parse(window.localStorage.getItem(OPEN_OPTIONS_KEY) ?? "{}");
+    const pick = saved && typeof saved === "object" ? (saved as Partial<SpectrumOpenOptions>) : {};
+    const flag = (key: Exclude<keyof SpectrumOpenOptions, "zeroFill">): boolean =>
+      typeof pick[key] === "boolean" ? pick[key] : DEFAULT_OPEN_OPTIONS[key];
+    return {
+      useTopspin: flag("useTopspin"),
+      autoPhase: flag("autoPhase"),
+      baseline: flag("baseline"),
+      solventReference: flag("solventReference"),
+      lineBroadening: flag("lineBroadening"),
+      zeroFill: [1, 2, 4].includes(Number(pick.zeroFill)) ? Number(pick.zeroFill) : 0,
+    };
+  } catch {
+    return DEFAULT_OPEN_OPTIONS;
+  }
 }
 
 const INCLUDE_RAW_2D_STORAGE_KEY = "bondsmith.study.includeRaw2d.v1";
@@ -737,6 +771,8 @@ function spectraPatchFromLoaded(loaded: SpectraLoadedDto, prev: ExtendedSpectraS
     lbHz: loaded.lb_hz ?? 0.3,
     zfFactor: loaded.zf_factor ?? 2,
     manualShiftDeltaPpm: loaded.manual_shift_delta_ppm ?? 0.0,
+    topspinShown: loaded.topspin_shown === true,
+    topspinAvailable: loaded.topspin_available === true,
     ppmLeft: loaded.ppm_left,
     ppmRight: loaded.ppm_right,
     fullPpmLeft: loaded.ppm_left,
@@ -1860,6 +1896,16 @@ export const App: React.FC = () => {
   pendingLeaveRef.current = pendingLeave;
   const leaveBusyRef = useRef<boolean>(false);
   const leaveDialogRef = useRef<HTMLDivElement | null>(null);
+  const [baselineKnotsHidden, setBaselineKnotsHidden] = useState(false);
+  const [openOptions, setOpenOptions] = useState<SpectrumOpenOptions>(readOpenOptions);
+  useEffect(() => {
+    void setSpectrumOpenOptions(openOptions).catch(() => undefined);
+    try {
+      window.localStorage.setItem(OPEN_OPTIONS_KEY, JSON.stringify(openOptions));
+    } catch {
+      // Private mode: the choice lasts for this session.
+    }
+  }, [openOptions]);
   const [studyFiles, setStudyFiles] = useState<readonly StudyFileDto[]>([]);
   const saveNameInputRef = useRef<HTMLInputElement | null>(null);
   const [saveNamePrompt, setSaveNamePrompt] = useState<{
@@ -4242,8 +4288,50 @@ export const App: React.FC = () => {
     }
   }, [activeMode, refreshMultipletsAndLinks]);
 
+  /** The TopSpin result is shown as saved, so processing tools have nothing to act on. */
+  const topspinLocked = useCallback((): boolean => {
+    if (!spectraRef.current.topspinShown) return false;
+    toast("info", "This is the TopSpin result. Switch to Reprocessed above the spectrum to change the processing.");
+    return true;
+  }, [toast]);
+
+  const handleShowTopspin = useCallback(
+    async (show: boolean, restart = false) => {
+      try {
+        const loaded = await updateProcessingParams(restart ? { restart } : { use_topspin: show });
+        setDirty(true);
+        invalidateAutoAssign();
+        const before = spectraRef.current;
+        const shift = loaded.ppm_left - before.fullPpmLeft;
+        const wasFull = before.ppmLeft >= before.fullPpmLeft && before.ppmRight <= before.fullPpmRight;
+        setSpectra((prev) => ({
+          ...spectraPatchFromLoaded(loaded, prev),
+          // Keep looking at the same signals.
+          ...(wasFull
+            ? {}
+            : {
+                ppmLeft: Math.min(loaded.ppm_left, prev.ppmLeft + shift),
+                ppmRight: Math.max(loaded.ppm_right, prev.ppmRight + shift),
+              }),
+          yScale: prev.yScale,
+        }));
+        const knots = [...(loaded.manual_baseline_knots_ppm ?? [])];
+        setBaselineKnotsPpm(knots);
+        setBaselineMode(knots.length > 0 && !loaded.arpls_enabled ? "spline_knots" : "auto");
+        setManualPeaks([...(loaded.manual_peaks ?? [])]);
+        void refreshMultipletsAndLinks();
+        void refreshStudy1DTraces();
+        setStatusMessage(show ? "Showing the TopSpin result" : "Showing the spectrum reprocessed from the FID");
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [invalidateAutoAssign, refreshMultipletsAndLinks, refreshStudy1DTraces, toast],
+  );
+
   const handleCommitPhase = useCallback(
     async (ph0Deg: number, ph1Deg: number) => {
+      if (topspinLocked()) return;
       const updated = await updateSpectraRecipe({ ph0_deg: ph0Deg, ph1_deg: ph1Deg });
       if (updated) {
         setDirty(true);
@@ -4257,11 +4345,12 @@ export const App: React.FC = () => {
         void refreshMultipletsAndLinks();
       }
     },
-    [invalidateAutoAssign, refreshMultipletsAndLinks],
+    [invalidateAutoAssign, refreshMultipletsAndLinks, topspinLocked],
   );
 
   const handleToggleBaseline = useCallback(
     async (enabled: boolean) => {
+      if (topspinLocked()) return;
       setSpectra((prev) => ({ ...prev, arplsEnabled: enabled }));
       const updated = await updateSpectraRecipe({ arpls_enabled: enabled });
       if (updated) {
@@ -4279,11 +4368,12 @@ export const App: React.FC = () => {
         );
       }
     },
-    [invalidateAutoAssign, refreshMultipletsAndLinks],
+    [invalidateAutoAssign, refreshMultipletsAndLinks, topspinLocked],
   );
 
   const handleCommitLambda = useCallback(
     async (log10Lambda: number) => {
+      if (topspinLocked()) return;
       setSpectra((prev) => ({ ...prev, arplsLog10Lambda: log10Lambda }));
       const updated = await updateSpectraRecipe({ arpls_log10_lambda: log10Lambda });
       if (updated) {
@@ -4299,10 +4389,11 @@ export const App: React.FC = () => {
         setStatusMessage(`arPLS λ = 10^${updated.arpls_log10_lambda.toFixed(1)} (${updated.elapsed_ms.toFixed(1)} ms)`);
       }
     },
-    [invalidateAutoAssign, refreshMultipletsAndLinks],
+    [invalidateAutoAssign, refreshMultipletsAndLinks, topspinLocked],
   );
 
   const handleAutoPhase = useCallback(async () => {
+    if (topspinLocked()) return;
     try {
       const res = await runAutoPhase();
       setDirty(true);
@@ -4320,9 +4411,10 @@ export const App: React.FC = () => {
     } catch (err) {
       toast("error", errorText(err));
     }
-  }, [invalidateAutoAssign, refreshMultipletsAndLinks, toast]);
+  }, [invalidateAutoAssign, refreshMultipletsAndLinks, toast, topspinLocked]);
 
   const handleSolventLockRef = useCallback(async () => {
+    if (topspinLocked()) return;
     const updated = await updateSpectraRecipe({ auto_reference: true });
     if (updated) {
       setDirty(true);
@@ -4348,7 +4440,7 @@ export const App: React.FC = () => {
     }
     setSpectra((prev) => ({ ...prev, solventName: "CDCl₃", solventRefPpm: 7.26, solventRefMatched: true, pivotPpm: 7.26 }));
     setStatusMessage("Lock-Ref: CDCl₃ → 7.26 ppm (preview)");
-  }, [invalidateAutoAssign, refreshMultipletsAndLinks, toast]);
+  }, [invalidateAutoAssign, refreshMultipletsAndLinks, toast, topspinLocked]);
 
   const handleManualReference = useCallback(
     async (deltaPpm: number) => {
@@ -4436,6 +4528,28 @@ export const App: React.FC = () => {
         invalidateAutoAssign();
         setDirty(true);
         toast("info", `Deleted multiplet ${label}`);
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [invalidateAutoAssign, toast],
+  );
+
+  const handleDeleteMultiplets = useCallback(
+    async (ids: readonly string[], linePpm?: number) => {
+      try {
+        multipletsSeqRef.current += 1;
+        const seq = multipletsSeqRef.current;
+        const list = await (linePpm != null
+          ? deleteMultipletLine(ids[0]!, linePpm)
+          : deleteMultiplets(ids));
+        const freshLinks = await assignListLinks();
+        if (seq !== multipletsSeqRef.current) return;
+        setMultiplets(list);
+        setAssignLinks(freshLinks);
+        invalidateAutoAssign();
+        setDirty(true);
+        if (linePpm == null) toast("ok", `Deleted ${ids.length} signal${ids.length === 1 ? "" : "s"} · ⌘Z to undo`);
       } catch (err) {
         toast("error", errorText(err));
       }
@@ -5628,10 +5742,14 @@ export const App: React.FC = () => {
   // ------------------------------------------------------------------ v0.5-v1.0 1D NMR Workbench Upgrades
   const handleUpdateProcessingParams = useCallback(
     async (patch: ProcessingParamsPatch) => {
+      if (topspinLocked()) return;
       if (patch.window !== undefined) setProcessingWindow(patch.window);
       if (patch.gb !== undefined) setGbParam(patch.gb);
       if (patch.ssb !== undefined) setSsbParam(patch.ssb);
-      if (patch.baselineMode !== undefined) setBaselineMode(patch.baselineMode);
+      if (patch.baselineMode !== undefined) {
+        setBaselineMode(patch.baselineMode);
+        setBaselineKnotsHidden(false);
+      }
       if (patch.splineKnotsPpm !== undefined) setBaselineKnotsPpm(patch.splineKnotsPpm);
       const effectiveSplineKnots =
         patch.splineKnotsPpm !== undefined
@@ -5685,7 +5803,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [invalidateAutoAssign, refreshMultipletsAndLinks, toast],
+    [invalidateAutoAssign, refreshMultipletsAndLinks, toast, topspinLocked],
   );
 
   const handlePivotPpmChange = useCallback(
@@ -5743,6 +5861,23 @@ export const App: React.FC = () => {
       }
     },
     [refreshMultipletsAndLinks, toast],
+  );
+
+  const handleDeletePeaksInRegion = useCallback(
+    async (ppmHigh: number, ppmLow: number, singleLines: boolean) => {
+      try {
+        const [count, left] = await deletePeaksInRegion(ppmHigh, ppmLow, singleLines);
+        if (count === 0) return;
+        setManualPeaks([...left]);
+        await refreshMultipletsAndLinks();
+        invalidateAutoAssign();
+        setDirty(true);
+        toast("ok", `Deleted ${count} peak${count === 1 ? "" : "s"} · ⌘Z to undo`);
+      } catch (err) {
+        toast("error", errorText(err));
+      }
+    },
+    [invalidateAutoAssign, refreshMultipletsAndLinks, toast],
   );
 
   const handleApply1DLinearPrediction = useCallback(
@@ -9224,10 +9359,10 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           handleFullSpectrum();
           return;
         case "spectra.fit_height":
-          setSpectra((p) => ({ ...p, yScale: 1.0 }));
+          setSpectra((p) => ({ ...p, yScale: 1.0, fitHeight: (p.fitHeight ?? 0) + 1 }));
           return;
         case "spectra.scale_up":
-          setSpectra((p) => ({ ...p, yScale: Math.min(64, p.yScale * 1.25) }));
+          setSpectra((p) => ({ ...p, yScale: Math.min(MAX_Y_SCALE, p.yScale * 1.25) }));
           return;
         case "spectra.scale_down":
           setSpectra((p) => ({ ...p, yScale: Math.max(0.15, p.yScale / 1.25) }));
@@ -10092,6 +10227,15 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
 
   const handleUpdateSpectra = useCallback((patch: Partial<SpectraState>) => {
     if (
+      (patch.ph0Deg !== undefined ||
+        patch.ph1Deg !== undefined ||
+        patch.activeHud === "phase" ||
+        patch.activeHud === "baseline") &&
+      topspinLocked()
+    ) {
+      return;
+    }
+    if (
       patch.boxZoomActive === true ||
       patch.integrateActive === true ||
       patch.manualRefActive === true ||
@@ -10101,7 +10245,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       setPivotPickMode(false);
     }
     setSpectra((prev) => ({ ...prev, ...patch }));
-  }, []);
+  }, [topspinLocked]);
 
   const handleLoadBrukerFolder = useCallback(
     (p: string) => {
@@ -10956,15 +11100,21 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   }}
                   manualPeaks={manualPeaks}
                   onAddManualPeak={(ppm) => void handleAddManualPeak(ppm)}
+                  onDeletePeaksInRegion={(hi, lo, singleLines) =>
+                    void handleDeletePeaksInRegion(hi, lo, singleLines)
+                  }
                   onPickPeaksInRegion={(hi, lo, yThresh) =>
                     void handlePickPeaksInRegion(hi, lo, yThresh)
                   }
                   onDeleteManualPeak={(id) => void handleDeleteManualPeak(id)}
+                  onDeleteAutoPeak={(id, linePpm) => void handleDeleteMultiplets([id], linePpm)}
                   onClassifyMultipletFromPeaks={(multipletId, peakPpms) =>
                     void handleClassifyMultipletFromPeaks(multipletId, peakPpms)
                   }
-                  baselineKnotsPpm={baselineMode === "spline_knots" ? baselineKnotsPpm : undefined}
-                  baselineSplineMode={baselineMode === "spline_knots"}
+                  baselineKnotsPpm={
+                    baselineMode === "spline_knots" && !baselineKnotsHidden ? baselineKnotsPpm : undefined
+                  }
+                  baselineSplineMode={baselineMode === "spline_knots" && !baselineKnotsHidden}
                   onBaselineKnotsChange={handleBaselineKnotsChange}
                   deconvOverlay={deconvOverlay}
                   impurityMarkers={showImpurityBadges ? impurityMarkers : undefined}
@@ -10972,6 +11122,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   onUpdateIntegralBias={handleUpdateIntegralBias}
                   integralBiases={integralBiases}
                   extraInsets={extraInsets}
+                  onShowTopspin={(show) => void handleShowTopspin(show)}
                   onAddZoomInset={handleAddZoomInset}
                   onUpdateZoomInset={handleUpdateZoomInset}
                   onRemoveZoomInset={handleRemoveZoomInset}
@@ -11501,6 +11652,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onSolventLockRef={handleSolventLockRefClick}
               onAnalyzeMultiplets={handleAnalyzeMultipletsClick}
               onDeleteMultiplet={handleDeleteMultipletClick}
+              onDeleteMultiplets={(ids) => void handleDeleteMultiplets(ids)}
               onCalibrateIntegral={handleCalibrateIntegralClick}
               onFocusMultipletRegion={handleFocusMultipletRegion}
               onIntegrateMultiplet={(id) => handleUpdateIntegralBias(id, 0, 0)}
@@ -11539,6 +11691,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               gbParam={gbParam}
               ssbParam={ssbParam}
               baselineMode={baselineMode}
+              baselineKnotsHidden={baselineKnotsHidden}
+              onHideBaselineKnots={setBaselineKnotsHidden}
               splineKnotsPpm={baselineKnotsPpm}
               onUpdateProcessingParams={(patch) => void handleUpdateProcessingParams(patch)}
               pivotPickMode={pivotPickMode}
@@ -11620,6 +11774,12 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 forwardPoints: spectra.lpForwardPoints ?? 256,
                 backwardPoints: spectra.lpBackwardPoints ?? 3,
               }}
+              openOptions={openOptions}
+              onChangeOpenOptions={setOpenOptions}
+              onShowTopspin={
+                spectra.topspinAvailable ? (show) => void handleShowTopspin(show) : undefined
+              }
+              onReprocess={spectra.loadedFolder || spectra.rawSha256 ? () => void handleShowTopspin(false, true) : undefined}
               onApply1DLinearPrediction={handleApply1DLinearPrediction}
               lp2DParams={{
                 enabled: spectrum2D?.f1_lp_enabled ?? false,

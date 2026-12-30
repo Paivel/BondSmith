@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-spectra-set-open-options"
+description = "Enables the spectra_set_open_options command without any pre-configured scope."
+commands.allow = ["spectra_set_open_options"]
+
+[[permission]]
+identifier = "deny-spectra-set-open-options"
+description = "Denies the spectra_set_open_options command without any pre-configured scope."
+commands.deny = ["spectra_set_open_options"]

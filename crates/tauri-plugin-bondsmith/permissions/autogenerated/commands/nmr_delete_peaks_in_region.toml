@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-delete-peaks-in-region"
+description = "Enables the nmr_delete_peaks_in_region command without any pre-configured scope."
+commands.allow = ["nmr_delete_peaks_in_region"]
+
+[[permission]]
+identifier = "deny-nmr-delete-peaks-in-region"
+description = "Denies the nmr_delete_peaks_in_region command without any pre-configured scope."
+commands.deny = ["nmr_delete_peaks_in_region"]

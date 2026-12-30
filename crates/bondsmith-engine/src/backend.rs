@@ -124,6 +124,12 @@ pub struct SpectraLoadedDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_ssb: Option<f64>,
     pub manual_baseline_knots_ppm: Vec<f64>,
+    /// TopSpin's `1r` is on screen instead of the reprocessed FID.
+    #[serde(default)]
+    pub topspin_shown: bool,
+    /// The spectrum has both a FID and a `1r`, so the two can be switched.
+    #[serde(default)]
+    pub topspin_available: bool,
     #[serde(default)]
     pub manual_peaks: Vec<ManualPeakDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +220,87 @@ pub struct UpdateRecipeRequest {
     /// Whether to record an undo snapshot before applying (defaults to `true`).
     #[serde(default)]
     pub push_undo: Option<bool>,
+    /// Show TopSpin's processed `1r` (`true`) or the reprocessed FID (`false`).
+    #[serde(default)]
+    pub use_topspin: Option<bool>,
+    /// Start again from the FID with the current [`SpectrumOpenOptions`], dropping phase, baseline
+    /// points and other changes made by hand.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+impl UpdateRecipeRequest {
+    /// Whether anything but the reference shift and the data source is asked for.
+    fn changes_processing(&self) -> bool {
+        self.ph0_deg.is_some()
+            || self.ph1_deg.is_some()
+            || self.pivot_ppm.is_some()
+            || self.arpls_enabled.is_some()
+            || self.arpls_log10_lambda.is_some()
+            || self.auto_reference.is_some()
+            || self.lb_hz.is_some()
+            || self.zf_factor.is_some()
+            || self.window_fn.is_some()
+            || self.gb.is_some()
+            || self.ssb.is_some()
+            || self.zero_fill_size.is_some()
+            || self.dc_offset.is_some()
+            || self.digital_filter.is_some()
+            || self.baseline_method.is_some()
+            || self.manual_baseline_knots_ppm.is_some()
+    }
+}
+
+const TOPSPIN_SHOWN: &str =
+    "The TopSpin result is shown as it is. Switch to Reprocessed to change the processing.";
+
+/// What happens to a Bruker 1D spectrum when it is opened.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpectrumOpenOptions {
+    /// Show TopSpin's processed `1r` when the folder has one.
+    pub use_topspin: bool,
+    pub auto_phase: bool,
+    pub baseline: bool,
+    pub solvent_reference: bool,
+    pub line_broadening: bool,
+    pub zero_fill: u32,
+}
+
+impl Default for SpectrumOpenOptions {
+    fn default() -> Self {
+        Self {
+            use_topspin: false,
+            auto_phase: true,
+            baseline: true,
+            solvent_reference: true,
+            line_broadening: true,
+            zero_fill: 0,
+        }
+    }
+}
+
+impl SpectrumOpenOptions {
+    /// Processing of a freshly opened FID with these settings.
+    fn recipe(&self, exp: &Bruker1D) -> DspRecipe1D {
+        let mut recipe = DspRecipe1D::for_experiment(exp);
+        if !self.auto_phase {
+            recipe.manual_phase = Some(PhaseParams::default());
+        }
+        if !self.baseline {
+            recipe.baseline = BaselineMethod::None;
+        }
+        recipe.auto_reference = self.solvent_reference;
+        if !self.line_broadening {
+            recipe.apodization = Apodization::None;
+        }
+        if matches!(self.zero_fill, 1 | 2 | 4 | 8) {
+            let td = if exp.acqus.td >= 2 { exp.acqus.td / 2 } else { exp.fid.len() }.max(64);
+            let size = td.saturating_mul(self.zero_fill as usize).next_power_of_two();
+            recipe.zero_fill_size = Some(size.min(1 << 20));
+        }
+        recipe
+    }
 }
 
 /// Receipt returned by [`EngineCore::set_layout_annotation_options`].
@@ -1331,6 +1418,8 @@ pub struct EngineCore {
     pub spectrum_order: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
     /// Studies open next to this one, each parked with its own compounds, spectra and undo history.
     pub(crate) files: StudyFiles,
+    /// How spectra are processed when they are opened.
+    pub open_options: SpectrumOpenOptions,
     /// Every compound of the open study. The ACTIVE slot's live state lives on `EngineCore`.
     pub slots: Vec<CompoundSlot>,
     pub active_slot: usize,
@@ -1691,6 +1780,7 @@ impl EngineCore {
             active_extra_spectrum_id: None,
             spectrum_order: std::sync::Mutex::new(BTreeMap::new()),
             files: StudyFiles::default(),
+            open_options: SpectrumOpenOptions::default(),
             slots: vec![CompoundSlot {
                 id: "cmpd_001".into(),
                 label: "Acetylsalicylic Acid (1a)".into(),
@@ -4484,6 +4574,7 @@ impl EngineCore {
         std::mem::swap(&mut self.v05, &mut next.v05);
         next.canvas_clipboard = self.canvas_clipboard.take();
         next.last_os_copy_scene_hash = self.last_os_copy_scene_hash;
+        next.open_options = self.open_options.clone();
         next.autosave_enabled = self.autosave_enabled;
         next.sync_autosave_on_dirty = self.sync_autosave_on_dirty;
         next.recovery_pending = self.recovery_pending;
@@ -7131,12 +7222,16 @@ impl EngineCore {
     fn install_bruker_exp(
         &mut self,
         resolved: PathBuf,
-        exp: Bruker1D,
+        mut exp: Bruker1D,
         temp_dir: Option<PathBuf>,
         started: Instant,
         mark_dirty: bool,
     ) -> Result<SpectraLoadedDto, String> {
-        let recipe = DspRecipe1D::for_experiment(&exp);
+        let mut recipe = self.open_options.recipe(&exp);
+        // A folder without `1r` is processed from its FID.
+        recipe.use_pdata = self.open_options.use_topspin
+            && exp.pdata_1r_available()
+            && load_topspin_data(&mut exp, &BTreeMap::new()).is_ok();
         let processed = self.pipeline.process_bruker(&exp, &recipe).map_err(|e| {
             if let Some(td) = &temp_dir {
                 let _ = std::fs::remove_dir_all(td);
@@ -7347,9 +7442,18 @@ impl EngineCore {
             None => None,
         };
 
-        if self.bruker.is_none() {
+        let Some(session) = self.bruker.as_mut() else {
             return Err("no Bruker 1D spectrum loaded".to_owned());
+        };
+        let was_topspin = shows_topspin(&session.exp, &session.recipe);
+        let topspin = !req.restart && req.use_topspin.unwrap_or(was_topspin);
+        if topspin && req.changes_processing() {
+            return Err(TOPSPIN_SHOWN.to_owned());
         }
+        if topspin && !was_topspin {
+            load_topspin_data(&mut session.exp, &session.raw_files)?;
+        }
+        let source_changed = topspin != was_topspin;
 
         // Compute next recipe/knots on clones first so any processing error leaves state untouched.
         let (
@@ -7389,6 +7493,12 @@ impl EngineCore {
             .processed
             .sw_ppm
             .max(1e-6);
+
+        if req.restart {
+            let exp_ref = &self.bruker.as_ref().expect("checked Some").exp;
+            next_recipe = self.open_options.recipe(exp_ref);
+            next_knots.clear();
+        }
 
         if req.ph0_deg.is_some() || req.ph1_deg.is_some() || req.pivot_ppm.is_some() {
             let cur = next_recipe.manual_phase.unwrap_or(old_phase);
@@ -7505,8 +7615,13 @@ impl EngineCore {
         if let Some(auto_ref) = req.auto_reference {
             next_recipe.auto_reference = auto_ref;
         }
+        next_recipe.use_pdata = topspin;
         if let Some(delta) = req.manual_shift_delta_ppm {
-            next_recipe.manual_shift_delta_ppm = delta;
+            if topspin {
+                next_recipe.pdata_shift_delta_ppm = delta;
+            } else {
+                next_recipe.manual_shift_delta_ppm = delta;
+            }
         }
         if let Some(dc) = req.dc_offset {
             next_recipe.dc_offset = dc;
@@ -7650,9 +7765,14 @@ impl EngineCore {
                 &next_recipe,
                 &mut next_knots,
                 old_offset,
-                !explicit_knots,
+                !explicit_knots && !source_changed,
             )?
         };
+
+        if req.restart {
+            let exp_ref = &self.bruker.as_ref().expect("checked Some").exp;
+            next_zf_factor = infer_zf_factor(exp_ref, &next_recipe, processed.real.len());
+        }
 
         if req.push_undo.unwrap_or(true) {
             self.push_nmr_undo("Update 1D NMR recipe");
@@ -7680,8 +7800,18 @@ impl EngineCore {
         let needs_reintegrate = processed.real.len() != old_len
             || phase_changed
             || session.recipe.apodization != old_apod
+            || source_changed
             || baseline_changed;
         let new_offset = processed.offset_ppm;
+        // Different left edges mean different referencing, which moves the picked signals along,
+        // unless TopSpin kept only a strip of the spectrum.
+        let old_offset = if source_changed
+            && (processed.sw_ppm / session.processed.sw_ppm.max(1e-6) - 1.0).abs() > 0.005
+        {
+            new_offset
+        } else {
+            old_offset
+        };
         session.processed = processed;
         if let Some(ref s) = self.bruker {
             sync_multiplets_after_reprocess(
@@ -7690,6 +7820,9 @@ impl EngineCore {
                 old_offset,
                 needs_reintegrate,
             );
+            if needs_reintegrate && self.calibration_factor.is_some() {
+                self.calibration_factor = infer_calibration_scale(&self.multiplets);
+            }
             let delta_ppm = new_offset - old_offset;
             if delta_ppm.is_finite() && delta_ppm.abs() > 1e-12 {
                 for pk in &mut self.manual_peaks {
@@ -7739,6 +7872,9 @@ impl EngineCore {
 
         if self.bruker.is_none() {
             return Err("no Bruker 1D spectrum loaded".to_owned());
+        }
+        if self.bruker.as_ref().is_some_and(|s| shows_topspin(&s.exp, &s.recipe)) {
+            return Err(TOPSPIN_SHOWN.to_owned());
         }
 
         let (old_offset, old_len, mut next_recipe, mut next_knots) = {
@@ -7793,6 +7929,9 @@ impl EngineCore {
                 old_offset,
                 needs_reintegrate,
             );
+            if needs_reintegrate && self.calibration_factor.is_some() {
+                self.calibration_factor = infer_calibration_scale(&self.multiplets);
+            }
             let delta_ppm = new_offset - old_offset;
             if delta_ppm.is_finite() && delta_ppm.abs() > 1e-12 {
                 for pk in &mut self.manual_peaks {
@@ -7848,6 +7987,9 @@ impl EngineCore {
 
     pub fn run_auto_phase(&mut self) -> Result<AutoPhaseDto, String> {
         let started = Instant::now();
+        if self.bruker.as_ref().is_some_and(|s| shows_topspin(&s.exp, &s.recipe)) {
+            return Err(TOPSPIN_SHOWN.to_owned());
+        }
         if self.bruker.is_some() {
             let (old_offset, old_len, old_phase, next_recipe, mut knots) = {
                 let s = self.bruker.as_ref().expect("checked Some");
@@ -9234,6 +9376,143 @@ impl EngineCore {
         m.lines_hz = lines_hz;
         self.mark_dirty();
         Ok(self.get_multiplets())
+    }
+
+    /// Removes the peaks marked between `hi` and `lo` ppm, hand-picked and automatic, as one undo
+    /// step. With `single_lines` a signal loses only its lines inside the range, otherwise the
+    /// signals centred there go as a whole. Returns how many peaks were removed.
+    pub fn delete_peaks_in_region(
+        &mut self,
+        hi: f64,
+        lo: f64,
+        single_lines: bool,
+    ) -> Result<usize, String> {
+        if !(hi.is_finite() && lo.is_finite()) {
+            return Err("region limits must be finite".into());
+        }
+        let sf = self
+            .bruker
+            .as_ref()
+            .map(|s| s.processed.sf_mhz)
+            .or_else(|| self.persisted_spectrum.as_ref().map(|s| s.meta.spectrometer_mhz))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or("No spectrum loaded")?;
+        let (hi, lo) = (hi.max(lo), hi.min(lo));
+        let inside = |ppm: f64| ppm >= lo && ppm <= hi;
+        let mut count = self.manual_peaks.iter().filter(|pk| inside(pk.ppm)).count();
+        let mut whole: Vec<String> = Vec::new();
+        let mut partly: Vec<Uuid> = Vec::new();
+        for m in &self.multiplets {
+            let lines = m.lines_hz.iter().filter(|hz| inside(**hz / sf)).count();
+            if !single_lines || m.lines_hz.is_empty() {
+                if inside(m.ppm_center) {
+                    whole.push(m.id.to_string());
+                    count += 1;
+                }
+            } else if lines > 0 {
+                count += lines;
+                if lines == m.lines_hz.len() {
+                    whole.push(m.id.to_string());
+                } else {
+                    partly.push(m.id);
+                }
+            }
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        self.push_nmr_undo(format!("Delete {count} peaks"));
+        self.manual_peaks.retain(|pk| !inside(pk.ppm));
+        for m in self.multiplets.iter_mut().filter(|m| partly.contains(&m.id)) {
+            m.lines_hz.retain(|hz| !inside(*hz / sf));
+            Self::reset_pattern(m, sf);
+        }
+        self.remove_multiplets(&whole);
+        self.mark_dirty();
+        Ok(count)
+    }
+
+    /// After lines were removed by hand the old pattern and couplings no longer hold.
+    fn reset_pattern(m: &mut MultipletRecord, sf: f64) {
+        m.j_hz.clear();
+        if m.lines_hz.len() == 1 {
+            m.multiplicity = "s".to_owned();
+            m.ppm_center = m.lines_hz[0] / sf;
+        } else {
+            m.multiplicity = "m".to_owned();
+        }
+    }
+
+    /// Removes one picked line from a signal; the last line takes the signal with it.
+    pub fn delete_multiplet_line(&mut self, id: &str, ppm: f64) -> Result<Vec<MultipletDto>, String> {
+        let sf = self
+            .bruker
+            .as_ref()
+            .map(|s| s.processed.sf_mhz)
+            .or_else(|| self.persisted_spectrum.as_ref().map(|s| s.meta.spectrometer_mhz))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or("No spectrum loaded")?;
+        let pos = self
+            .multiplets
+            .iter()
+            .position(|m| m.id.to_string() == id)
+            .ok_or_else(|| format!("Multiplet {id} not found"))?;
+        if self.multiplets[pos].lines_hz.len() < 2 {
+            return self.delete_multiplet(id);
+        }
+        let away = |hz: f64| (hz / sf - ppm).abs();
+        let line = self.multiplets[pos]
+            .lines_hz
+            .iter()
+            .enumerate()
+            .min_by(|a, b| away(*a.1).total_cmp(&away(*b.1)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.push_nmr_undo("Delete peak");
+        let m = &mut self.multiplets[pos];
+        m.lines_hz.remove(line);
+        Self::reset_pattern(m, sf);
+        self.mark_dirty();
+        Ok(self.get_multiplets())
+    }
+
+    /// Deletes several signals with their integrals and assignments as one undo step. Hand-picked
+    /// peaks stay.
+    pub fn delete_multiplets(&mut self, ids: &[String]) -> Vec<MultipletDto> {
+        let count = self.multiplets.iter().filter(|m| ids.contains(&m.id.to_string())).count();
+        if count > 0 {
+            self.push_nmr_undo(format!("Delete {count} multiplets"));
+            self.remove_multiplets(ids);
+            self.mark_dirty();
+        }
+        self.get_multiplets()
+    }
+
+    fn remove_multiplets(&mut self, ids: &[String]) {
+        let gone: Vec<(String, Option<String>)> = self
+            .multiplets
+            .iter()
+            .filter(|m| ids.contains(&m.id.to_string()))
+            .map(|m| (m.id.to_string(), m.label.clone()))
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let active_sid = self.active_1d_spectrum_id().map(str::to_owned);
+        self.multiplets.retain(|m| !ids.contains(&m.id.to_string()));
+        self.integral_biases.retain(|id, _| !ids.contains(&id.to_string()));
+        if self.multiplets.is_empty() {
+            self.calibration_factor = None;
+        }
+        self.assignments.retain(|link| {
+            active_sid.as_deref().is_some_and(|sid| link.spectrum_id != sid)
+                || match &link.spectral_target {
+                    SpectralTargetId::Multiplet { multiplet_id } => !gone.iter().any(|(id, label)| {
+                        multiplet_id == id || Some(multiplet_id) == label.as_ref()
+                    }),
+                    _ => true,
+                }
+        });
     }
 
     pub fn delete_multiplet(&mut self, id: &str) -> Result<Vec<MultipletDto>, String> {
@@ -12454,6 +12733,39 @@ fn resolve_bruker_path(raw: &str) -> PathBuf {
     candidate
 }
 
+/// Whether [`Pipeline1D::process_bruker`] shows `1r` for this recipe.
+fn shows_topspin(exp: &Bruker1D, recipe: &DspRecipe1D) -> bool {
+    recipe.use_pdata && exp.processed.as_ref().is_some_and(|p| !p.real.is_empty())
+}
+
+/// Reads `1r` of a spectrum opened without it: from its folder or, when that is gone, from the
+/// copies kept for saving.
+fn load_topspin_data(exp: &mut Bruker1D, raw_files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    let has_1r = |exp: &Bruker1D| exp.processed.as_ref().is_some_and(|p| !p.real.is_empty());
+    if exp.load_pdata_if_needed().is_ok() && has_1r(exp) {
+        return Ok(());
+    }
+    let dir = TempDirGuard::new(std::env::temp_dir().join(format!("bondsmith-pdata-{}", Uuid::now_v7())));
+    for (rel, bytes) in raw_files {
+        if !is_safe_archive_path(rel) {
+            continue;
+        }
+        let full = dir.path().join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create temp dir: {e}"))?;
+        }
+        std::fs::write(&full, bytes).map_err(|e| format!("write {rel}: {e}"))?;
+    }
+    if let Ok(mut copy) = Bruker1D::read_fast(dir.path())
+        && copy.load_pdata_if_needed().is_ok()
+        && has_1r(&copy)
+    {
+        exp.processed = copy.processed;
+        return Ok(());
+    }
+    Err("this spectrum has no TopSpin result (pdata/1/1r)".to_owned())
+}
+
 fn build_spectra_dto(
     session: &LoadedBrukerSession,
     manual_peaks: &[ManualPeakDto],
@@ -12466,7 +12778,9 @@ fn build_spectra_dto(
         Some(AutoPhaseMethod::HighPassAcme) => "high_pass_acme",
         None => "manual",
     };
-    let arpls_enabled = !matches!(session.recipe.baseline, BaselineMethod::None)
+    let topspin_shown = shows_topspin(&session.exp, &session.recipe);
+    let arpls_enabled = !topspin_shown
+        && !matches!(session.recipe.baseline, BaselineMethod::None)
         && session.manual_baseline_knots_ppm.len() < 2;
     let arpls_log10_lambda = if arpls_enabled && p.baseline.lambda > 0.0 {
         p.baseline.lambda.log10()
@@ -12549,13 +12863,23 @@ fn build_spectra_dto(
         ppm_left: p.offset_ppm,
         ppm_right: p.offset_ppm - p.sw_ppm,
         num_points: p.real.len(),
-        manual_shift_delta_ppm: session.recipe.manual_shift_delta_ppm,
+        manual_shift_delta_ppm: if topspin_shown {
+            session.recipe.pdata_shift_delta_ppm
+        } else {
+            session.recipe.manual_shift_delta_ppm
+        },
         lb_hz,
         zf_factor: session.zf_factor,
         window_fn,
         window_gb,
         window_ssb,
-        manual_baseline_knots_ppm: session.manual_baseline_knots_ppm.clone(),
+        manual_baseline_knots_ppm: if topspin_shown {
+            Vec::new()
+        } else {
+            session.manual_baseline_knots_ppm.clone()
+        },
+        topspin_shown,
+        topspin_available: session.exp.has_fid() && session.exp.pdata_1r_available(),
         manual_peaks: sorted_manual_peaks,
         folder_name,
         title,
@@ -13302,7 +13626,7 @@ fn reprocess_session_with_knots(
     recipe: &DspRecipe1D,
     knots_ppm: &[f64],
 ) -> Result<Processed1D, String> {
-    if knots_ppm.len() >= 2 {
+    if knots_ppm.len() >= 2 && !shows_topspin(exp, recipe) {
         let mut raw_recipe = recipe.clone();
         raw_recipe.baseline = BaselineMethod::None;
         let mut processed = pipeline
@@ -13328,7 +13652,9 @@ fn reprocess_session_with_knots_shifted(
     old_offset: f64,
     shift_with_offset: bool,
 ) -> Result<Processed1D, String> {
-    if knots_ppm.len() >= 2 {
+    // The knots belong to the reprocessed spectrum and wait while the TopSpin result is shown.
+    let shift_with_offset = shift_with_offset && !shows_topspin(exp, recipe);
+    if knots_ppm.len() >= 2 && !shows_topspin(exp, recipe) {
         let mut raw_recipe = recipe.clone();
         raw_recipe.baseline = BaselineMethod::None;
         let mut processed = pipeline
@@ -14371,6 +14697,12 @@ fn sync_multiplets_after_reprocess(
         .map(|m| m.raw_area.abs())
         .sum();
     let had_calibration = old_total_nh > 0.0;
+    // Integrals are areas relative to one signal: the one set to a whole number by calibration, or
+    // the smallest one after auto-pick. It keeps its value, so a change in any other signal does
+    // not touch the rest. Without one (scaled to the hydrogens of the structure) the sum is kept.
+    let reference = multiplets.iter().position(|m| {
+        m.n_h.is_some_and(|v| v.is_finite() && v.round() >= 1.0 && (v / v.round() - 1.0).abs() < 1e-9)
+    });
 
     for m in multiplets.iter_mut() {
         let hi = m.ppm_high.max(m.ppm_low);
@@ -14402,7 +14734,14 @@ fn sync_multiplets_after_reprocess(
             .filter(|m| m.n_h.is_some() && m.raw_area.is_finite())
             .map(|m| m.raw_area.abs())
             .sum();
-        let scale = if new_total_area > 1e-30 {
+        let by_reference = reference.and_then(|i| {
+            let m = &multiplets[i];
+            let area = m.raw_area.abs();
+            (area > 1e-30).then(|| m.n_h.unwrap_or(1.0) / area)
+        });
+        let scale = if by_reference.is_some() {
+            by_reference
+        } else if new_total_area > 1e-30 {
             Some(old_total_nh / new_total_area)
         } else if old_total_area > 1e-30 {
             Some(old_total_nh / old_total_area)
@@ -14532,10 +14871,15 @@ fn dsp_recipe_to_model(recipe: &DspRecipe1D, processed: &Processed1D, zf_factor:
         Apodization::Qsine { ssb } => ApodizationFunction::SquaredSineBell { ssb },
         Apodization::Traf { lb_hz } => ApodizationFunction::Traf { lb_hz },
     };
-    let pivot_ppm = processed.offset_ppm - processed.phase.pivot_frac * processed.sw_ppm;
+    let own_phase = if recipe.use_pdata {
+        recipe.manual_phase.unwrap_or_default()
+    } else {
+        processed.phase
+    };
+    let pivot_ppm = processed.offset_ppm - own_phase.pivot_frac * processed.sw_ppm;
     let phase = ModelPhaseParams {
-        ph0_deg: processed.phase.ph0_deg,
-        ph1_deg: processed.phase.ph1_deg,
+        ph0_deg: own_phase.ph0_deg,
+        ph1_deg: own_phase.ph1_deg,
         pivot_ppm,
         auto_phased: recipe.manual_phase.is_none(),
     };
@@ -14557,7 +14901,10 @@ fn dsp_recipe_to_model(recipe: &DspRecipe1D, processed: &Processed1D, zf_factor:
             max_iter,
         } => BaselineParams {
             method: ModelBaselineMethod::Arpls,
-            lambda: lambda.unwrap_or_else(|| processed.baseline.lambda.max(1.0e5)),
+            // `0` is read back as "automatic"; nothing was estimated while `1r` was shown.
+            lambda: lambda.unwrap_or_else(|| {
+                if recipe.use_pdata { 0.0 } else { processed.baseline.lambda.max(1.0e5) }
+            }),
             ratio,
             max_iter: (max_iter.max(1)) as u32,
         },
@@ -14587,11 +14934,11 @@ fn dsp_recipe_to_model(recipe: &DspRecipe1D, processed: &Processed1D, zf_factor:
         zero_fill_factor: zf_factor.clamp(1, 8),
         zero_fill_size: recipe
             .zero_fill_size
-            .or_else(|| (!processed.real.is_empty()).then_some(processed.real.len())),
+            .or_else(|| (!recipe.use_pdata && !processed.real.is_empty()).then_some(processed.real.len())),
         phase,
         baseline,
         auto_reference: recipe.auto_reference,
-        pivot_frac: Some(processed.phase.pivot_frac),
+        pivot_frac: Some(own_phase.pivot_frac),
         solvent_ref,
         manual_delta_ppm: Some(recipe.manual_shift_delta_ppm),
         flip_f1_sign: false,
@@ -14604,6 +14951,9 @@ fn dsp_recipe_to_model(recipe: &DspRecipe1D, processed: &Processed1D, zf_factor:
         f1_lp_order: None,
         f1_lp_points: None,
         manual_baseline_knots_ppm: Vec::new(),
+        show_vendor_processed: recipe.use_pdata,
+        vendor_shift_delta_ppm: (recipe.pdata_shift_delta_ppm != 0.0)
+            .then_some(recipe.pdata_shift_delta_ppm),
     }
 }
 
@@ -14702,6 +15052,8 @@ fn dsp_recipe_from_model(model: &DspRecipe, exp: &Bruker1D) -> (DspRecipe1D, u32
     r.auto_reference =
         model.auto_reference && model.solvent_ref.as_ref().is_none_or(|sr| sr.locked);
     r.manual_shift_delta_ppm = model.manual_delta_ppm.unwrap_or(0.0);
+    r.use_pdata = model.show_vendor_processed;
+    r.pdata_shift_delta_ppm = model.vendor_shift_delta_ppm.filter(|v| v.is_finite()).unwrap_or(0.0);
     if let Some(ref mode_str) = model.lp_mode
         && let Ok(mode) = parse_lp_mode(mode_str)
     {
@@ -14837,7 +15189,7 @@ fn restore_bruker_session_from_record(
     // Security (AR-4b P1-2): NEVER auto-read `spec.meta.raw_ref` from untrusted `.chemz`
     // archives on open (which could silently hit arbitrary local or UNC paths from `meta.json`).
     let RestoredRawBruker {
-        exp,
+        mut exp,
         exp_dir,
         temp_dir,
         raw_files,
@@ -14847,7 +15199,8 @@ fn restore_bruker_session_from_record(
         )
     })?;
 
-    let (recipe, zf_factor) = dsp_recipe_from_model(&spec.recipe, &exp);
+    let (mut recipe, zf_factor) = dsp_recipe_from_model(&spec.recipe, &exp);
+    recipe.use_pdata = recipe.use_pdata && load_topspin_data(&mut exp, &raw_files).is_ok();
     let mut manual_baseline_knots_ppm = spec.recipe.manual_baseline_knots_ppm.clone();
     manual_baseline_knots_ppm.retain(|k| k.is_finite());
     manual_baseline_knots_ppm.truncate(256);
@@ -18554,6 +18907,7 @@ mod tests {
             "widening bounds must rescale n_h: got {:?}, expected {expected_nh}",
             widened[0].n_h
         );
+
         assert!(
             (widened[0].ppm_center - cal[0].ppm_center).abs() < 1e-9,
             "new integral limits must not move the signal"

@@ -440,6 +440,8 @@ export interface SpectraLoadedDto {
   readonly lb_hz?: number;
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
+  readonly topspin_shown?: boolean;
+  readonly topspin_available?: boolean;
   readonly manual_peaks?: readonly ManualPeakDto[];
   readonly folder_name?: string | null;
   readonly lp_mode?: string;
@@ -472,6 +474,8 @@ export interface UpdateRecipeRequest {
   readonly lb_hz?: number;
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
+  readonly topspin_shown?: boolean;
+  readonly topspin_available?: boolean;
   readonly manual_peaks?: readonly ManualPeakDto[];
   readonly folder_name?: string | null;
   readonly lp_mode?: string;
@@ -5724,6 +5728,25 @@ export interface UpdateNmrProcessingParamsRequest {
   readonly manual_baseline_knots_ppm?: readonly number[] | null;
   readonly manual_shift_delta_ppm?: number | null;
   readonly auto_reference?: boolean | null;
+  /** Show TopSpin's processed `1r` instead of the reprocessed FID. */
+  readonly use_topspin?: boolean | null;
+  /** Start again from the FID with the opening options, dropping changes made by hand. */
+  readonly restart?: boolean;
+}
+
+/** What happens to a Bruker 1D spectrum when it is opened. */
+export interface SpectrumOpenOptions {
+  readonly useTopspin: boolean;
+  readonly autoPhase: boolean;
+  readonly baseline: boolean;
+  readonly solventReference: boolean;
+  readonly lineBroadening: boolean;
+  /** Zero-fill factor; `0` keeps the default size. */
+  readonly zeroFill: number;
+}
+
+export async function setSpectrumOpenOptions(options: SpectrumOpenOptions): Promise<void> {
+  if (isTauriRuntime()) await studioInvoke<null>("spectra_set_open_options", { options });
 }
 
 export async function deconvolveNmrRegion(
@@ -6011,11 +6034,11 @@ export async function deleteManualPeak(peakId: string): Promise<readonly ManualP
 export async function editMultiplet(
   req: EditMultipletRequest,
 ): Promise<readonly MultipletDto[]> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Multiplet editing");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<MultipletDto[]>("nmr_edit_multiplet", { req }, "Multiplet editing");
+    return studioInvoke<MultipletDto[]>("nmr_edit_multiplet", { req });
   }
   const hi = req.ppm_high ?? 3.76;
   const lo = req.ppm_low ?? 3.66;
@@ -6034,18 +6057,31 @@ export async function editMultiplet(
   ];
 }
 
+/** Returns how many marked peaks were removed and the manual peaks that are left. */
+export async function deletePeaksInRegion(
+  hi: number,
+  lo: number,
+  singleLines: boolean,
+): Promise<readonly [number, readonly ManualPeakDto[]]> {
+  return studioInvoke<[number, ManualPeakDto[]]>("nmr_delete_peaks_in_region", { hi, lo, singleLines });
+}
+
+export async function deleteMultipletLine(id: string, ppm: number): Promise<readonly MultipletDto[]> {
+  return studioInvoke<MultipletDto[]>("nmr_delete_multiplet_line", { id, ppm });
+}
+
+export async function deleteMultiplets(ids: readonly string[]): Promise<readonly MultipletDto[]> {
+  return studioInvoke<MultipletDto[]>("nmr_delete_multiplets", { ids: [...ids] });
+}
+
 export async function mergeMultiplets(
   ids: readonly string[],
 ): Promise<readonly MultipletDto[]> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Multiplet merging");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<MultipletDto[]>(
-      "nmr_merge_multiplets",
-      { ids: [...ids] },
-      "Multiplet merging",
-    );
+    return studioInvoke<MultipletDto[]>("nmr_merge_multiplets", { ids: [...ids] });
   }
   return [
     {
@@ -6066,15 +6102,11 @@ export async function splitMultiplet(
   id: string,
   splitPpm: number,
 ): Promise<readonly MultipletDto[]> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Multiplet splitting");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<MultipletDto[]>(
-      "nmr_split_multiplet",
-      { id, splitPpm },
-      "Multiplet splitting",
-    );
+    return studioInvoke<MultipletDto[]>("nmr_split_multiplet", { id, splitPpm });
   }
   return [
     { id: `${id}a`, label: `${id}a`, ppm_center: splitPpm + 0.05, ppm_high: splitPpm + 0.1, ppm_low: splitPpm, raw_area: 1.0, normalized_h: 1.0, multiplicity: "d", j_hz: [8.0] },
@@ -6085,15 +6117,11 @@ export async function splitMultiplet(
 export async function updateProcessingParams(
   req: UpdateNmrProcessingParamsRequest,
 ): Promise<SpectraLoadedDto> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Advanced NMR processing");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<SpectraLoadedDto>(
-      "nmr_update_processing_params",
-      { req },
-      "Advanced NMR processing",
-    );
+    return studioInvoke<SpectraLoadedDto>("nmr_update_processing_params", { req });
   }
   const base = await openBruker1d("preview/ibuprofen_1H");
   return {

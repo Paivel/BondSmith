@@ -74,6 +74,14 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-study-file-new`
 - `allow-study-file-select`
 - `allow-study-file-close`
+- `allow-spectra-set-open-options`
+- `allow-nmr-update-processing-params`
+- `allow-nmr-edit-multiplet`
+- `allow-nmr-merge-multiplets`
+- `allow-nmr-delete-multiplets`
+- `allow-nmr-delete-multiplet-line`
+- `allow-nmr-delete-peaks-in-region`
+- `allow-nmr-split-multiplet`
 - `allow-list-compound-spectra`
 - `allow-reorder-compounds`
 - `allow-spectra-move`
@@ -2369,6 +2377,84 @@ Denies the nmr_delete_manual_peak command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-nmr-delete-multiplet-line`
+
+</td>
+<td>
+
+Enables the nmr_delete_multiplet_line command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-delete-multiplet-line`
+
+</td>
+<td>
+
+Denies the nmr_delete_multiplet_line command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-delete-multiplets`
+
+</td>
+<td>
+
+Enables the nmr_delete_multiplets command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-delete-multiplets`
+
+</td>
+<td>
+
+Denies the nmr_delete_multiplets command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-delete-peaks-in-region`
+
+</td>
+<td>
+
+Enables the nmr_delete_peaks_in_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-delete-peaks-in-region`
+
+</td>
+<td>
+
+Denies the nmr_delete_peaks_in_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-nmr-detect-impurities`
 
 </td>
@@ -2388,6 +2474,32 @@ Enables the nmr_detect_impurities command without any pre-configured scope.
 <td>
 
 Denies the nmr_detect_impurities command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-edit-multiplet`
+
+</td>
+<td>
+
+Enables the nmr_edit_multiplet command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-edit-multiplet`
+
+</td>
+<td>
+
+Denies the nmr_edit_multiplet command without any pre-configured scope.
 
 </td>
 </tr>
@@ -2492,6 +2604,32 @@ Enables the nmr_load_2d_spectrum command without any pre-configured scope.
 <td>
 
 Denies the nmr_load_2d_spectrum command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-merge-multiplets`
+
+</td>
+<td>
+
+Enables the nmr_merge_multiplets command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-merge-multiplets`
+
+</td>
+<td>
+
+Denies the nmr_merge_multiplets command without any pre-configured scope.
 
 </td>
 </tr>
@@ -2622,6 +2760,58 @@ Enables the nmr_set_2d_linear_prediction command without any pre-configured scop
 <td>
 
 Denies the nmr_set_2d_linear_prediction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-split-multiplet`
+
+</td>
+<td>
+
+Enables the nmr_split_multiplet command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-split-multiplet`
+
+</td>
+<td>
+
+Denies the nmr_split_multiplet command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-update-processing-params`
+
+</td>
+<td>
+
+Enables the nmr_update_processing_params command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-update-processing-params`
+
+</td>
+<td>
+
+Denies the nmr_update_processing_params command without any pre-configured scope.
 
 </td>
 </tr>
@@ -3376,6 +3566,32 @@ Enables the spectra_set_linear_prediction command without any pre-configured sco
 <td>
 
 Denies the spectra_set_linear_prediction command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-set-open-options`
+
+</td>
+<td>
+
+Enables the spectra_set_open_options command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-set-open-options`
+
+</td>
+<td>
+
+Denies the spectra_set_open_options command without any pre-configured scope.
 
 </td>
 </tr>
