@@ -127,3 +127,77 @@ fn crowded_spectra_are_phased_within_five_degrees() {
         "phase error of each spectrum in degrees: {errors:.1?}"
     );
 }
+
+fn synthetic_three_peak_spectrum(td: usize, si: usize) -> Vec<Complex64> {
+    let sw_ppm = SW_HZ / SF_MHZ;
+    let mut fid = vec![Complex64::new(0.0, 0.0); td];
+    for &(ppm, area) in &[(8.0, 5.0), (5.0, 5.0), (2.0, 5.0)] {
+        let hz = (ppm - (OFFSET_PPM - sw_ppm / 2.0)) * SF_MHZ;
+        let phi = (30.0 - 40.0 * (OFFSET_PPM - ppm) / sw_ppm).to_radians();
+        let step = Complex64::from_polar((-PI * 1.5 / SW_HZ).exp(), 2.0 * PI * hz / SW_HZ);
+        let mut z = Complex64::from_polar(area, phi);
+        for point in &mut fid {
+            *point += z;
+            z *= step;
+        }
+    }
+    let mut random = Random(42 * 7919 + 104_729);
+    for point in &mut fid {
+        *point += Complex64::new(random.gauss() * 0.02, random.gauss() * 0.02);
+    }
+    fid[0] *= 0.5;
+    FftCache::new().bruker_spectrum(&fid, si)
+}
+
+#[test]
+fn tail_refinement_stays_finite_on_late_non_finite_and_overflow_samples() {
+    let base = synthetic_three_peak_spectrum(8_192, 16_384);
+    let cfg = AutoPhaseConfig {
+        pulprog: "zg30".into(),
+        solvent: "CDCl3".into(),
+        temp_k: Some(298.0),
+        offset_ppm: OFFSET_PPM,
+        sw_hz: SW_HZ,
+        sf_mhz: SF_MHZ,
+        pivot_frac: 0.0,
+        force_method: None,
+        water_mask_ppm: None,
+    };
+    for (label, idx, bad) in [
+        ("inf_3_4", 12_288usize, Complex64::new(f64::INFINITY, 0.0)),
+        ("neg_inf_3_4", 12_288, Complex64::new(f64::NEG_INFINITY, f64::INFINITY)),
+        ("huge_1e308_3_4", 12_288, Complex64::new(1e308, 1e308)),
+        ("nan_3_4", 12_288, Complex64::new(f64::NAN, 0.0)),
+    ] {
+        let mut spec = base.clone();
+        spec[idx] = bad;
+        let res = auto_phase_with_carrier(&spec, &cfg, None, &[]);
+        assert!(
+            res.params.ph0_deg.is_finite() && res.params.ph1_deg.is_finite(),
+            "{label}: non-finite phase {:?}",
+            res.params
+        );
+    }
+}
+
+#[test]
+fn tail_refinement_does_not_overflow_on_tiny_sw_hz() {
+    let spec = synthetic_three_peak_spectrum(2_048, 4_096);
+    let cfg = AutoPhaseConfig {
+        pulprog: "zg30".into(),
+        solvent: "CDCl3".into(),
+        temp_k: Some(298.0),
+        offset_ppm: OFFSET_PPM,
+        sw_hz: 1e-20,
+        sf_mhz: SF_MHZ,
+        pivot_frac: 0.0,
+        force_method: None,
+        water_mask_ppm: None,
+    };
+    let res = auto_phase_with_carrier(&spec, &cfg, None, &[]);
+    assert!(
+        res.params.ph0_deg.is_finite() && res.params.ph1_deg.is_finite(),
+        "tiny sw_hz produced non-finite phase {:?}",
+        res.params
+    );
+}

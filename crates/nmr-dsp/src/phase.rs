@@ -1344,7 +1344,11 @@ fn refine_phase_by_tails(
     const USUAL_SLOPE_DEG: f64 = 150.0;
     let n = spec.len();
     let hz_per_bin = cfg.sw_hz / n as f64;
-    if n < 4096 || !(hz_per_bin.is_finite() && hz_per_bin > 0.0) {
+    if n < 4096
+        || !(hz_per_bin.is_finite() && hz_per_bin > 0.0)
+        || !cfg.pivot_frac.is_finite()
+        || !spec.iter().all(|z| z.re.is_finite() && z.im.is_finite())
+    {
         return coarse;
     }
     let bins = |hz: f64| ((hz / hz_per_bin).round() as usize).max(1);
@@ -1353,16 +1357,16 @@ fn refine_phase_by_tails(
     let narrow = complex_high_pass(spec, bins(35.0).clamp(4, n / 12));
     let floor = 6.0 * complex_noise_sigma(&narrow);
     let top = narrow.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
-    if !(floor > 0.0 && top > 5.0 * floor) {
+    if !(floor.is_finite() && floor > 0.0 && top.is_finite() && top > 5.0 * floor) {
         return coarse;
     }
-    let gap = bins(12.0);
+    let gap = bins(12.0).min(n);
     let mut used = vec![true; n];
     let mut blocked_to = 0usize;
-    for k in 0..n {
-        if narrow[k].norm() > floor {
+    for (k, z) in narrow.iter().enumerate() {
+        if z.norm() > floor {
             let from = k.saturating_sub(gap).max(blocked_to);
-            let to = (k + gap + 1).min(n);
+            let to = k.saturating_add(gap).saturating_add(1).min(n);
             if from < to {
                 used[from..to].fill(false);
             }
@@ -1398,36 +1402,59 @@ fn refine_phase_by_tails(
     // Where the signals are: the phase there is what counts, the slope matters only through it.
     let (mut total, mut centre, mut spread) = (0.0, 0.0, 0.0);
     for (k, z) in narrow.iter().enumerate() {
-        if z.norm() > floor {
-            total += z.norm();
+        let mag = z.norm();
+        if mag > floor {
+            total += mag;
             let x = k as f64 / n as f64 - cfg.pivot_frac;
-            centre += z.norm() * x;
-            spread += z.norm() * x * x;
+            centre += mag * x;
+            spread += mag * x * x;
         }
     }
-    let centre = centre / total.max(1e-300);
-    let spread = (spread / total.max(1e-300) - centre * centre).max(0.0);
+    if !(total.is_finite() && total > 0.0 && centre.is_finite() && spread.is_finite()) {
+        return coarse;
+    }
+    let centre = centre / total;
+    let spread = (spread / total - centre * centre).max(0.0);
     let start_there = start.ph0_deg + start.ph1_deg * centre;
+    if !(start_there.is_finite() && start.ph1_deg.is_finite()) {
+        return coarse;
+    }
 
     // Likelihood of the tails, with the first estimate at the signals and a moderate slope as prior
     // knowledge. Returns the phase at the signals, the slope and how clearly the tails ask for it.
     let evidence = TEMPER * points.len() as f64;
     let fit = |misfit: &dyn Fn(f64, f64) -> f64| {
-        let scale = misfit(start.ph0_deg, start.ph1_deg).max(1e-300);
+        let scale = misfit(start.ph0_deg, start.ph1_deg);
+        if !(scale.is_finite() && scale > 0.0) {
+            return (start_there, start.ph1_deg, 0.0);
+        }
         let cost = |there: f64, ph1: f64| {
-            evidence * (misfit(there - ph1 * centre, ph1) / scale).ln()
+            let m = misfit(there - ph1 * centre, ph1);
+            if !(m.is_finite() && m > 0.0) {
+                return f64::INFINITY;
+            }
+            evidence * (m / scale).ln()
                 + 0.5 * ((there - start_there).powi(2) + (ph1 - start.ph1_deg).powi(2) * spread)
                     / FIRST_ESTIMATE_DEG.powi(2)
                 + 0.5 * (ph1 / USUAL_SLOPE_DEG).powi(2)
         };
         let mut best = (start_there, start.ph1_deg, cost(start_there, start.ph1_deg));
-        for slope in [start.ph1_deg, 0.0] {
+        let slopes: &[f64] = if start.ph1_deg.abs() < 1e-6 {
+            &[start.ph1_deg]
+        } else {
+            &[start.ph1_deg, 0.0]
+        };
+        for &slope in slopes {
             let found = nelder_mead_2d((start_there, slope), (6.0, 15.0), 100, 0.1, cost);
             if found.2 < best.2 {
                 best = found;
             }
         }
-        let gain = evidence * (scale / misfit(best.0 - best.1 * centre, best.1)).ln();
+        let best_misfit = misfit(best.0 - best.1 * centre, best.1);
+        if !(best_misfit.is_finite() && best_misfit > 0.0) {
+            return (start_there, start.ph1_deg, 0.0);
+        }
+        let gain = evidence * (scale / best_misfit).ln();
         (best.0, best.1, gain)
     };
     let real_part = |ph0: f64, ph1: f64| -> Vec<f64> {
@@ -1439,66 +1466,86 @@ fn refine_phase_by_tails(
             })
             .collect()
     };
-    let (there, ph1, gain) = fit(&|a, b| tail_misfit::<STIFF>(&points, &real_part(a, b)));
-    if gain < CLEAR_GAIN || (there - start_there).abs() > 45.0 {
+    let stiff_basis = chebyshev_basis_rows::<STIFF>(&points);
+    let (there, ph1, gain) =
+        fit(&|a, b| tail_misfit::<STIFF>(&points, &stiff_basis, &real_part(a, b)));
+    if !(gain >= CLEAR_GAIN && (there - start_there).abs() <= 45.0 && ph1.is_finite()) {
         return coarse;
     }
     // A broad hump under the signals can pass for tails, and then a more flexible baseline gives
     // another phase. Only a phase that both agree on is taken.
+    let flex_basis = chebyshev_basis_rows::<FLEXIBLE>(&points);
     let (flexible, flexible_ph1, _) =
-        fit(&|a, b| tail_misfit::<FLEXIBLE>(&points, &real_part(a, b)));
+        fit(&|a, b| tail_misfit::<FLEXIBLE>(&points, &flex_basis, &real_part(a, b)));
     let apart = (there - flexible).hypot((ph1 - flexible_ph1) * spread.sqrt());
-    if apart > SAME_DEG {
+    if !apart.is_finite() || apart > SAME_DEG {
+        return coarse;
+    }
+    let ph0_deg = wrap_deg_180(there - ph1 * centre);
+    if !(ph0_deg.is_finite() && ph1.is_finite()) {
         return coarse;
     }
     AutoPhaseResult {
-        params: PhaseParams {
-            ph0_deg: wrap_deg_180(there - ph1 * centre),
-            ph1_deg: ph1,
-            pivot_frac: start.pivot_frac,
-        },
+        params: PhaseParams { ph0_deg, ph1_deg: ph1, pivot_frac: start.pivot_frac },
         ..coarse
     }
 }
 
-/// Mean absolute deviation (weighted, robust to a few leftover signals) of `values` from a smooth
-/// polynomial baseline with `T` terms.
-fn tail_misfit<const T: usize>(points: &[(f64, Complex64, f64)], values: &[f64]) -> f64 {
+/// Precompute Chebyshev basis polynomials `T_0 .. T_{T-1}` on `2 * x - 1` for each point.
+fn chebyshev_basis_rows<const T: usize>(points: &[(f64, Complex64, f64)]) -> Vec<[f64; T]> {
+    points
+        .iter()
+        .map(|&(x, _, _)| {
+            // Chebyshev polynomials keep the fit well conditioned.
+            let t = 2.0 * x - 1.0;
+            let mut p = [1.0_f64; T];
+            if T > 1 {
+                p[1] = t;
+            }
+            for i in 2..T {
+                p[i] = 2.0 * t * p[i - 1] - p[i - 2];
+            }
+            p
+        })
+        .collect()
+}
+
+/// Mean absolute deviation of `values` from a smooth polynomial baseline with `T` terms
+/// (fitted with Huber IRLS weights for robustness to leftover signals).
+fn tail_misfit<const T: usize>(
+    points: &[(f64, Complex64, f64)],
+    basis_rows: &[[f64; T]],
+    values: &[f64],
+) -> f64 {
     let mut fit = [0.0_f64; T];
     let mut limit = f64::INFINITY;
     let mut result = 0.0;
-    let basis = |x: f64| {
-        // Chebyshev polynomials keep the fit well conditioned.
-        let t = 2.0 * x - 1.0;
-        let mut p = [1.0_f64; T];
-        if T > 1 {
-            p[1] = t;
-        }
-        for i in 2..T {
-            p[i] = 2.0 * t * p[i - 1] - p[i - 2];
-        }
-        p
-    };
+    let mut all = vec![0.0_f64; points.len()];
     let deviation = |fit: &[f64; T], p: &[f64; T], v: f64| {
         v - fit.iter().zip(p).map(|(a, b)| a * b).sum::<f64>()
     };
     for _ in 0..3 {
         let mut a = [[0.0_f64; T]; T];
         let mut b = [0.0_f64; T];
-        for (&(x, _, w), &v) in points.iter().zip(values) {
-            let p = basis(x);
-            let d = deviation(&fit, &p, v).abs();
-            let w = if d > limit { w * limit / d } else { w };
+        for ((&(_, _, w0), p), &v) in points.iter().zip(basis_rows).zip(values) {
+            let d = deviation(&fit, p, v).abs();
+            let w = if d > limit { w0 * limit / d } else { w0 };
             for i in 0..T {
-                for j in 0..T {
-                    a[i][j] += w * p[i] * p[j];
+                let wp = w * p[i];
+                for j in i..T {
+                    a[i][j] += wp * p[j];
                 }
-                b[i] += w * p[i] * v;
+                b[i] += wp * v;
+            }
+        }
+        for i in 0..T {
+            for j in (i + 1)..T {
+                a[j][i] = a[i][j];
             }
         }
         // Gaussian elimination; the matrix is symmetric and positive.
         for i in 0..T {
-            if a[i][i].abs() < 1e-300 {
+            if !(a[i][i].is_finite() && a[i][i] > 1e-300) {
                 return f64::INFINITY;
             }
             for k in (i + 1)..T {
@@ -1513,12 +1560,16 @@ fn tail_misfit<const T: usize>(points: &[(f64, Complex64, f64)], values: &[f64])
             let known: f64 = ((i + 1)..T).map(|j| a[i][j] * fit[j]).sum();
             fit[i] = (b[i] - known) / a[i][i];
         }
-        let mut all: Vec<f64> = points
-            .iter()
-            .zip(values)
-            .map(|(&(x, _, _), &v)| deviation(&fit, &basis(x), v).abs())
-            .collect();
-        result = all.iter().sum::<f64>() / all.len() as f64;
+        let mut sum_abs = 0.0;
+        for ((dst, p), &v) in all.iter_mut().zip(basis_rows).zip(values) {
+            let d = deviation(&fit, p, v).abs();
+            *dst = d;
+            sum_abs += d;
+        }
+        result = sum_abs / all.len() as f64;
+        if !result.is_finite() {
+            return f64::INFINITY;
+        }
         let mid = all.len() / 2;
         limit = (3.0 * *all.select_nth_unstable_by(mid, f64::total_cmp).1).max(1e-300);
     }
