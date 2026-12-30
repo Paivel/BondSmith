@@ -349,6 +349,21 @@ pub fn study_bytes_with_options(
     Ok(ExportPayloadBytesDto::new(name, "chemz", &bytes?, started))
 }
 
+/// One compound with its spectra as a `.chemz` of its own, for hosts without a file system.
+pub fn compound_bytes(
+    engine: &mut EngineCore,
+    compound_id: Option<&str>,
+    file_name: &str,
+    include_raw_2d: bool,
+) -> Result<ExportPayloadBytesDto, String> {
+    let started = Instant::now();
+    // The bytes go through a file with a fixed name, so `file_name` never becomes a path.
+    let bytes = bytes_via_temp_file("compound.chemz", |path| {
+        engine.save_single_compound(path, compound_id, include_raw_2d)
+    })?;
+    Ok(ExportPayloadBytesDto::new(file_name.to_owned(), "chemz", &bytes, started))
+}
+
 /// Opens a picked file as the current study: `.chemz` / `.chem` / `.cdx` directly, single
 /// structure files (`.mol`, `.sdf`, `.cdxml`, …) as a new study.
 pub fn open_study(engine: &mut EngineCore, path: &Path) -> Result<StudyStateDto, String> {

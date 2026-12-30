@@ -14,7 +14,8 @@ use tauri::ipc::{InvokeResponseBody, Response};
 
 use crate::RuntimeCapabilities;
 use crate::backend::{
-    ActionReceipt, AssignmentLinkDto, AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
+    ActionReceipt, AssignmentLinkDto, CompoundSpectrumSummaryDto, SelectCompoundSpectrumResultDto,
+ AutoPhaseDto, CompoundPropertiesDto, DevBmrbFixture,
     EditPreviewDto, EditReceipt, EngineCore, ManualPeakDto, MultipletDto, PreparedBrukerImport,
     SpectraFrameRequest, SpectraLoadedDto, Study1DTraceDto, StudySaveReceiptDto, StudyStateDto,
     UpdateRecipeRequest, prepare_bruker_import_confined,
@@ -1042,6 +1043,90 @@ pub fn spectra_pick_peaks_in_region(
     state: BondSmith<'_>,
 ) -> Result<Vec<ManualPeakDto>, String> {
     state.with_engine(|e| e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold))
+}
+
+#[tauri::command(async)]
+pub fn study_export_compound_bytes(
+    compound_id: Option<String>,
+    file_name: String,
+    include_raw_2d: Option<bool>,
+    state: BondSmith<'_>,
+) -> Result<ExportPayloadBytesDto, String> {
+    state.with_engine(|e| {
+        payload::compound_bytes(e, compound_id.as_deref(), &file_name, include_raw_2d.unwrap_or(true))
+    })
+}
+
+#[tauri::command]
+pub fn list_compound_spectra(
+    compound_id: Option<String>,
+    state: BondSmith<'_>,
+) -> Result<Vec<CompoundSpectrumSummaryDto>, String> {
+    state.with_engine(|e| e.list_compound_spectra(compound_id.as_deref()))
+}
+
+#[tauri::command]
+pub fn reorder_compounds(
+    order: Vec<String>,
+    state: BondSmith<'_>,
+) -> Result<StudyStateDto, String> {
+    state.with_engine(|e| e.reorder_compounds(&order))
+}
+
+#[tauri::command]
+pub fn spectra_move(
+    spectrum_id: String,
+    source_compound_id: String,
+    target_compound_id: String,
+    before_id: Option<String>,
+    state: BondSmith<'_>,
+) -> Result<Value, String> {
+    state.with_engine(|e| {
+        let moved_id = e.move_spectrum(
+            &spectrum_id,
+            &source_compound_id,
+            &target_compound_id,
+            before_id.as_deref(),
+        )?;
+        let study = serde_json::to_value(e.study_state("Moved spectrum")).map_err(|err| err.to_string())?;
+        Ok(serde_json::json!({ "spectrum_id": moved_id, "study": study }))
+    })
+}
+
+#[tauri::command]
+pub fn spectra_remove(
+    spectrum_id: String,
+    compound_id: String,
+    state: BondSmith<'_>,
+) -> Result<StudyStateDto, String> {
+    state.with_engine(|e| {
+        e.remove_spectrum(&spectrum_id, &compound_id)?;
+        Ok(e.study_state("Removed spectrum"))
+    })
+}
+
+#[tauri::command(async)]
+pub fn select_compound_spectrum(
+    spectrum_id: String,
+    state: BondSmith<'_>,
+) -> Result<SelectCompoundSpectrumResultDto, String> {
+    state.with_engine(|e| e.select_compound_spectrum(&spectrum_id))
+}
+
+#[tauri::command]
+pub fn nmr_add_manual_peak(
+    ppm: f64,
+    state: BondSmith<'_>,
+) -> Result<Vec<ManualPeakDto>, String> {
+    state.with_engine(|e| e.add_manual_peak(ppm))
+}
+
+#[tauri::command]
+pub fn nmr_delete_manual_peak(
+    peak_id: String,
+    state: BondSmith<'_>,
+) -> Result<Vec<ManualPeakDto>, String> {
+    state.with_engine(|e| e.delete_manual_peak(&peak_id))
 }
 
 #[tauri::command(async)]

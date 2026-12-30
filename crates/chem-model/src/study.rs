@@ -901,6 +901,9 @@ pub struct CompoundMetadata {
     /// Persisted per-spectrum view state keyed by `spectrum_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub spectrum_views: BTreeMap<String, SpectrumViewState>,
+    /// Display order of the attached spectra (`spectrum_id`s); empty in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spectrum_order: Vec<String>,
 }
 
 impl CompoundMetadata {
@@ -920,6 +923,7 @@ impl CompoundMetadata {
             characterization: None,
             salt_forms: Vec::new(),
             spectrum_views: BTreeMap::new(),
+            spectrum_order: Vec::new(),
         }
     }
 }

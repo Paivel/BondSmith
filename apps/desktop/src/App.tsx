@@ -15,9 +15,11 @@ import {
   type DrawToolId,
 } from "./canvas/DrawCanvas";
 import type {
+  RenderViewFigure,
   SpectraDeconvOverlay,
   SpectraImpurityMarker,
   SpectraState,
+  ViewFigureFormat,
   ZoomInsetBox,
 } from "./canvas/SpectraCanvas";
 import type {
@@ -71,6 +73,7 @@ import type {
   QnmrResultDto as InspectorQnmrResultDto,
   SpectraAcqMeta,
   TraceImpurityDto,
+  ViewFigureLabels,
 } from "./components/SpectraInspector";
 import type { SpectraOverlayItem } from "./components/SpectraStackBar";
 import { StatusBar } from "./components/StatusBar";
@@ -85,6 +88,7 @@ import {
   StudyTree,
   type CompoundSpectrumBadge,
   type SampleStructure,
+  type SpectrumMove,
 } from "./components/StudyTree";
 import type {
   SiCompoundEntry,
@@ -300,6 +304,7 @@ import {
   importBrukerPath,
   insertFromSmilesOrTemplate,
   isDesktopNativeRuntime,
+  isWasmRuntime,
   isDesktopOnlyRestricted,
   isProtonSpectrum,
   isTauriRuntime,
@@ -344,6 +349,8 @@ import {
   renameCompound,
   render2DFrameNmr2,
   renderTlcSvg,
+  moveSpectrum,
+  removeSpectrum,
   reorderCompounds,
   resolveNameOrCas,
   restoreAutosaveRecovery,
@@ -366,6 +373,7 @@ import {
   spectraCopyToCompound,
   spectraDeleteMultiplet,
   spectraDraftExperimental,
+  saveViewFigure,
   spectraExportFigure,
   spectraGetMultiplets,
   spectraGetStudy1DTraces,
@@ -378,6 +386,7 @@ import {
   structureToName,
   studyNewEmpty,
   studySaveCompound,
+  downloadCompound,
   studySaveCompoundDialog,
   updateProcessingParams,
   updateSpectraRecipe,
@@ -1843,6 +1852,11 @@ export const App: React.FC = () => {
   pendingLeaveRef.current = pendingLeave;
   const leaveBusyRef = useRef<boolean>(false);
   const leaveDialogRef = useRef<HTMLDivElement | null>(null);
+  const saveNameInputRef = useRef<HTMLInputElement | null>(null);
+  const [saveNamePrompt, setSaveNamePrompt] = useState<{
+    readonly stem: string;
+    readonly done: (name: string | null) => void;
+  } | null>(null);
   const prevFocusBeforeLeaveRef = useRef<HTMLElement | null>(null);
   const wasLeaveOpenRef = useRef<boolean>(false);
   const allowCloseRef = useRef<boolean>(false);
@@ -2290,7 +2304,9 @@ export const App: React.FC = () => {
       setSpectraByCompound((prev) => ({ ...prev, [cid]: badges }));
       const activeEntry = list.find((s) => s.active);
       if (activeEntry) {
-        setActiveSpectrumId((cur) => cur ?? activeEntry.id);
+        // Follow the engine for the open compound, so a newly loaded spectrum is highlighted.
+        const isOpenCompound = cid === (study?.active_id ?? propertiesRef.current.compound_id);
+        setActiveSpectrumId((cur) => (isOpenCompound ? activeEntry.id : (cur ?? activeEntry.id)));
       }
       const lcmsEntry = list.find((s) => s.dimension === "lcms" && s.source_path);
       if (lcmsEntry?.source_path) {
@@ -2903,6 +2919,11 @@ export const App: React.FC = () => {
     });
   }, [studyCall]);
 
+  /** `+ Tab` in Spectra-Only mode: a new group for spectra, without leaving for the Draw view. */
+  const handleNewSpectraTab = useCallback(() => {
+    void studyCall(newCompound, (s) => `${s.compounds.find((c) => c.active)?.label ?? "New tab"} · ready for spectra`);
+  }, [studyCall]);
+
   const handleSelectCompound = useCallback(
     (id: string) => {
       void studyCall(
@@ -3026,33 +3047,63 @@ export const App: React.FC = () => {
     [applyStudy, settleDrafts, toast],
   );
 
+  /** Asks for a file name where there is no native Save dialog; resolves to `null` on cancel. */
+  const askCompoundFileName = useCallback(
+    (stem: string) =>
+      new Promise<string | null>((resolve) => {
+        setSaveNamePrompt({
+          stem,
+          done: (name) => {
+            setSaveNamePrompt(null);
+            const clean = name?.replace(/\.chemz$/i, "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").trim();
+            resolve(clean ? `${clean}.chemz` : null);
+          },
+        });
+      }),
+    [],
+  );
+
   const handleSaveActiveCompound = useCallback(
     async (compoundId?: string): Promise<boolean> => {
       if (!(await settleDrafts())) return false;
       const targetId = compoundId ?? study?.active_id ?? propertiesRef.current.compound_id;
       const comp = study?.compounds.find((c) => c.id === targetId);
       const rawLabel = comp?.label || propertiesRef.current.label || "Compound";
-      const safeBase =
+      // Keep letters of any script; drop only what file systems reject.
+      const defaultStem =
         rawLabel
+          .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_")
           .trim()
-          .replace(/[^a-zA-Z0-9._-]+/g, "_")
-          .replace(/^_+|_+$/g, "") || "Compound";
-      const defaultName = `${safeBase}.chemz`;
+          .replace(/^[._]+|[._]+$/g, "") || "Compound";
       try {
-        const path = await studySaveCompoundDialog(defaultName);
+        const inBrowser = isWasmRuntime();
+        const path = inBrowser
+          ? await askCompoundFileName(defaultStem)
+          : await studySaveCompoundDialog(`${defaultStem}.chemz`);
         if (!path) {
           setStatusMessage("Save compound cancelled");
           return false;
         }
-        const receipt = await studySaveCompound(path, targetId ?? null, includeRaw2dRef.current);
-        toast("ok", receipt.message || `Saved ${rawLabel} to ${fileNameOf(path)}`);
+        // An unnamed "Compound N" takes the name its file was given; chosen names stay.
+        const stem = fileNameOf(path).replace(/\.chemz$/i, "").trim();
+        const isUnnamed = /^Compound \d+$/.test(rawLabel);
+        const renamed = isUnnamed && stem !== "" && stem.replace(/_/g, " ") !== rawLabel;
+        if (renamed && targetId) applyStudy(await renameCompound(targetId, stem));
+        const label = renamed ? stem : rawLabel;
+        if (inBrowser) {
+          await downloadCompound(path, targetId, includeRaw2dRef.current);
+          toast("ok", `Downloaded ${path}`);
+        } else {
+          const receipt = await studySaveCompound(path, targetId ?? null, includeRaw2dRef.current);
+          toast("ok", receipt.message || `Saved ${label} to ${fileNameOf(path)}`);
+        }
         return true;
       } catch (err) {
         toast("error", `Save compound failed: ${errorText(err)}`);
         return false;
       }
     },
-    [settleDrafts, study?.active_id, study?.compounds, toast],
+    [applyStudy, askCompoundFileName, settleDrafts, study?.active_id, study?.compounds, toast],
   );
 
   const handleNewEmptyStudy = useCallback(async () => {
@@ -4355,7 +4406,7 @@ export const App: React.FC = () => {
         setMultiplets(list);
         invalidateAutoAssign();
         setDirty(true);
-        toast("ok", `Calibrated ${label} = ${referenceH.toFixed(1)} H`);
+        toast("ok", `Calibrated ${label} = ${referenceH.toFixed(1)}`);
       } catch (err) {
         toast("error", errorText(err));
       }
@@ -4385,6 +4436,40 @@ export const App: React.FC = () => {
       }
     },
     [toast],
+  );
+
+  const renderFigureRef = useRef<RenderViewFigure | null>(null);
+  const handleExportViewFigure = useCallback(
+    async (format: ViewFigureFormat, labels: ViewFigureLabels) => {
+      const render = renderFigureRef.current;
+      if (!render) {
+        toast("error", "Open the 1D spectrum first: the figure copies what is on screen.");
+        return;
+      }
+      const s = spectraRef.current;
+      const spectrum = (s.loadedFolder ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? "";
+      const badge = spectraByCompound[study?.active_id ?? ""]?.find((b) => b.id === activeSpectrumId);
+      const name = badge?.folderName?.trim() || spectrum;
+      const mhz = s.spectrometerMhz > 0 ? `${s.spectrometerMhz.toFixed(0)} MHz` : "";
+      const conditions = [mhz, s.solventName].filter(Boolean).join(", ");
+      try {
+        const bytes = await render(format, {
+          title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
+          info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
+          peakLabels: labels.peakLabels,
+          integrals: labels.integrals,
+          axisLabel: labels.axisLabel,
+          insets: labels.insets,
+          transparent: labels.transparent,
+        });
+        const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
+        const receipt = await saveViewFigure(bytes, `${safe}.${format}`, format);
+        toast(receipt.ok ? "ok" : "info", receipt.message);
+      } catch (err) {
+        toast("error", `Figure export failed: ${errorText(err)}`);
+      }
+    },
+    [activeSpectrumId, spectraByCompound, study?.active_id, toast],
   );
 
   const handleCreateAssignLink = useCallback(
@@ -4471,14 +4556,18 @@ export const App: React.FC = () => {
   }, [toast]);
 
   const handleAddStudyTraceToOverlay = useCallback(
-    (traceId: string) => {
-      const tr = study1DTracesRef.current.find(
+    async (traceId: string) => {
+      const listed = study1DTracesRef.current.find(
         (t) => uniqueStudyTraceKey(t) === traceId || t.id === traceId,
       );
-      if (!tr) {
+      if (!listed) {
         toast("error", "Selected study 1D trace is no longer available");
         return;
       }
+      // The list holds decimated previews; an overlay needs every point to survive zooming in.
+      const key = uniqueStudyTraceKey(listed);
+      const full = await spectraGetStudy1DTraces(1 << 20, listed.spectrum_id ?? undefined).catch(() => []);
+      const tr = full.find((t) => uniqueStudyTraceKey(t) === key) ?? listed;
       if (tr.ppm_points.length === 0 || tr.intensities.length === 0) {
         toast("info", `${tr.folder_name || tr.label} has no 1D points to overlay`);
         return;
@@ -4497,6 +4586,8 @@ export const App: React.FC = () => {
           {
             id: uniqueId,
             label,
+            shortLabel: `${folderOrLabel} · ${tr.nucleus}`,
+            nucleus: tr.nucleus,
             color,
             visible: true,
             ppmPoints: tr.ppm_points,
@@ -4772,8 +4863,8 @@ export const App: React.FC = () => {
     overlayTraces.forEach((trace, idx) => {
       items.push({
         id: trace.id,
-        label: trace.label,
-        nucleus: spectra.nucleus || "1H",
+        label: trace.shortLabel ?? trace.label,
+        nucleus: trace.nucleus ?? "",
         color: trace.color,
         visible: trace.visible,
         offsetPct: (idx + 1) * stackSpacingPct,
@@ -6244,6 +6335,60 @@ export const App: React.FC = () => {
       }
     },
     [applyStudy, toast],
+  );
+
+  const handleMoveSpectrum = useCallback(
+    async (move: SpectrumMove) => {
+      try {
+        const moved = await moveSpectrum(move);
+        applyStudy(moved.study);
+        setDirty(true);
+        if (move.sourceCompoundId !== move.targetCompoundId) {
+          void refreshStudy1DTraces();
+          const label = moved.study.compounds.find((c) => c.id === move.targetCompoundId)?.label;
+          toast("ok", `Moved spectrum to ${label ?? move.targetCompoundId}`);
+          // The moved spectrum was on screen: keep showing it, now in its new compound.
+          if (move.spectrumId === activeSpectrumId) {
+            await handleSelectSpectrum(move.targetCompoundId, moved.spectrum_id);
+          }
+        }
+      } catch (err) {
+        toast("error", `Move spectrum failed: ${errorText(err)}`);
+      }
+    },
+    [activeSpectrumId, applyStudy, handleSelectSpectrum, refreshStudy1DTraces, toast],
+  );
+
+  const handleRemoveSpectrum = useCallback(
+    async (compoundId: string, spectrumId: string) => {
+      try {
+        const list = spectraByCompound[compoundId] ?? [];
+        const at = list.findIndex((s) => s.id === spectrumId);
+        const wasShown = spectrumId === activeSpectrumId;
+        const next = await removeSpectrum(compoundId, spectrumId);
+        applyStudy(next, wasShown);
+        setDirty(true);
+        setOverlayTraces((prev) => prev.filter((t) => t.id !== `${compoundId}::${spectrumId}`));
+        void refreshStudy1DTraces();
+        if (wasShown) {
+          const neighbour = list[at + 1] ?? list[at - 1];
+          if (neighbour) {
+            await handleSelectSpectrum(compoundId, neighbour.id);
+          } else {
+            setActiveSpectrumId(undefined);
+            setIs2DView(false);
+            setSpectrum2D(null);
+            setNmr2Frame(null);
+            setCrossPeaks2D([]);
+          }
+        }
+        const name = [list[at]?.folderName, list[at]?.label ?? list[at]?.kind].filter(Boolean).join(" · ");
+        toast("ok", `Removed ${name || "spectrum"} · ⌘Z to undo`);
+      } catch (err) {
+        toast("error", `Remove spectrum failed: ${errorText(err)}`);
+      }
+    },
+    [activeSpectrumId, applyStudy, handleSelectSpectrum, refreshStudy1DTraces, spectraByCompound, toast],
   );
 
   const handleGenerateEnsemble = useCallback(
@@ -8931,7 +9076,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 integrateActive: false,
                 manualRefActive: false,
               }));
-              setStatusMessage("Manual peak mode: click to add · drag horizontally for threshold pick · Shift+click deletes · Esc exits");
+              setStatusMessage("Manual peak mode: click to add, click again to remove · drag to pick above the line and clear below it · Shift+click deletes · Esc exits");
             } else {
               setStatusMessage("Manual peak mode: OFF");
             }
@@ -10284,6 +10429,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                   if (isCompactMobile) setMobileToolsOpen(false);
                 }}
                 onReorder={(orderedIds) => void handleReorderCompounds(orderedIds)}
+                onMoveSpectrum={(move) => void handleMoveSpectrum(move)}
+              onRemoveSpectrum={(cid, sid) => void handleRemoveSpectrum(cid, sid)}
               />
             </div>
           </div>
@@ -10302,17 +10449,19 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         )}
 
         {activeMode === "spectra" && spectraOnlyMode && (
-          <Suspense fallback={null}>
+          <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
             <SpectraNavigator
               compounds={study?.compounds ?? []}
               spectraByCompound={spectraByCompound}
               activeSpectrumId={activeSpectrumId}
               collapsed={spectraNavCollapsed}
               onToggleCollapsed={() => setSpectraNavCollapsed((v) => !v)}
-              onNewCompound={handleNewCompound}
+              onNewCompound={handleNewSpectraTab}
               onSelectCompound={handleSelectCompound}
               onSelectSpectrum={(cid, sid) => void handleSelectSpectrum(cid, sid)}
               onSaveCompound={(cid) => void handleSaveActiveCompound(cid)}
+              onMoveSpectrum={(move) => void handleMoveSpectrum(move)}
+              onRemoveSpectrum={(cid, sid) => void handleRemoveSpectrum(cid, sid)}
               onOpenNmrFolder={handlePickBrukerFolder}
               onOpenNmrFiles={() => void handleOpenUnifiedNmrFiles()}
             />
@@ -10570,7 +10719,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               </div>
 
               <div className="spectra-canvas-slot">
-              <Suspense fallback={null}>
+              <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
               {is2DView ? (
                 <Spectra2DCanvas
                   datasetId={spectrum2D?.id ?? "spec2d_preview"}
@@ -10622,6 +10771,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 />
               ) : (
                 <SpectraCanvas
+                  renderFigureRef={renderFigureRef}
                   state={spectra}
                   multiplets={multiplets}
                   printPreviewLock={printPreviewLock}
@@ -10670,7 +10820,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                         integrateActive: false,
                         manualRefActive: false,
                       }));
-                      setStatusMessage("Manual peak mode: click to add · drag horizontally for threshold pick · Shift+click deletes · Esc exits");
+                      setStatusMessage("Manual peak mode: click to add, click again to remove · drag to pick above the line and clear below it · Shift+click deletes · Esc exits");
                     }
                   }}
                   manualPeaks={manualPeaks}
@@ -11209,7 +11359,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 </button>
               </div>
             )}
-            <Suspense fallback={null}>
+            <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
             <SpectraInspector
               state={spectra}
               multiplets={multiplets}
@@ -11222,8 +11372,10 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onDeleteMultiplet={handleDeleteMultipletClick}
               onCalibrateIntegral={handleCalibrateIntegralClick}
               onFocusMultipletRegion={handleFocusMultipletRegion}
+              onIntegrateMultiplet={(id) => handleUpdateIntegralBias(id, 0, 0)}
               onCopyExperimental={handleCopyExperimentalClick}
               onExportFigure={handleExportSpectraFigureClick}
+              onExportViewFigure={(format, labels) => void handleExportViewFigure(format, labels)}
               onExport2DFigure={(fmt) => void handleExport2DFigure(fmt)}
               onLoadBrukerFolder={handleLoadBrukerFolder}
               onPickBrukerFolder={handlePickBrukerFolder}
@@ -11781,6 +11933,50 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
             onConfirm={(ids) => void handleOpenDetectedNmrSelection(nmrPickerState.sourcePath, ids)}
           />
         </Suspense>
+      )}
+
+      {saveNamePrompt && (
+        <div className="palette-backdrop leave-confirm-backdrop" onClick={() => saveNamePrompt.done(null)}>
+          <div
+            className="close-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Save Compound"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") saveNamePrompt.done(null);
+              if (e.key === "Enter" && e.target instanceof HTMLInputElement) saveNamePrompt.done(e.target.value);
+            }}
+          >
+            <header className="update-head">
+              <strong>Save Compound</strong>
+            </header>
+            <label className="save-compound-name">
+              File name
+              <input
+                ref={saveNameInputRef}
+                defaultValue={saveNamePrompt.stem}
+                autoFocus
+                autoComplete="off"
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              .chemz
+            </label>
+            <div className="close-confirm-actions">
+              <button type="button" className="secondary-btn" onClick={() => saveNamePrompt.done(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => saveNamePrompt.done(saveNameInputRef.current?.value ?? "")}
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {pendingLeave && (

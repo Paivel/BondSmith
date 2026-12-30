@@ -828,13 +828,18 @@ pub fn spectra_classify_multiplet_from_peaks(
 #[tauri::command]
 pub fn spectra_get_study_1d_traces(
     max_points: Option<usize>,
+    spectrum_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<Study1DTraceDto>, String> {
     let engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    Ok(engine.get_study_1d_traces(max_points.unwrap_or(2048)))
+    let mut traces = engine.get_study_1d_traces(max_points.unwrap_or(2048));
+    if let Some(id) = spectrum_id {
+        traces.retain(|t| t.spectrum_id == id);
+    }
+    Ok(traces)
 }
 
 #[tauri::command]
@@ -848,6 +853,58 @@ pub fn spectra_copy_to_compound(
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
     engine.copy_spectrum_to_compound(&spectrum_id, &target_compound_id)
+}
+
+/// Writes a figure drawn by the interface to the path chosen in the save dialog.
+#[tauri::command(async)]
+pub fn spectra_save_view_figure(path: String, bytes_base64: String) -> Result<(), String> {
+    let target = std::path::Path::new(path.trim());
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "svg" | "pdf" | "png") {
+        return Err(format!("unsupported figure format `{ext}`"));
+    }
+    let bytes = crate::v05_dto::decode_base64(&bytes_base64)?;
+    std::fs::write(target, bytes).map_err(|e| format!("could not write {}: {e}", target.display()))
+}
+
+/// Moves a spectrum within its compound or to another one (see `EngineCore::move_spectrum`).
+#[tauri::command]
+pub fn spectra_move(
+    spectrum_id: String,
+    source_compound_id: String,
+    target_compound_id: String,
+    before_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<serde_json::Value, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    let moved_id = engine.move_spectrum(
+        &spectrum_id,
+        &source_compound_id,
+        &target_compound_id,
+        before_id.as_deref(),
+    )?;
+    let study = serde_json::to_value(engine.study_state("Moved spectrum")).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "spectrum_id": moved_id, "study": study }))
+}
+
+/// Removes a spectrum from any compound (see `EngineCore::remove_spectrum`).
+#[tauri::command]
+pub fn spectra_remove(
+    spectrum_id: String,
+    compound_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.remove_spectrum(&spectrum_id, &compound_id)?;
+        Ok(e.study_state("Removed spectrum"))
+    })
 }
 
 #[tauri::command]

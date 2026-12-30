@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-add-manual-peak"
+description = "Enables the nmr_add_manual_peak command without any pre-configured scope."
+commands.allow = ["nmr_add_manual_peak"]
+
+[[permission]]
+identifier = "deny-nmr-add-manual-peak"
+description = "Denies the nmr_add_manual_peak command without any pre-configured scope."
+commands.deny = ["nmr_add_manual_peak"]

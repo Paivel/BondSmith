@@ -1989,55 +1989,6 @@ button:disabled {
 }
 
 /* Right-edge vertical baseline anchor slider (fixed baseline mode) */
-.spectra-baseline-rail {
-  position: absolute;
-  top: 50%;
-  right: 8px;
-  transform: translateY(-50%);
-  z-index: 6;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 7px 5px;
-  border-radius: 10px;
-  background: var(--bg-glass);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 6px 18px rgba(var(--shadow-rgb), 0.14);
-}
-
-.spectra-baseline-rail-val {
-  border: none;
-  background: transparent;
-  color: var(--ink-primary);
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  padding: 1px 2px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.spectra-baseline-rail-val:hover {
-  background: var(--bg-hover);
-}
-
-.spectra-baseline-rail-slider {
-  writing-mode: vertical-lr;
-  direction: rtl;
-  width: 18px;
-  height: 124px;
-  margin: 0;
-  accent-color: var(--accent);
-  cursor: ns-resize;
-}
-
-.spectra-baseline-rail-tag {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  color: var(--ink-muted);
-}
-
 /* Display settings floating popover anchored above bottom pill bar */
 .spectra-display-popover {
   position: absolute;
@@ -4011,15 +3962,15 @@ select {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 170px;
+  max-height: 320px;
   overflow-y: auto;
 }
 
+/* Two lines: shift, multiplicity, J and integral on top, actions below. */
 .multiplet-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  flex-direction: column;
+  gap: 3px;
   padding: 4px 6px;
   border-radius: 6px;
   background: var(--bg-elevated);
@@ -4027,14 +3978,39 @@ select {
   font-size: 10.5px;
 }
 
+.figure-label-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px 8px;
+}
+
+.multiplet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 .multiplet-main {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 5px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.multiplet-main input[type="checkbox"] {
+  align-self: flex-start;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.multiplet-values {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .multiplet-id {
@@ -4043,10 +4019,11 @@ select {
 }
 
 .multiplet-controls {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  flex-shrink: 0;
+  padding-left: 18px;
 }
 
 .multiplet-cal-inline {
@@ -9726,7 +9703,7 @@ html.osi-mobile-host .ai-drawer-foot {
 }
 
 .st-spectrum-chip {
-  height: 18px;
+  height: auto;
   padding: 0 5px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
@@ -9740,6 +9717,7 @@ html.osi-mobile-host .ai-drawer-foot {
   align-items: center;
   cursor: pointer;
   transition: background 90ms ease, border-color 90ms ease, color 90ms ease;
+  flex-shrink: 0;
 }
 
 .st-spectrum-chip.is-1d {
@@ -11234,7 +11212,6 @@ html.osi-mobile-host .ai-drawer-foot {
 @media print {
   .recovery-banner,
   .autosave-recovery-banner,
-  .spectra-baseline-rail,
   .spectra-display-popover,
   .spectra-2d-dock,
   .spectra-2d-exp-tabs,
@@ -11489,6 +11466,61 @@ html.osi-mobile-host .ai-drawer-foot {
   padding: 5px;
 }
 
+.spectrum-row {
+  position: relative;
+  min-width: 0;
+}
+
+.spectrum-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.spectrum-row:hover .spectrum-remove,
+.spectrum-remove:focus-visible {
+  opacity: 1;
+}
+
+.spectrum-remove:hover {
+  color: var(--danger);
+}
+
+@media (hover: none) {
+  .spectrum-remove {
+    opacity: 1;
+  }
+}
+
+.save-compound-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.save-compound-name input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+}
+
 .spectra-nav-page {
   width: 100%;
   border: 1px solid transparent;
@@ -11511,6 +11543,22 @@ html.osi-mobile-host .ai-drawer-foot {
 .spectra-nav-page.is-active {
   background: var(--bg-active);
   border-color: rgba(var(--accent-rgb), 0.45);
+}
+
+.spectra-nav-page.is-dragging {
+  opacity: 0.4;
+}
+
+.spectra-nav-page.is-drop-before {
+  box-shadow: 0 -2px 0 0 var(--accent);
+}
+
+.spectra-nav-page.is-drop-after {
+  box-shadow: 0 2px 0 0 var(--accent);
+}
+
+.spectra-nav-group.is-drop-target {
+  outline: 1px dashed var(--accent);
 }
 
 .spectra-nav-page-top {

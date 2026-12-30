@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-export-compound-bytes"
+description = "Enables the study_export_compound_bytes command without any pre-configured scope."
+commands.allow = ["study_export_compound_bytes"]
+
+[[permission]]
+identifier = "deny-study-export-compound-bytes"
+description = "Denies the study_export_compound_bytes command without any pre-configured scope."
+commands.deny = ["study_export_compound_bytes"]

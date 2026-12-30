@@ -69,6 +69,14 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-get-study-1d-traces`
 - `allow-spectra-copy-to-compound`
 - `allow-spectra-pick-peaks-in-region`
+- `allow-study-export-compound-bytes`
+- `allow-list-compound-spectra`
+- `allow-reorder-compounds`
+- `allow-spectra-move`
+- `allow-spectra-remove`
+- `allow-select-compound-spectrum`
+- `allow-nmr-add-manual-peak`
+- `allow-nmr-delete-manual-peak`
 - `allow-spectra-set-linear-prediction`
 - `allow-spectra-scan-nmr-path`
 - `allow-spectra-open-detected-nmr`
@@ -1836,6 +1844,32 @@ Denies the get_runtime_status command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-list-compound-spectra`
+
+</td>
+<td>
+
+Enables the list_compound_spectra command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-list-compound-spectra`
+
+</td>
+<td>
+
+Denies the list_compound_spectra command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-list-dev-bmrb-fixtures`
 
 </td>
@@ -2148,6 +2182,32 @@ Denies the ms_match_hrms_envelope command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-nmr-add-manual-peak`
+
+</td>
+<td>
+
+Enables the nmr_add_manual_peak command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-add-manual-peak`
+
+</td>
+<td>
+
+Denies the nmr_add_manual_peak command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-nmr-auto-assign`
 
 </td>
@@ -2271,6 +2331,32 @@ Enables the nmr_deconvolve_region command without any pre-configured scope.
 <td>
 
 Denies the nmr_deconvolve_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-nmr-delete-manual-peak`
+
+</td>
+<td>
+
+Enables the nmr_delete_manual_peak command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-nmr-delete-manual-peak`
+
+</td>
+<td>
+
+Denies the nmr_delete_manual_peak command without any pre-configured scope.
 
 </td>
 </tr>
@@ -2564,6 +2650,32 @@ Denies the open_bruker_1d command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-reorder-compounds`
+
+</td>
+<td>
+
+Enables the reorder_compounds command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-reorder-compounds`
+
+</td>
+<td>
+
+Denies the reorder_compounds command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-scheme-align`
 
 </td>
@@ -2713,6 +2825,32 @@ Enables the scheme_ungroup command without any pre-configured scope.
 <td>
 
 Denies the scheme_ungroup command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-select-compound-spectrum`
+
+</td>
+<td>
+
+Enables the select_compound_spectrum command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-select-compound-spectrum`
+
+</td>
+<td>
+
+Denies the select_compound_spectrum command without any pre-configured scope.
 
 </td>
 </tr>
@@ -3058,6 +3196,32 @@ Denies the spectra_load_overlay_path command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-spectra-move`
+
+</td>
+<td>
+
+Enables the spectra_move command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-move`
+
+</td>
+<td>
+
+Denies the spectra_move command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-spectra-open-detected-nmr`
 
 </td>
@@ -3103,6 +3267,32 @@ Enables the spectra_pick_peaks_in_region command without any pre-configured scop
 <td>
 
 Denies the spectra_pick_peaks_in_region command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-spectra-remove`
+
+</td>
+<td>
+
+Enables the spectra_remove command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-remove`
+
+</td>
+<td>
+
+Denies the spectra_remove command without any pre-configured scope.
 
 </td>
 </tr>
@@ -3259,6 +3449,32 @@ Enables the study_export_bytes command without any pre-configured scope.
 <td>
 
 Denies the study_export_bytes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-export-compound-bytes`
+
+</td>
+<td>
+
+Enables the study_export_compound_bytes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-export-compound-bytes`
+
+</td>
+<td>
+
+Denies the study_export_compound_bytes command without any pre-configured scope.
 
 </td>
 </tr>

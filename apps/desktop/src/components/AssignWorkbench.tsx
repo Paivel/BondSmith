@@ -1135,7 +1135,7 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
                 <th>δ (ppm)</th>
                 <th>Mult.</th>
                 <th>J (Hz)</th>
-                <th>Integral H</th>
+                <th>Integral</th>
                 <th>Assigned Atom</th>
                 <th>Provenance</th>
                 <th aria-label="Actions" />
@@ -1179,7 +1179,7 @@ export const AssignWorkbench: React.FC<AssignWorkbenchProps> = ({
                         {m && m.j_hz.length > 0 ? m.j_hz.map((j) => j.toFixed(1)).join(", ") : "—"}
                       </td>
                       <td className="mono">
-                        {isProton && normH != null ? `${normH.toFixed(1)}H` : "—"}
+                        {normH != null ? normH.toFixed(1) : "—"}
                       </td>
                       <td className="mono">
                         <span className="bs-aa-atom-cell">

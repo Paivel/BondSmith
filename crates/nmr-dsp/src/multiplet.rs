@@ -3052,6 +3052,49 @@ fn format_c13_multiplicity_note(raw: &str) -> Option<String> {
     (!cleaned.is_empty() && cleaned != "s").then_some(cleaned)
 }
 
+/// One signal exactly as it appears in the experimental text, e.g. `7.48 (d, J = 8.3 Hz, 6H)` or
+/// `7.50–7.19 (m, 5H)`. The multiplet list shows the same string, so the two always agree.
+#[must_use]
+pub fn format_signal(m: &Multiplet1D, nucleus: &str) -> String {
+    let nucleus = nucleus.trim().trim_matches(['<', '>']);
+    let mut finite_js: Vec<f64> = m
+        .j_hz
+        .iter()
+        .copied()
+        .filter(|j| j.is_finite() && *j > 0.0)
+        .collect();
+    finite_js.sort_by(|a, b| b.total_cmp(a));
+    let js: Vec<String> = finite_js.into_iter().map(|j| format!("{j:.1}")).collect();
+
+    if is_c13_nucleus(Some(nucleus)) {
+        return match format_c13_multiplicity_note(&m.multiplicity) {
+            Some(note) if !js.is_empty() && !note.contains("inv") => {
+                format!("{:.1} ({note}, J = {} Hz)", m.ppm_center, js.join(", "))
+            }
+            Some(note) => format!("{:.1} ({note})", m.ppm_center),
+            None => format!("{:.1}", m.ppm_center),
+        };
+    }
+
+    let mut parts: Vec<String> = vec![m.multiplicity.clone()];
+    if !js.is_empty() {
+        parts.push(format!("J = {} Hz", js.join(", ")));
+    }
+    if let Some(n) = m.normalized_h.filter(|n| n.is_finite() && *n > 0.0) {
+        // Integrals count nuclei of the observed kind: `3H` in 1H, `3F` in 19F.
+        let element = nucleus.trim_matches(|c: char| c.is_ascii_digit());
+        let unit = if element.is_empty() { "H" } else { element };
+        parts.push(format!("{:.0}{unit}", n.round().max(1.0)));
+    }
+    if m.multiplicity == "m" && m.ppm_high.is_finite() && m.ppm_low.is_finite() {
+        let hi = m.ppm_high.max(m.ppm_low);
+        let lo = m.ppm_high.min(m.ppm_low);
+        format!("{hi:.2}–{lo:.2} ({})", parts.join(", "))
+    } else {
+        format!("{:.2} ({})", m.ppm_center, parts.join(", "))
+    }
+}
+
 /// Format a journal-ready 1D NMR experimental text line (`ACS`, `Nature`, or `RSC` style).
 ///
 /// * `1H` example (`Acs`):
@@ -3138,65 +3181,7 @@ pub fn format_experimental_1d(input: &ExperimentalFormatInput) -> String {
         }
     };
 
-    let items: Vec<String> = if is_c13 {
-        sorted
-            .iter()
-            .map(|m| {
-                if let Some(note) = format_c13_multiplicity_note(&m.multiplicity) {
-                    let mut finite_js: Vec<f64> = m
-                        .j_hz
-                        .iter()
-                        .copied()
-                        .filter(|j| j.is_finite() && *j > 0.0)
-                        .collect();
-                    finite_js.sort_by(|a, b| b.total_cmp(a));
-                    if !finite_js.is_empty() && !note.contains("inv") {
-                        let js_str: Vec<String> =
-                            finite_js.into_iter().map(|j| format!("{j:.1}")).collect();
-                        format!("{:.1} ({note}, J = {} Hz)", m.ppm_center, js_str.join(", "))
-                    } else {
-                        format!("{:.1} ({note})", m.ppm_center)
-                    }
-                } else {
-                    format!("{:.1}", m.ppm_center)
-                }
-            })
-            .collect()
-    } else {
-        sorted
-            .iter()
-            .map(|m| {
-                let mut parts: Vec<String> = vec![m.multiplicity.clone()];
-                let mut finite_js: Vec<f64> = m
-                    .j_hz
-                    .iter()
-                    .copied()
-                    .filter(|j| j.is_finite() && *j > 0.0)
-                    .collect();
-                finite_js.sort_by(|a, b| b.total_cmp(a));
-                let formatted_js: Vec<String> =
-                    finite_js.into_iter().map(|j| format!("{j:.1}")).collect();
-                if !formatted_js.is_empty() {
-                    parts.push(format!("J = {} Hz", formatted_js.join(", ")));
-                }
-                if let Some(h) = m.normalized_h
-                    && h.is_finite()
-                    && h > 0.0
-                {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let h_int = h.round().max(1.0) as usize;
-                    parts.push(format!("{h_int}H"));
-                }
-                if m.multiplicity == "m" && m.ppm_high.is_finite() && m.ppm_low.is_finite() {
-                    let hi = m.ppm_high.max(m.ppm_low);
-                    let lo = m.ppm_high.min(m.ppm_low);
-                    format!("{hi:.2}–{lo:.2} ({})", parts.join(", "))
-                } else {
-                    format!("{:.2} ({})", m.ppm_center, parts.join(", "))
-                }
-            })
-            .collect()
-    };
+    let items: Vec<String> = sorted.iter().map(|m| format_signal(m, nuc_raw)).collect();
 
     format!("{header} {}.", items.join(", "))
 }

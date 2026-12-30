@@ -1,3 +1,4 @@
+import { VectorRecorder, toPdf, toSvg } from "./vectorFigure";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   fetchSpectraFrameBinary,
@@ -22,11 +23,14 @@ import { attachSpectraTrackpadNormalizer } from "./trackpad";
 
 export type ActiveSpectraHud = "none" | "phase" | "baseline";
 
-export type SpectraStackMode = "single" | "overlay" | "stacked";
+export type SpectraStackMode = "single" | "overlay" | "stacked" | "split";
 
 export interface SpectraOverlayTrace {
   readonly id: string;
   readonly label: string;
+  /** Label for tight places: folder and nucleus only. */
+  readonly shortLabel?: string;
+  readonly nucleus?: string;
   readonly color: string;
   readonly visible: boolean;
   readonly ppmPoints: readonly number[];
@@ -37,6 +41,25 @@ export interface SpectraOverlayTrace {
 }
 
 export type OverlayTrace = SpectraOverlayTrace;
+
+/** One pane of the split view above the active spectrum. */
+interface SplitPane {
+  readonly id: string;
+  readonly top: number;
+  readonly bottom: number;
+  /** Same nucleus as the active spectrum: the pane follows its ppm window. */
+  readonly linked: boolean;
+  readonly ppmLeft: number;
+  readonly ppmRight: number;
+  readonly fullLeft: number;
+  readonly fullRight: number;
+}
+
+function nucleusKey(nucleus?: string | null): string {
+  const plain = (nucleus ?? "").normalize("NFKD").toUpperCase();
+  if (plain.includes("DEPT")) return "13C";
+  return /\d+[A-Z]+/.exec(plain)?.[0] ?? plain.trim();
+}
 
 export interface SpectraAcqMeta {
   readonly folderName?: string | null;
@@ -63,6 +86,8 @@ export interface SpectraDisplayPrefs {
   readonly traceColor: string;
   readonly traceLineWidth: number;
   readonly baselineMode: SpectraBaselineDisplayMode;
+  /** `fixed` keeps peak heights while panning; `auto` refits them to the visible window. */
+  readonly panIntensityMode: "fixed" | "auto";
   readonly baselineOffsetPct: number;
   readonly deptBaselineOffsetPct: number;
   readonly peakLabelMode: SpectraPeakLabelMode;
@@ -87,8 +112,9 @@ const DEFAULT_SPECTRA_DISPLAY_PREFS: SpectraDisplayPrefs = {
   showIntegralBands: true,
   showIntegralCurves: true,
   traceColor: "",
-  traceLineWidth: 1.25,
+  traceLineWidth: 0.75,
   baselineMode: "auto",
+  panIntensityMode: "fixed",
   baselineOffsetPct: 12,
   deptBaselineOffsetPct: 50,
   peakLabelMode: "center",
@@ -215,8 +241,9 @@ function readSpectraDisplayPrefs(): SpectraDisplayPrefs {
           ? parsed.showIntegralCurves
           : DEFAULT_SPECTRA_DISPLAY_PREFS.showIntegralCurves,
       traceColor: typeof parsed.traceColor === "string" ? parsed.traceColor : "",
-      traceLineWidth: Number.isFinite(lw) ? Math.max(0.75, Math.min(3.0, lw)) : 1.25,
+      traceLineWidth: Number.isFinite(lw) ? Math.max(0.5, Math.min(3.0, lw)) : 0.75,
       baselineMode: parsed.baselineMode === "fixed" ? "fixed" : "auto",
+      panIntensityMode: parsed.panIntensityMode === "auto" ? "auto" : "fixed",
       baselineOffsetPct: Number.isFinite(offset) ? Math.max(0, Math.min(90, offset)) : 12,
       deptBaselineOffsetPct: Number.isFinite(deptOffset) ? Math.max(0, Math.min(90, deptOffset)) : 50,
       peakLabelMode: parsed.peakLabelMode === "all_peaks" ? "all_peaks" : "center",
@@ -471,7 +498,7 @@ export interface SpectraCanvasProps {
   readonly onSelectMultiplet?: (multipletId: string) => void;
   readonly onHoverMultiplet?: (multipletId: string | null) => void;
   /** Multi-spectrum display mode (`"single"` default). */
-  readonly stackMode?: "single" | "overlay" | "stacked";
+  readonly stackMode?: SpectraStackMode;
   /** Visibility toggle for the primary spectrum in `"overlay"` / `"stacked"` modes (default `true`). */
   readonly primaryVisible?: boolean;
   /** Inter-trace vertical lane spacing percentage (0–100, default `35`) in `"stacked"` mode. */
@@ -520,6 +547,8 @@ export interface SpectraCanvasProps {
   readonly impurityMarkers?: readonly SpectraImpurityMarker[];
   /** Optional callback when an integral region's left/right bounds are dragged on canvas. */
   readonly onUpdateIntegralBounds?: (multipletId: string, ppmHigh: number, ppmLow: number) => void;
+  /** Filled in by the canvas so the figure export can redraw the current view. */
+  readonly renderFigureRef?: React.MutableRefObject<RenderViewFigure | null>;
   /** Optional callback when an integral region's bias/slope tilt is adjusted on canvas. */
   readonly onUpdateIntegralBias?: (multipletId: string, bias: number, slope: number) => void;
   /** Optional controlled per-multiplet integral bias/slope map. */
@@ -1127,7 +1156,26 @@ function resolveTraceOffsetPx(offsetY: number | undefined, refHeight: number): n
   return Math.abs(offsetY) <= 2 ? offsetY * refHeight : offsetY;
 }
 
+export type ViewFigureFormat = "svg" | "pdf" | "png";
+
+/** What goes into a figure of the current view besides the trace itself. */
+export interface ViewFigureOptions {
+  /** Compound and spectrum name, top left; empty to leave out. */
+  readonly title: string;
+  /** For example `1H NMR (400 MHz, CDCl3)`, top right; empty to leave out. */
+  readonly info: string;
+  readonly peakLabels: boolean;
+  readonly integrals: boolean;
+  readonly axisLabel: boolean;
+  readonly insets: boolean;
+  readonly transparent: boolean;
+}
+
+/** Draws the spectrum exactly as it is on screen (range, height, colors, labels) into a file. */
+export type RenderViewFigure = (format: ViewFigureFormat, opts: ViewFigureOptions) => Promise<Uint8Array>;
+
 export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
+  renderFigureRef,
   state,
   multiplets,
   printPreviewLock,
@@ -1213,6 +1261,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const integralRegionsRef = useRef<IntegralRegionHit[]>([]);
   const zoomInsetHitsRef = useRef<ZoomInsetHit[]>([]);
   const localInsetsRef = useRef<ZoomInsetBox[]>([]);
+  /** Armed by the Inset button: the next drag over the spectrum adds a zoom inset. */
+  const [insetArmed, setInsetArmed] = useState(false);
+  const insetArmedRef = useRef(false);
+  insetArmedRef.current = insetArmed;
   const localIntegralBoundsRef = useRef<Map<string, { ppmHigh: number; ppmLow: number }>>(new Map());
   const localIntegralBiasesRef = useRef<Map<string, IntegralBiasParams>>(new Map());
   const hoveredIntegralHandleRef = useRef<{ id: string; part: "left" | "right" | "bias" } | null>(null);
@@ -1289,6 +1341,19 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   assignedMultipletsRef.current = assignedMultipletIds;
   const stackModeRef = useRef<SpectraStackMode>(stackMode);
   stackModeRef.current = stackMode;
+  const splitPanesRef = useRef<readonly SplitPane[]>([]);
+  /** Top of the active spectrum's plot; lower than the toolbar edge when panes sit above it. */
+  const primaryTopRef = useRef<number | null>(null);
+  const paneWindowsRef = useRef<Map<string, { readonly left: number; readonly right: number }>>(new Map());
+  const paneYScaleRef = useRef<Map<string, number>>(new Map());
+  const hoverPaneIdRef = useRef<string | null>(null);
+  const paneDragRef = useRef<{
+    readonly pointerId: number;
+    readonly pane: SplitPane;
+    readonly startX: number;
+    curX: number;
+    readonly zoom: boolean;
+  } | null>(null);
   const primaryVisibleRef = useRef<boolean>(primaryVisible);
   primaryVisibleRef.current = primaryVisible;
   const stackSpacingPctRef = useRef<number>(stackSpacingPct);
@@ -1407,6 +1472,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const draggingPhaseRef = useRef<boolean>(false);
   const draggingLambdaRef = useRef<boolean>(false);
   const inFlightRef = useRef<boolean>(false);
+  /** Vertical scale kept while the window is panned at constant width. */
+  const panScaleRef = useRef<{
+    readonly dataKey: string;
+    readonly span: number;
+    readonly ppmLeft: number;
+    readonly panned: boolean;
+    readonly yMin: number;
+    readonly yMax: number;
+  } | null>(null);
   const queuedRequestRef = useRef<boolean>(false);
 
   const [lastIpcMs, setLastIpcMs] = useState<number>(0);
@@ -1485,7 +1559,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       try {
         const container = containerRef.current;
         const cssW = Math.max(320, Math.floor(container?.clientWidth ?? 900));
-        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        // Two bins per CSS pixel even on 1x displays, so narrow peaks keep their shape.
+        const dpr = 2;
         const numBins = Math.max(
           512,
           Math.min(2800, Math.round((cssW - PAD_LEFT - PAD_RIGHT) * dpr)),
@@ -1505,7 +1580,26 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         };
         const { envelope, ipcMs } = await fetchSpectraFrameBinary(req);
         if (disposed) return;
-        envelopeRef.current = envelope;
+        // The engine reports the extrema of the visible window. Refit the height to them after a
+        // zoom, but keep it while panning: moving along the axis must not change intensities.
+        const span = req.ppm_left - req.ppm_right;
+        const dataKey = [s.loadedFolder, s.nucleus, s.recipeVersion, s.fullPpmLeft, s.fullPpmRight].join("|");
+        const lock = panScaleRef.current;
+        const sameWindow =
+          lock !== null && lock.dataKey === dataKey && Math.abs(lock.span - span) <= 0.002 * lock.span;
+        const panned =
+          displayPrefsRef.current.panIntensityMode === "fixed" && sameWindow && (lock.panned || Math.abs(lock.ppmLeft - req.ppm_left) > 1e-6);
+        const yMin = panned ? lock.yMin : envelope.yMin;
+        const yMax = panned ? lock.yMax : envelope.yMax;
+        panScaleRef.current = {
+          dataKey,
+          span: panned ? lock.span : span,
+          ppmLeft: req.ppm_left,
+          panned,
+          yMin,
+          yMax,
+        };
+        envelopeRef.current = panned ? { ...envelope, yMin, yMax } : envelope;
         layer0DirtyRef.current = true;
         setLastIpcMs(ipcMs);
         setLastPayloadBytes(envelope.byteLength);
@@ -1715,6 +1809,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     let bucketMin = new Float32Array(0);
     let bucketMax = new Float32Array(0);
     let bucketHas = new Uint8Array(0);
+    /** Overlay columns per CSS pixel. */
+    let overlayRes = 1;
 
     const drawOverlayTrace = (
       ctx: CanvasRenderingContext2D,
@@ -1761,12 +1857,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       ctx.save();
       ctx.strokeStyle = resolveOverlayColor(trace.color || fallbackColor, darkMode);
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = lineWidth;
-      ctx.lineJoin = "bevel";
+      // Same as the active trace: never stroke below one device pixel, or the line shows dots.
+      const minWidth = 1.05 / Math.max(0.1, Math.abs(ctx.getTransform().a) || 1);
+      ctx.globalAlpha = lineWidth < minWidth ? alpha * (lineWidth / minWidth) : alpha;
+      ctx.lineWidth = Math.max(minWidth, lineWidth);
+      ctx.lineJoin = "round";
       ctx.beginPath();
 
-      const nCols = Math.max(1, Math.ceil(plotW));
+      const nCols = Math.max(1, Math.ceil(plotW * overlayRes));
+      const colW = plotW / nCols;
       if (order !== "none" && visibleCount > nCols * 2.5) {
         if (bucketMin.length < nCols) {
           bucketMin = new Float32Array(nCols);
@@ -1793,19 +1892,20 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
 
         let started = false;
+        let prevY = baseY;
         for (let col = 0; col < nCols; col++) {
           if (bucketHas[col] === 0) continue;
-          const x = PAD_LEFT + col + 0.5;
+          const x = PAD_LEFT + (col + 0.5) * colW;
           const yLow = baseY - bucketMin[col]! * yPxPerUnit;
           const yHigh = baseY - bucketMax[col]! * yPxPerUnit;
-          if (!started) {
-            ctx.moveTo(x, yLow);
-            ctx.lineTo(x, yHigh);
-            started = true;
-          } else {
-            ctx.lineTo(x, yLow);
-            ctx.lineTo(x, yHigh);
-          }
+          const highFirst = started && Math.abs(prevY - yHigh) < Math.abs(prevY - yLow);
+          const yEnter = highFirst ? yHigh : yLow;
+          const yExit = highFirst ? yLow : yHigh;
+          if (!started) ctx.moveTo(x - 0.4 * colW, yEnter);
+          else if ((yEnter - prevY) * (yExit - yEnter) < 0) ctx.lineTo(x - 0.4 * colW, yEnter);
+          ctx.lineTo(x + 0.4 * colW, yExit);
+          started = true;
+          prevY = yExit;
         }
       } else {
         let started = false;
@@ -1841,6 +1941,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       isPrint: boolean,
       traceColor: string,
       traceLineWidth: number,
+      left = PAD_LEFT,
     ): void => {
       const bins = env.minMaxBins;
       const n = env.numBins;
@@ -1849,33 +1950,52 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const yPxPerUnit = yRangePx / maxAbs;
 
       ctx.strokeStyle = isPrint ? "#000000" : traceColor;
-      ctx.lineWidth = isPrint ? Math.min(1.0, traceLineWidth) : traceLineWidth;
+      const lineWidth = isPrint ? Math.min(1.0, traceLineWidth) : traceLineWidth;
+      // Browsers draw strokes thinner than one device pixel as separate hairline segments that
+      // overlap at every vertex, which shows up as dots. Stroke just above one device pixel and
+      // lower the opacity instead: same visual weight, no dots.
+      const minWidth = 1.05 / Math.max(0.1, Math.abs(ctx.getTransform().a) || 1);
+      const prevAlpha = ctx.globalAlpha;
+      if (!isPrint && lineWidth < minWidth) {
+        ctx.lineWidth = minWidth;
+        ctx.globalAlpha = prevAlpha * (lineWidth / minWidth);
+      } else {
+        ctx.lineWidth = lineWidth;
+      }
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
       ctx.beginPath();
 
+      // Within a bin the trace runs from one extremum to the other across the bin width. Drawing
+      // that as a slanted segment (not a vertical bar) keeps the flanks thin and free of steps.
+      const halfBinPx = (0.4 * plotW) / Math.max(1, n - 1);
+      let prevY = baseY;
       for (let i = 0; i < n; i++) {
-        const x = PAD_LEFT + (i / Math.max(1, n - 1)) * plotW;
+        const x = left + (i / Math.max(1, n - 1)) * plotW;
         const vMin = bins[i * 2]!;
         const vMax = bins[i * 2 + 1]!;
         const yLow = baseY - vMin * yPxPerUnit;
         const yHigh = baseY - vMax * yPxPerUnit;
         const isPointSample = Math.abs(yHigh - yLow) < 0.25;
-        if (i === 0) {
-          if (isPointSample) {
-            ctx.moveTo(x, yHigh);
-          } else {
-            ctx.moveTo(x, yLow);
-            ctx.lineTo(x, yHigh);
-          }
-        } else if (isPointSample) {
-          ctx.lineTo(x, yHigh);
-        } else {
-          ctx.lineTo(x, yLow);
-          ctx.lineTo(x, yHigh);
+        if (isPointSample) {
+          if (i === 0) ctx.moveTo(x, yHigh);
+          else ctx.lineTo(x, yHigh);
+          prevY = yHigh;
+          continue;
         }
+        // Enter each bin at the extremum nearest to where the previous bin ended. A fixed
+        // min -> max order doubles back on every falling flank and thickens the trace.
+        const highFirst = i > 0 && Math.abs(prevY - yHigh) < Math.abs(prevY - yLow);
+        const yEnter = highFirst ? yHigh : yLow;
+        const yExit = highFirst ? yLow : yHigh;
+        if (i === 0) ctx.moveTo(x - halfBinPx, yEnter);
+        // On a steady slope the entry point adds nothing but a small kink, so skip it.
+        else if ((yEnter - prevY) * (yExit - yEnter) < 0) ctx.lineTo(x - halfBinPx, yEnter);
+        ctx.lineTo(x + halfBinPx, yExit);
+        prevY = yExit;
       }
       ctx.stroke();
+      ctx.globalAlpha = prevAlpha;
     };
 
     const drawDeconvCurve = (
@@ -2015,22 +2135,42 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     // ---------------------------------------------------------------------------------------
     // Layer 0: Offscreen NMR grid + trace(s) + multiplet bands + integral curves + ghost track
     // ---------------------------------------------------------------------------------------
-    const rasterizeLayer0 = (cssW: number, cssH: number, dpr: number, padTop: number, padBottom: number): void => {
+    const rasterizeLayer0 = (
+      cssW: number,
+      cssH: number,
+      dpr: number,
+      outerTop: number,
+      padBottom: number,
+      figure?: { readonly ctx: CanvasRenderingContext2D; readonly opts: ViewFigureOptions },
+    ): void => {
       const targetW = Math.max(1, Math.round(cssW * dpr));
       const targetH = Math.max(1, Math.round(cssH * dpr));
-      if (layer0.width !== targetW || layer0.height !== targetH) {
+      if (!figure && (layer0.width !== targetW || layer0.height !== targetH)) {
         layer0.width = targetW;
         layer0.height = targetH;
       }
-      const ctx = layer0.getContext("2d");
+      const ctx = figure ? figure.ctx : layer0.getContext("2d");
       if (!ctx) return;
 
       const s = stateRef.current;
       const isPrint = printLockRef.current;
-      const resolvedTheme = themeRef.current;
+      // Figures go on white paper, whatever the app theme is.
+      const resolvedTheme = figure ? "light" : themeRef.current;
       const pal = canvasPalette(resolvedTheme);
       const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
       const axisY = cssH - padBottom;
+      overlayRes = figure ? 3 : dpr;
+      // Split view: the active spectrum keeps the bottom pane, with everything drawn for it below
+      // confined there by `padTop`; the other spectra take equal panes above.
+      const splitTraces =
+        stackModeRef.current === "split"
+          ? (overlayTracesRef.current ?? []).filter(
+              (t) => t.visible && t.ppmPoints.length > 0 && t.intensities.length > 0,
+            )
+          : [];
+      const paneH = (axisY - outerTop) / (splitTraces.length + 1);
+      const padTop = splitTraces.length > 0 ? Math.round(axisY - paneH) : outerTop;
+      if (!figure) primaryTopRef.current = padTop;
       const plotH = Math.max(1, axisY - padTop);
       const env = envelopeRef.current;
       const hasNegativePeaks = env ? env.yMin < -0.25 * Math.max(1e-6, env.yMax) : false;
@@ -2060,7 +2200,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const showPrimary = mode === "single" ? true : primaryVisibleRef.current;
       const rawOverlays = overlayTracesRef.current ?? [];
       const visibleOverlays =
-        mode === "single"
+        mode === "single" || mode === "split"
           ? []
           : rawOverlays.filter(
               (t) => t.visible && t.ppmPoints.length > 0 && t.intensities.length > 0,
@@ -2102,8 +2242,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      ctx.fillStyle = isPrint ? "#FFFFFF" : pal.paper;
-      ctx.fillRect(0, 0, cssW, cssH);
+      ctx.fillStyle = isPrint || figure ? "#FFFFFF" : pal.paper;
+      if (!figure?.opts.transparent) ctx.fillRect(0, 0, cssW, cssH);
 
       // Optional 1D Chromatography (UV-DAD 214/254 nm, ELSD) or Chiral HPLC/SFC %ee Mirror Overlay
       const chroma = chromatogramOverlayRef.current;
@@ -2499,7 +2639,113 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
       ctx.textAlign = "right";
-      ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, axisY + 22);
+      if (figure?.opts.axisLabel !== false) ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, axisY + 22);
+
+      const panes: SplitPane[] = [];
+      splitTraces.forEach((trace, idx) => {
+        const top = Math.round(axisY - paneH * (idx + 2));
+        const bottom = Math.round(axisY - paneH * (idx + 1));
+        const shift = trace.ppmOffset ?? 0;
+        const first = trace.ppmPoints[0]! + shift;
+        const last = trace.ppmPoints[trace.ppmPoints.length - 1]! + shift;
+        const fullLeft = Math.max(first, last);
+        const fullRight = Math.min(first, last);
+        const linked = !trace.nucleus || nucleusKey(trace.nucleus) === nucleusKey(s.nucleus);
+        const own = paneWindowsRef.current.get(trace.id);
+        const pane: SplitPane = {
+          id: trace.id,
+          top,
+          bottom,
+          linked,
+          ppmLeft: linked ? ppmL : (own?.left ?? fullLeft),
+          ppmRight: linked ? ppmR : (own?.right ?? fullRight),
+          fullLeft,
+          fullRight,
+        };
+        panes.push(pane);
+
+        const paneAxisY = linked ? bottom - 6 : bottom - 22;
+        const paneSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, pane.ppmLeft - pane.ppmRight);
+        const raw = paneSpan / Math.max(4, Math.floor(plotW / 95));
+        const mag10 = 10 ** Math.floor(Math.log10(raw));
+        const n10 = raw / mag10;
+        const step = n10 < 1.5 ? mag10 : n10 < 3.5 ? 2 * mag10 : n10 < 7.5 ? 5 * mag10 : 10 * mag10;
+        const digits = Math.min(4, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
+        ctx.save();
+        ctx.lineWidth = 1;
+        ctx.font = '500 10.5px "JetBrains Mono", monospace';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let tick = Math.floor(pane.ppmLeft / step) * step; tick >= pane.ppmRight - 1e-6; tick -= step) {
+          const x = ppmToX(tick, cssW, pane.ppmLeft, pane.ppmRight);
+          if (x < PAD_LEFT - 1 || x > cssW - PAD_RIGHT + 1) continue;
+          if (!isPrint && prefs.showGrid) {
+            ctx.strokeStyle = pal.grid;
+            ctx.beginPath();
+            ctx.moveTo(x, top);
+            ctx.lineTo(x, paneAxisY);
+            ctx.stroke();
+          }
+          if (linked) continue;
+          ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
+          ctx.beginPath();
+          ctx.moveTo(x, paneAxisY);
+          ctx.lineTo(x, paneAxisY + 4);
+          ctx.stroke();
+          ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
+          ctx.fillText((Math.abs(tick) < step * 1e-6 ? 0 : tick).toFixed(digits), x, paneAxisY + 6);
+        }
+        ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
+        if (!linked) {
+          ctx.beginPath();
+          ctx.moveTo(PAD_LEFT, paneAxisY);
+          ctx.lineTo(cssW - PAD_RIGHT, paneAxisY);
+          ctx.stroke();
+        }
+        // Border to the pane below.
+        ctx.globalAlpha = 0.35;
+        ctx.beginPath();
+        ctx.moveTo(PAD_LEFT, bottom);
+        ctx.lineTo(cssW - PAD_RIGHT, bottom);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+
+        const dark = !isPrint && resolvedTheme === "dark";
+        const stats = computeTraceAmplitudeStats(trace.intensities);
+        const areaH = Math.max(12, paneAxisY - top);
+        ctx.beginPath();
+        ctx.rect(PAD_LEFT, top, plotW, areaH);
+        ctx.clip();
+        drawOverlayTrace(
+          ctx,
+          trace,
+          pane.ppmLeft,
+          pane.ppmRight,
+          plotW,
+          top + areaH * (stats.hasNegative ? 0.56 : 0.92),
+          areaH * (stats.hasNegative ? 0.42 : 0.76) * (paneYScaleRef.current.get(trace.id) ?? 1),
+          1,
+          isPrint ? 1 : resolvedPrimaryLineWidth,
+          dark,
+          pal.selection,
+        );
+        ctx.font = resolveSpectraFont("sans", 11, 600);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillStyle = resolveOverlayColor(trace.color || pal.selection, dark);
+        ctx.fillText(trace.shortLabel ?? trace.label, PAD_LEFT + 4, top + 5);
+        ctx.restore();
+      });
+      if (!figure) splitPanesRef.current = panes;
+      if (panes.length > 0) {
+        ctx.save();
+        ctx.font = resolveSpectraFont("sans", 11, 600);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillStyle = resolvedPrimaryTraceColor;
+        ctx.fillText(`${activeSpectrumLabel(s)} · ${s.nucleus}`, PAD_LEFT + 4, padTop + 5);
+        ctx.restore();
+      }
 
       // Draw multiplet bands, peak ticks, brackets & true numerical cumulative integral curves
       const isProton = isProtonSpectrum(s.nucleus);
@@ -2572,8 +2818,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         const minLabelGap = 4;
 
         for (const { m, effHigh, effLow, xMin, xMax, xMid } of visible) {
-          const isArmed = armedId === m.id;
-          const isHl = hlSet?.has(m.id) ?? false;
+          const isArmed = !figure && armedId === m.id;
+          const isHl = !figure && (hlSet?.has(m.id) ?? false);
           const isAssigned = assignedSet?.has(m.id) ?? false;
           const bandW = Math.max(6, xMax - xMin);
           const displayLabel = multipletDisplayLabel(m);
@@ -2586,7 +2832,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             };
 
           // Translucent vertical multiplet band (toggleable in Display Settings)
-          if (prefs.showIntegralBands || assignModeRef.current) {
+          // Signals on nuclei other than 1H have no integral until the user integrates them.
+          const integrated = isProton || rawNormH != null;
+          if (integrated && figure?.opts.integrals !== false && (prefs.showIntegralBands || assignModeRef.current)) {
             ctx.fillStyle = isArmed || isHl
               ? pal.selectionSoft
               : isAssigned
@@ -2624,11 +2872,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               false,
             );
           }
-
-          if (!isProton) continue;
+          if (!integrated || figure?.opts.integrals === false) continue;
 
           // True numerical cumulative integral curve from actual spectral samples with chord + bias/slope baseline subtraction
-          const stepHVal = rawNormH ?? 1.0;
+          const stepHVal = Math.abs(rawNormH ?? 1.0);
           const stepBaseY = Math.min(expPlotBottom - 18, activeBaselineY + 6);
           const stepMaxH = isStacked ? Math.min(26, Math.max(10, laneH * 0.36)) : Math.min(48, Math.max(16, expPlotH * 0.22));
           const stepH = Math.min(stepMaxH, Math.max(10, stepHVal * 9));
@@ -2698,7 +2945,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             slope: biasState.slope,
           });
 
-          const hText = rawNormH != null ? `${rawNormH.toFixed(1)}H` : "—";
+          const hText = rawNormH != null ? rawNormH.toFixed(1).replace(/^-(0\.0)$/, "$1") : "—";
           const intFontSize = prefs.integralLabelSize;
           const intFontStr = resolveSpectraFont(prefs.integralLabelFont, intFontSize, 600);
           ctx.font = intFontStr;
@@ -2777,7 +3024,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
 
       // Render all visible peak labels using strictly monotonic non-crossing layout
-      if (pendingPeakLabels.length > 0) {
+      if (pendingPeakLabels.length > 0 && figure?.opts.peakLabels !== false) {
         pendingPeakLabels.sort((a, b) => a.peakX - b.peakX);
         const peakFontSize = prefs.peakLabelSize;
         const peakFontStr = resolveSpectraFont(prefs.peakLabelFont, peakFontSize, 600);
@@ -3056,7 +3303,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             laneBaseY,
             laneYRange,
             isPrint ? 0.88 : 0.88,
-            isPrint ? 1.0 : 1.25,
+            isPrint ? 1.0 : resolvedPrimaryLineWidth,
             useDarkOverlay,
             pal.selection,
           );
@@ -3079,7 +3326,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               traceBaseY,
               traceYRange,
               isPrint ? 0.85 : 0.78,
-              isPrint ? 1.0 : 1.25,
+              isPrint ? 1.0 : resolvedPrimaryLineWidth,
               useDarkOverlay,
               pal.selection,
             );
@@ -3749,6 +3996,318 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       layer0DirtyRef.current = false;
     };
 
+    // Data of each inset at its own resolution: the main trace has too few points per ppm to enlarge.
+    const insetEnvelopes = new Map<string, DecodedNmrEnvelope>();
+    const insetRequests = new Map<string, Promise<void>>();
+    const insetKey = (hi: number, lo: number): string => {
+      const s = stateRef.current;
+      return [hi, lo, s.loadedFolder, s.nucleus, s.recipeVersion, s.ph0Deg, s.ph1Deg, s.pivotPpm, s.arplsEnabled, s.arplsLog10Lambda, s.solventRefPpm].join("|");
+    };
+    const insetEnvelope = (hi: number, lo: number): DecodedNmrEnvelope | null => {
+      const key = insetKey(hi, lo);
+      const ready = insetEnvelopes.get(key);
+      if (ready) return ready;
+      if (insetRequests.has(key) || draggingPhaseRef.current) return null;
+      const s = stateRef.current;
+      const request = fetchSpectraFrameBinary({
+        num_bins: 1024,
+        ppm_left: hi,
+        ppm_right: lo,
+        ph0_deg: s.ph0Deg,
+        ph1_deg: s.ph1Deg,
+        pivot_ppm: s.pivotPpm,
+        arpls_enabled: s.arplsEnabled,
+        arpls_log10_lambda: s.arplsLog10Lambda,
+        solvent_ref_ppm: s.solventRefPpm,
+        dragging_phase: false,
+      })
+        .then(({ envelope }) => {
+          if (insetEnvelopes.size > 24) insetEnvelopes.clear();
+          insetEnvelopes.set(key, envelope);
+          schedulerRef.current?.markDirty();
+        })
+        .catch(() => undefined)
+        .finally(() => insetRequests.delete(key));
+      insetRequests.set(key, request);
+      return null;
+    };
+
+    /** Zoom inset boxes with leader lines, for the screen and for figures. */
+    const drawInsets = (ctx: CanvasRenderingContext2D, cssW: number, figure: boolean): ZoomInsetHit[] => {
+      const isPrint = printLockRef.current;
+      const resolvedTheme = figure ? "light" : themeRef.current;
+      const isDark = resolvedTheme === "dark";
+      const pal = canvasPalette(resolvedTheme);
+      const metrics = plotMetricsRef.current;
+      const plotW = Math.max(1, cssW - PAD_LEFT - PAD_RIGHT);
+      const ppmL = envelopeRef.current?.ppmLeft ?? stateRef.current.ppmLeft;
+      const ppmR = envelopeRef.current?.ppmRight ?? stateRef.current.ppmRight;
+      const rawInsets = extraInsetsRef.current ?? localInsetsRef.current;
+      const insetHits: ZoomInsetHit[] = [];
+      if (!assignModeRef.current && !chromatogramOverlayRef.current && rawInsets.length > 0) {
+        const activeInsetDrag = insetDragRef.current;
+        for (let ii = 0; ii < rawInsets.length; ii++) {
+          const baseInset = rawInsets[ii]!;
+          const inset =
+            activeInsetDrag && activeInsetDrag.id === baseInset.id
+              ? activeInsetDrag.curInset
+              : baseInset;
+          const ix = PAD_LEFT + Math.max(0.01, Math.min(0.84, inset.xNorm)) * plotW;
+          const iy = metrics.padTop + Math.max(0.01, Math.min(0.76, inset.yNorm)) * metrics.expPlotH;
+          const iw = Math.max(110, Math.min(plotW * 0.72, inset.wNorm * plotW));
+          const ih = Math.max(76, Math.min(metrics.expPlotH * 0.72, inset.hNorm * metrics.expPlotH));
+          const headerH = isPrint ? 15 : 18;
+          const closeSize = 13;
+          const resizeSize = 11;
+          const closeX = ix + iw - closeSize - 4;
+          const closeY = iy + Math.floor((headerH - closeSize) * 0.5);
+
+          const hi = Math.max(inset.ppmHigh, inset.ppmLow);
+          const lo = Math.min(inset.ppmHigh, inset.ppmLow);
+          const srcXHi = ppmToX(hi, cssW, ppmL, ppmR);
+          const srcXLo = ppmToX(lo, cssW, ppmL, ppmR);
+          const clampedSrcL = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, Math.min(srcXHi, srcXLo)));
+          const clampedSrcR = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, Math.max(srcXHi, srcXLo)));
+
+          // Crisp leader callout lines from inset bottom corners to source region on main trace
+          ctx.save();
+          ctx.strokeStyle = isPrint
+            ? "rgba(0, 0, 0, 0.45)"
+            : isDark
+              ? "rgba(148, 163, 184, 0.52)"
+              : "rgba(71, 85, 105, 0.45)";
+          ctx.lineWidth = 0.9;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(ix + 4, iy + ih);
+          ctx.lineTo(clampedSrcL, metrics.activeBaselineY);
+          ctx.moveTo(ix + iw - 4, iy + ih);
+          ctx.lineTo(clampedSrcR, metrics.activeBaselineY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Source highlight bracket on main baseline
+          ctx.strokeStyle = isPrint ? "#000000" : pal.selection;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(clampedSrcL, metrics.activeBaselineY + 3);
+          ctx.lineTo(clampedSrcL, metrics.activeBaselineY + 7);
+          ctx.lineTo(clampedSrcR, metrics.activeBaselineY + 7);
+          ctx.lineTo(clampedSrcR, metrics.activeBaselineY + 3);
+          ctx.stroke();
+
+          // Inset card frame
+          const insetHot = !figure && (hoveredInsetActionRef.current?.id === inset.id || activeInsetDrag?.id === inset.id);
+          traceRoundedRectPath(ctx, ix, iy, iw, ih, isPrint ? 1 : 5);
+          ctx.fillStyle = isPrint ? "#FFFFFF" : pal.paper;
+          ctx.fill();
+          ctx.strokeStyle = isPrint
+            ? "#000000"
+            : insetHot
+              ? pal.selection
+              : isDark
+                ? "rgba(236, 238, 242, 0.28)"
+                : "rgba(17, 18, 20, 0.24)";
+          ctx.lineWidth = insetHot ? 1.4 : 1;
+          ctx.stroke();
+
+          // Header bar
+          if (!isPrint) {
+            ctx.fillStyle = isDark ? "rgba(255, 255, 255, 0.05)" : "rgba(15, 23, 42, 0.04)";
+            ctx.fillRect(ix + 1, iy + 1, iw - 2, headerH - 1);
+            ctx.strokeStyle = isDark ? "rgba(236, 238, 242, 0.12)" : "rgba(17, 18, 20, 0.1)";
+            ctx.lineWidth = 0.8;
+            ctx.beginPath();
+            ctx.moveTo(ix, iy + headerH);
+            ctx.lineTo(ix + iw, iy + headerH);
+            ctx.stroke();
+          }
+
+          const titleText = inset.title ?? `δ ${hi.toFixed(2)}–${lo.toFixed(2)} ppm`;
+          ctx.fillStyle = isPrint ? "#000000" : pal.ink;
+          ctx.font = '600 9px "JetBrains Mono", monospace';
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(truncateLabel(titleText, Math.max(10, Math.floor((iw - 28) / 5.5))), ix + 6, iy + headerH * 0.5);
+
+          if (!isPrint && !figure) {
+            const closeHot = hoveredInsetActionRef.current?.id === inset.id && hoveredInsetActionRef.current.part === "close";
+            ctx.fillStyle = closeHot ? pal.danger : pal.axisLabel;
+            ctx.font = '700 11px "JetBrains Mono", monospace';
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText("×", closeX + closeSize * 0.5, closeY + closeSize * 0.5);
+          }
+
+          // Local auto-normalized spectral trace inside inset
+          const innerL = ix + 6;
+          const innerR = ix + iw - 6;
+          const innerT = iy + headerH + 4;
+          const innerB = iy + ih - 15;
+          const innerW = Math.max(8, innerR - innerL);
+          const innerH = Math.max(12, innerB - innerT);
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(innerL, innerT, innerW, innerH + 2);
+          ctx.clip();
+
+          const env = insetEnvelope(hi, lo) ?? envelopeRef.current;
+          if (env && env.numBins >= 2) {
+            const envSpan = Math.max(1e-7, env.ppmLeft - env.ppmRight);
+            const f0 = Math.max(0, Math.min(1, (env.ppmLeft - hi) / envSpan));
+            const f1 = Math.max(0, Math.min(1, (env.ppmLeft - lo) / envSpan));
+            const bStart = Math.floor(Math.min(f0, f1) * (env.numBins - 1));
+            const bEnd = Math.ceil(Math.max(f0, f1) * (env.numBins - 1));
+            let localMaxPos = 0;
+            let localMinNeg = 0;
+            for (let bi = bStart; bi <= bEnd; bi++) {
+              localMaxPos = Math.max(localMaxPos, env.minMaxBins[bi * 2 + 1] ?? 0);
+              localMinNeg = Math.min(localMinNeg, env.minMaxBins[bi * 2] ?? 0);
+            }
+            const localHasNeg = localMinNeg < -0.25 * Math.max(1e-9, localMaxPos);
+            const localMaxAbs = Math.max(1e-9, localMaxPos, Math.abs(localMinNeg));
+            const gain = inset.yGain && Number.isFinite(inset.yGain) && inset.yGain > 0 ? inset.yGain : 1;
+            const localBaseY = localHasNeg ? innerT + innerH * 0.54 : innerB - Math.max(4, innerH * 0.07);
+            const localAmp = innerH * (localHasNeg ? 0.42 : 0.84) * gain;
+            const localSpan = Math.max(1e-7, hi - lo);
+            const binX = (bi: number): number =>
+              innerL + ((hi - (env.ppmLeft - (bi / (env.numBins - 1)) * envSpan)) / localSpan) * innerW;
+            // Same drawing as the main trace, limited to the inset's bins.
+            const count = bEnd - bStart + 1;
+            drawActiveEnvelope(
+              ctx,
+              {
+                ...env,
+                numBins: count,
+                minMaxBins: env.minMaxBins.subarray(bStart * 2, (bEnd + 1) * 2),
+                yMax: localMaxAbs,
+                yMin: 0,
+              },
+              binX(bEnd) - binX(bStart),
+              localBaseY,
+              localAmp,
+              isPrint,
+              displayPrefsRef.current.traceColor || pal.trace,
+              displayPrefsRef.current.traceLineWidth,
+              binX(bStart),
+            );
+          }
+          ctx.restore();
+
+          // Inset mini bottom axis + 3 ticks (high, mid, low ppm)
+          ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.moveTo(innerL, innerB);
+          ctx.lineTo(innerR, innerB);
+          ctx.stroke();
+          ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
+          ctx.font = '500 8.5px "JetBrains Mono", monospace';
+          ctx.textBaseline = "top";
+          const midPpm = 0.5 * (hi + lo);
+          const insetDec = hi - lo < 0.2 ? 3 : 2;
+          ctx.textAlign = "left";
+          ctx.fillText(hi.toFixed(insetDec), innerL, innerB + 2);
+          ctx.textAlign = "center";
+          ctx.fillText(midPpm.toFixed(insetDec), innerL + innerW * 0.5, innerB + 2);
+          ctx.textAlign = "right";
+          ctx.fillText(lo.toFixed(insetDec), innerR, innerB + 2);
+
+          // Resize corner grip (screen only)
+          if (!isPrint && !figure) {
+            ctx.strokeStyle = isDark ? "rgba(236, 238, 242, 0.35)" : "rgba(17, 18, 20, 0.28)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(ix + iw - 9, iy + ih - 2);
+            ctx.lineTo(ix + iw - 2, iy + ih - 9);
+            ctx.moveTo(ix + iw - 5, iy + ih - 2);
+            ctx.lineTo(ix + iw - 2, iy + ih - 5);
+            ctx.stroke();
+          }
+
+          ctx.restore();
+          insetHits.push({
+            inset,
+            x: ix,
+            y: iy,
+            w: iw,
+            h: ih,
+            headerH,
+            closeX,
+            closeY,
+            closeSize,
+            resizeSize,
+          });
+        }
+      }
+      return insetHits;
+    };
+
+    // Figure of the current view: the Layer-0 drawing code aimed at a file instead of the screen.
+    // The plot area keeps its on-screen size; only the room taken by the toolbars is dropped.
+    const renderFigure: RenderViewFigure = async (format, opts) => {
+      const rect = cachedRectRef.current;
+      const width = Math.max(1, Math.floor(rect.width));
+      const screenTop = padTopFor(topHudHeightRef.current, assignModeRef.current);
+      const screenBottom = padBottomFor(stateRef.current.activeHud, dockHeightRef.current, assignModeRef.current);
+      const plotH = Math.max(40, Math.floor(rect.height) - screenTop - screenBottom);
+      const hasHeader = opts.title !== "" || opts.info !== "";
+      const top = hasHeader ? 30 : 10;
+      const bottom = opts.axisLabel ? 38 : 24;
+      const height = top + plotH + bottom;
+      const draw = (ctx: CanvasRenderingContext2D, scale: number): void => {
+        rasterizeLayer0(width, height, scale, top, bottom, { ctx, opts });
+        if (opts.insets) {
+          ctx.save();
+          ctx.setTransform(scale, 0, 0, scale, 0, 0);
+          drawInsets(ctx, width, true);
+          ctx.restore();
+        }
+        if (hasHeader) {
+          ctx.save();
+          ctx.setTransform(scale, 0, 0, scale, 0, 0);
+          ctx.fillStyle = "#1f2937";
+          ctx.textBaseline = "middle";
+          ctx.textAlign = "left";
+          ctx.font = resolveSpectraFont("sans", 12, 600);
+          if (opts.title) ctx.fillText(opts.title, PAD_LEFT, 14);
+          ctx.textAlign = "right";
+          ctx.font = resolveSpectraFont("sans", 11, 600);
+          if (opts.info) ctx.fillText(opts.info, width - PAD_RIGHT, 14);
+          ctx.restore();
+        }
+      };
+      if (opts.insets) {
+        for (const inset of extraInsetsRef.current ?? localInsetsRef.current) {
+          insetEnvelope(Math.max(inset.ppmHigh, inset.ppmLow), Math.min(inset.ppmHigh, inset.ppmLow));
+        }
+        await Promise.all(insetRequests.values());
+      }
+      try {
+        if (format === "png") {
+          const scale = 4;
+          const bitmap = document.createElement("canvas");
+          bitmap.width = width * scale;
+          bitmap.height = height * scale;
+          const ctx = bitmap.getContext("2d");
+          if (!ctx) throw new Error("2D canvas is unavailable");
+          draw(ctx, scale);
+          const blob = await new Promise<Blob | null>((resolve) => bitmap.toBlob(resolve, "image/png"));
+          if (!blob) throw new Error("the picture is too large for this browser");
+          return new Uint8Array(await blob.arrayBuffer());
+        }
+        const rec = new VectorRecorder(width, height);
+        draw(rec as unknown as CanvasRenderingContext2D, 1);
+        return format === "svg" ? new TextEncoder().encode(toSvg(rec)) : await toPdf(rec);
+      } finally {
+        // The drawing code also stores hit areas; refresh them for the screen layout.
+        layer0DirtyRef.current = true;
+        schedulerRef.current?.markDirty();
+      }
+    };
+    if (renderFigureRef) renderFigureRef.current = renderFigure;
+
     // ---------------------------------------------------------------------------------------
     // Layer 1: Blit Layer-0 + draw predicted stick highlight, crosshair & zoom/integrate box
     // ---------------------------------------------------------------------------------------
@@ -3770,16 +4329,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       const isPrint = printLockRef.current;
       const resolvedTheme = themeRef.current;
       const pal = canvasPalette(resolvedTheme);
-      const padTop = padTopFor(topHudHeightRef.current, assignModeRef.current);
+      const outerTop = padTopFor(topHudHeightRef.current, assignModeRef.current);
       const padBottom = padBottomFor(s.activeHud, dockHeightRef.current, assignModeRef.current);
       const axisY = cssH - padBottom;
-      canvas.dataset.padTop = String(padTop);
+      canvas.dataset.padTop = String(outerTop);
       canvas.dataset.axisY = String(axisY);
       canvas.dataset.labelBottomY = String(axisY + 33);
 
       if (layer0DirtyRef.current) {
-        rasterizeLayer0(cssW, cssH, dpr, padTop, padBottom);
+        rasterizeLayer0(cssW, cssH, dpr, outerTop, padBottom);
       }
+      const padTop = primaryTopRef.current ?? outerTop;
 
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
@@ -3797,6 +4357,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
 
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const paneDrag = paneDragRef.current;
+      if (paneDrag?.zoom) {
+        const x1 = Math.max(PAD_LEFT, Math.min(paneDrag.startX, paneDrag.curX));
+        const x2 = Math.min(cssW - PAD_RIGHT, Math.max(paneDrag.startX, paneDrag.curX));
+        ctx.fillStyle = "rgba(37, 99, 235, 0.12)";
+        ctx.fillRect(x1, paneDrag.pane.top, Math.max(1, x2 - x1), paneDrag.pane.bottom - paneDrag.pane.top);
+      }
 
       // Highlight active/hovered predicted shift stick cleanly in Layer 1
       const ghostBounds = ghostBoundsRef.current;
@@ -4351,6 +4919,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         for (const reg of integralRegionsRef.current) {
           const isHot = hoveredHandle?.id === reg.id || activeDrag?.id === reg.id;
           if (!isHot) {
+            // The tilt anchor sits on the integral curve; alone it reads as a stray dot.
+            if (!displayPrefsRef.current.showIntegralCurves) continue;
             // Subtle top tilt anchor diamond so users discover bias/slope leveling
             ctx.save();
             ctx.fillStyle = "rgba(15, 118, 110, 0.45)";
@@ -4390,19 +4960,21 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           drawEdgeKnob(reg.xMin, leftHot);
           drawEdgeKnob(reg.xMax, rightHot);
 
-          // Top bias/slope tilt diamond handle
-          const tr = biasHot ? 5.2 : 3.8;
-          ctx.beginPath();
-          ctx.moveTo(reg.topHandleX, reg.topHandleY - tr);
-          ctx.lineTo(reg.topHandleX + tr, reg.topHandleY);
-          ctx.lineTo(reg.topHandleX, reg.topHandleY + tr);
-          ctx.lineTo(reg.topHandleX - tr, reg.topHandleY);
-          ctx.closePath();
-          ctx.fillStyle = biasHot ? pal.accent : "#0f766e";
-          ctx.fill();
-          ctx.strokeStyle = pal.paper;
-          ctx.lineWidth = 1.2;
-          ctx.stroke();
+          if (displayPrefsRef.current.showIntegralCurves) {
+            // Top bias/slope tilt diamond handle
+            const tr = biasHot ? 5.2 : 3.8;
+            ctx.beginPath();
+            ctx.moveTo(reg.topHandleX, reg.topHandleY - tr);
+            ctx.lineTo(reg.topHandleX + tr, reg.topHandleY);
+            ctx.lineTo(reg.topHandleX, reg.topHandleY + tr);
+            ctx.lineTo(reg.topHandleX - tr, reg.topHandleY);
+            ctx.closePath();
+            ctx.fillStyle = biasHot ? pal.accent : "#0f766e";
+            ctx.fill();
+            ctx.strokeStyle = pal.paper;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+          }
 
           // Live feedback pill
           const pillMsg =
@@ -4431,211 +5003,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         }
       }
 
-      // On-Canvas WYSIWYG Zoom Inset Boxes (Alt+Drag created or host-supplied) with local auto-normalized gain & leader callouts
-      const rawInsets = extraInsetsRef.current ?? localInsetsRef.current;
-      const insetHits: ZoomInsetHit[] = [];
-      if (!assignModeRef.current && !chromatogramOverlayRef.current && rawInsets.length > 0) {
-        const activeInsetDrag = insetDragRef.current;
-        for (let ii = 0; ii < rawInsets.length; ii++) {
-          const baseInset = rawInsets[ii]!;
-          const inset =
-            activeInsetDrag && activeInsetDrag.id === baseInset.id
-              ? activeInsetDrag.curInset
-              : baseInset;
-          const ix = PAD_LEFT + Math.max(0.01, Math.min(0.84, inset.xNorm)) * plotW;
-          const iy = metrics.padTop + Math.max(0.01, Math.min(0.76, inset.yNorm)) * metrics.expPlotH;
-          const iw = Math.max(110, Math.min(plotW * 0.72, inset.wNorm * plotW));
-          const ih = Math.max(76, Math.min(metrics.expPlotH * 0.72, inset.hNorm * metrics.expPlotH));
-          const headerH = isPrint ? 15 : 18;
-          const closeSize = 13;
-          const resizeSize = 11;
-          const closeX = ix + iw - closeSize - 4;
-          const closeY = iy + Math.floor((headerH - closeSize) * 0.5);
-
-          const hi = Math.max(inset.ppmHigh, inset.ppmLow);
-          const lo = Math.min(inset.ppmHigh, inset.ppmLow);
-          const srcXHi = ppmToX(hi, cssW, ppmL, ppmR);
-          const srcXLo = ppmToX(lo, cssW, ppmL, ppmR);
-          const clampedSrcL = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, Math.min(srcXHi, srcXLo)));
-          const clampedSrcR = Math.max(PAD_LEFT, Math.min(cssW - PAD_RIGHT, Math.max(srcXHi, srcXLo)));
-
-          // Crisp leader callout lines from inset bottom corners to source region on main trace
-          ctx.save();
-          ctx.strokeStyle = isPrint
-            ? "rgba(0, 0, 0, 0.45)"
-            : isDark
-              ? "rgba(148, 163, 184, 0.52)"
-              : "rgba(71, 85, 105, 0.45)";
-          ctx.lineWidth = 0.9;
-          ctx.setLineDash([3, 3]);
-          ctx.beginPath();
-          ctx.moveTo(ix + 4, iy + ih);
-          ctx.lineTo(clampedSrcL, metrics.activeBaselineY);
-          ctx.moveTo(ix + iw - 4, iy + ih);
-          ctx.lineTo(clampedSrcR, metrics.activeBaselineY);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          // Source highlight bracket on main baseline
-          ctx.strokeStyle = isPrint ? "#000000" : pal.selection;
-          ctx.lineWidth = 1.4;
-          ctx.beginPath();
-          ctx.moveTo(clampedSrcL, metrics.activeBaselineY + 3);
-          ctx.lineTo(clampedSrcL, metrics.activeBaselineY + 7);
-          ctx.lineTo(clampedSrcR, metrics.activeBaselineY + 7);
-          ctx.lineTo(clampedSrcR, metrics.activeBaselineY + 3);
-          ctx.stroke();
-
-          // Inset card frame
-          const insetHot = hoveredInsetActionRef.current?.id === inset.id || activeInsetDrag?.id === inset.id;
-          traceRoundedRectPath(ctx, ix, iy, iw, ih, isPrint ? 1 : 5);
-          ctx.fillStyle = isPrint ? "#FFFFFF" : pal.paper;
-          ctx.fill();
-          ctx.strokeStyle = isPrint
-            ? "#000000"
-            : insetHot
-              ? pal.selection
-              : isDark
-                ? "rgba(236, 238, 242, 0.28)"
-                : "rgba(17, 18, 20, 0.24)";
-          ctx.lineWidth = insetHot ? 1.4 : 1;
-          ctx.stroke();
-
-          // Header bar
-          if (!isPrint) {
-            ctx.fillStyle = isDark ? "rgba(255, 255, 255, 0.05)" : "rgba(15, 23, 42, 0.04)";
-            ctx.fillRect(ix + 1, iy + 1, iw - 2, headerH - 1);
-            ctx.strokeStyle = isDark ? "rgba(236, 238, 242, 0.12)" : "rgba(17, 18, 20, 0.1)";
-            ctx.lineWidth = 0.8;
-            ctx.beginPath();
-            ctx.moveTo(ix, iy + headerH);
-            ctx.lineTo(ix + iw, iy + headerH);
-            ctx.stroke();
-          }
-
-          const titleText = inset.title ?? `δ ${hi.toFixed(2)}–${lo.toFixed(2)} ppm`;
-          ctx.fillStyle = isPrint ? "#000000" : pal.ink;
-          ctx.font = '600 9px "JetBrains Mono", monospace';
-          ctx.textAlign = "left";
-          ctx.textBaseline = "middle";
-          ctx.fillText(truncateLabel(titleText, Math.max(10, Math.floor((iw - 28) / 5.5))), ix + 6, iy + headerH * 0.5);
-
-          if (!isPrint) {
-            const closeHot = hoveredInsetActionRef.current?.id === inset.id && hoveredInsetActionRef.current.part === "close";
-            ctx.fillStyle = closeHot ? pal.danger : pal.axisLabel;
-            ctx.font = '700 11px "JetBrains Mono", monospace';
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText("×", closeX + closeSize * 0.5, closeY + closeSize * 0.5);
-          }
-
-          // Local auto-normalized spectral trace inside inset
-          const innerL = ix + 6;
-          const innerR = ix + iw - 6;
-          const innerT = iy + headerH + 4;
-          const innerB = iy + ih - 15;
-          const innerW = Math.max(8, innerR - innerL);
-          const innerH = Math.max(12, innerB - innerT);
-
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(innerL, innerT, innerW, innerH + 2);
-          ctx.clip();
-
-          if (env && env.numBins >= 2) {
-            const envSpan = Math.max(1e-7, env.ppmLeft - env.ppmRight);
-            const f0 = Math.max(0, Math.min(1, (env.ppmLeft - hi) / envSpan));
-            const f1 = Math.max(0, Math.min(1, (env.ppmLeft - lo) / envSpan));
-            const bStart = Math.max(0, Math.min(env.numBins - 1, Math.floor(Math.min(f0, f1) * (env.numBins - 1))));
-            const bEnd = Math.max(0, Math.min(env.numBins - 1, Math.ceil(Math.max(f0, f1) * (env.numBins - 1))));
-            let localMaxPos = 0;
-            let localMinNeg = 0;
-            for (let bi = bStart; bi <= bEnd; bi++) {
-              const vMin = env.minMaxBins[bi * 2] ?? 0;
-              const vMax = env.minMaxBins[bi * 2 + 1] ?? 0;
-              if (Number.isFinite(vMax) && vMax > localMaxPos) localMaxPos = vMax;
-              if (Number.isFinite(vMin) && vMin < localMinNeg) localMinNeg = vMin;
-            }
-            const localHasNeg = localMinNeg < -0.25 * Math.max(1e-9, localMaxPos);
-            const localMaxAbs = Math.max(1e-9, localMaxPos, Math.abs(localMinNeg));
-            const gain = inset.yGain && Number.isFinite(inset.yGain) && inset.yGain > 0 ? inset.yGain : 1;
-            const localBaseY = localHasNeg ? innerT + innerH * 0.54 : innerB - 2;
-            const localAmp = innerH * (localHasNeg ? 0.42 : 0.84) * gain;
-            const localScale = localAmp / localMaxAbs;
-
-            ctx.strokeStyle = isPrint ? "#000000" : displayPrefsRef.current.traceColor || pal.trace;
-            ctx.lineWidth = isPrint
-              ? Math.min(0.95, displayPrefsRef.current.traceLineWidth)
-              : Math.max(0.75, displayPrefsRef.current.traceLineWidth * 0.9);
-            ctx.lineJoin = "bevel";
-            ctx.beginPath();
-            const localSpan = Math.max(1e-7, hi - lo);
-            let started = false;
-            for (let bi = bStart; bi <= bEnd; bi++) {
-              const ppmBin = env.ppmLeft - (bi / Math.max(1, env.numBins - 1)) * envSpan;
-              const bx = innerL + ((hi - ppmBin) / localSpan) * innerW;
-              const yLow = localBaseY - (env.minMaxBins[bi * 2] ?? 0) * localScale;
-              const yHigh = localBaseY - (env.minMaxBins[bi * 2 + 1] ?? 0) * localScale;
-              if (!started) {
-                ctx.moveTo(bx, yLow);
-                ctx.lineTo(bx, yHigh);
-                started = true;
-              } else {
-                ctx.lineTo(bx, yLow);
-                ctx.lineTo(bx, yHigh);
-              }
-            }
-            ctx.stroke();
-          }
-          ctx.restore();
-
-          // Inset mini bottom axis + 3 ticks (high, mid, low ppm)
-          ctx.strokeStyle = isPrint ? "#000000" : pal.axis;
-          ctx.lineWidth = 0.8;
-          ctx.beginPath();
-          ctx.moveTo(innerL, innerB);
-          ctx.lineTo(innerR, innerB);
-          ctx.stroke();
-          ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
-          ctx.font = '500 8.5px "JetBrains Mono", monospace';
-          ctx.textBaseline = "top";
-          const midPpm = 0.5 * (hi + lo);
-          const insetDec = hi - lo < 0.2 ? 3 : 2;
-          ctx.textAlign = "left";
-          ctx.fillText(hi.toFixed(insetDec), innerL, innerB + 2);
-          ctx.textAlign = "center";
-          ctx.fillText(midPpm.toFixed(insetDec), innerL + innerW * 0.5, innerB + 2);
-          ctx.textAlign = "right";
-          ctx.fillText(lo.toFixed(insetDec), innerR, innerB + 2);
-
-          // Resize corner grip (non-print)
-          if (!isPrint) {
-            ctx.strokeStyle = isDark ? "rgba(236, 238, 242, 0.35)" : "rgba(17, 18, 20, 0.28)";
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(ix + iw - 9, iy + ih - 2);
-            ctx.lineTo(ix + iw - 2, iy + ih - 9);
-            ctx.moveTo(ix + iw - 5, iy + ih - 2);
-            ctx.lineTo(ix + iw - 2, iy + ih - 5);
-            ctx.stroke();
-          }
-
-          ctx.restore();
-          insetHits.push({
-            inset,
-            x: ix,
-            y: iy,
-            w: iw,
-            h: ih,
-            headerH,
-            closeX,
-            closeY,
-            closeSize,
-            resizeSize,
-          });
-        }
-      }
-      zoomInsetHitsRef.current = insetHits;
+      zoomInsetHitsRef.current = drawInsets(ctx, cssW, false);
 
       if (boxZoomDragRef.current) {
         const drag = boxZoomDragRef.current;
@@ -4761,8 +5129,33 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       return { ppmLeft: clampedLeft, ppmRight: clampedLeft - span };
     };
 
+    const paneAt = (yCss: number): SplitPane | null =>
+      stackModeRef.current === "split"
+        ? (splitPanesRef.current.find((p) => yCss >= p.top && yCss < p.bottom) ?? null)
+        : null;
+    /** The pane under the pointer, if it has a ppm window of its own. */
+    const hoveredOwnPane = (): SplitPane | null =>
+      splitPanesRef.current.find((p) => p.id === hoverPaneIdRef.current && !p.linked) ?? null;
+    const setPaneWindow = (pane: SplitPane, left: number, right: number): void => {
+      if (pane.linked) {
+        const s = stateRef.current;
+        callbacksRef.current.onUpdateState(clampPpmWindow(left, right, s.fullPpmLeft, s.fullPpmRight));
+        return;
+      }
+      const w = clampPpmWindow(left, right, pane.fullLeft, pane.fullRight);
+      paneWindowsRef.current.set(pane.id, { left: w.ppmLeft, right: w.ppmRight });
+      layer0DirtyRef.current = true;
+      scheduler.markDirty();
+    };
+
     const detachTrackpad = attachSpectraTrackpadNormalizer(canvas, {
       onPanPpmFraction: (deltaFrac) => {
+        const own = hoveredOwnPane();
+        if (own) {
+          const move = -deltaFrac * (own.ppmLeft - own.ppmRight) * 0.75;
+          setPaneWindow(own, own.ppmLeft + move, own.ppmRight + move);
+          return;
+        }
         const s = stateRef.current;
         const span = s.ppmLeft - s.ppmRight;
         const shift = -deltaFrac * span * 0.75;
@@ -4772,6 +5165,15 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       },
       onZoomX: (factor, clientX) => {
         const rect = cachedRectRef.current;
+        const own = hoveredOwnPane();
+        if (own) {
+          const at = (clientX - rect.left - PAD_LEFT) / Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT);
+          const ownSpan = own.ppmLeft - own.ppmRight;
+          const newSpan = Math.max(MIN_BOX_ZOOM_SPAN_PPM, Math.min(own.fullLeft - own.fullRight, ownSpan / factor));
+          const left = own.ppmLeft - at * ownSpan + at * newSpan;
+          setPaneWindow(own, left, left - newSpan);
+          return;
+        }
         const anchorPpm = xToPpm(clientX - rect.left, rect.width);
         const s = stateRef.current;
         const curLeft = envelopeRef.current?.ppmLeft ?? s.ppmLeft;
@@ -4786,6 +5188,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         );
       },
       onScaleY: (factor) => {
+        const paneId = hoverPaneIdRef.current;
+        if (paneId !== null && splitPanesRef.current.some((p) => p.id === paneId)) {
+          const cur = paneYScaleRef.current.get(paneId) ?? 1;
+          paneYScaleRef.current.set(paneId, Math.max(0.15, Math.min(64, cur * factor)));
+          layer0DirtyRef.current = true;
+          scheduler.markDirty();
+          return;
+        }
         const s = stateRef.current;
         const nextY = Math.max(0.15, Math.min(64, s.yScale * factor));
         callbacksRef.current.onUpdateState({ yScale: nextY });
@@ -4943,7 +5353,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       // Check top bias/slope diamond first
       for (let i = regs.length - 1; i >= 0; i--) {
         const r = regs[i]!;
-        if (Math.hypot(xCss - r.topHandleX, yCss - r.topHandleY) <= tol) {
+        if (
+          displayPrefsRef.current.showIntegralCurves &&
+          Math.hypot(xCss - r.topHandleX, yCss - r.topHandleY) <= tol
+        ) {
           return { region: r, part: "bias" };
         }
       }
@@ -5066,7 +5479,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     };
 
     const openIntegralCalPopover = (box: IntegralBadgeBox, rect: { width: number; height: number }): void => {
-      setCalDraft(box.currentH.toFixed(1));
+      setCalDraft(Math.abs(box.currentH).toFixed(1));
       setCalPopover({
         id: box.id,
         label: box.label,
@@ -5164,6 +5577,60 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
     };
 
+    // Panes above the active spectrum: drag pans, Box Zoom selects a range, double click resets.
+    const onPanePointerDown = (e: PointerEvent): void => {
+      const rect = cachedRectRef.current;
+      const pane = paneAt(e.clientY - rect.top);
+      hoverPaneIdRef.current = pane?.id ?? null;
+      if (!pane) return;
+      e.stopImmediatePropagation();
+      if (e.button !== 0 || paneDragRef.current) return;
+      canvas.setPointerCapture(e.pointerId);
+      const x = e.clientX - rect.left;
+      paneDragRef.current = { pointerId: e.pointerId, pane, startX: x, curX: x, zoom: stateRef.current.boxZoomActive };
+    };
+    const onPanePointerMove = (e: PointerEvent): void => {
+      const rect = cachedRectRef.current;
+      const drag = paneDragRef.current;
+      if (!drag) {
+        if (e.buttons === 0) hoverPaneIdRef.current = paneAt(e.clientY - rect.top)?.id ?? null;
+        return;
+      }
+      e.stopImmediatePropagation();
+      if (drag.pointerId !== e.pointerId) return;
+      drag.curX = e.clientX - rect.left;
+      if (drag.zoom) {
+        scheduler.markDirty();
+        return;
+      }
+      const { pane } = drag;
+      const move =
+        ((drag.curX - drag.startX) / Math.max(1, rect.width - PAD_LEFT - PAD_RIGHT)) * (pane.ppmLeft - pane.ppmRight);
+      if (move !== 0) setPaneWindow(pane, pane.ppmLeft + move, pane.ppmRight + move);
+    };
+    const onPanePointerEnd = (e: PointerEvent): void => {
+      const drag = paneDragRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      e.stopImmediatePropagation();
+      paneDragRef.current = null;
+      if (drag.zoom && e.type === "pointerup" && Math.abs(drag.curX - drag.startX) > 4) {
+        const w = Math.max(1, cachedRectRef.current.width - PAD_LEFT - PAD_RIGHT);
+        const { pane } = drag;
+        const toPpm = (x: number): number => pane.ppmLeft - ((x - PAD_LEFT) / w) * (pane.ppmLeft - pane.ppmRight);
+        setPaneWindow(pane, toPpm(Math.min(drag.startX, drag.curX)), toPpm(Math.max(drag.startX, drag.curX)));
+      }
+      scheduler.markDirty();
+    };
+    const onPaneDoubleClick = (e: MouseEvent): void => {
+      const pane = paneAt(e.clientY - cachedRectRef.current.top);
+      if (!pane) return;
+      if (pane.linked) setPaneWindow(pane, stateRef.current.fullPpmLeft, stateRef.current.fullPpmRight);
+      paneYScaleRef.current.delete(pane.id);
+      paneWindowsRef.current.delete(pane.id);
+      layer0DirtyRef.current = true;
+      scheduler.markDirty();
+    };
+
     const onPointerDown = (e: PointerEvent): void => {
       setRefPopover(null);
       setCalPopover(null);
@@ -5259,6 +5726,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         !s.integrateActive &&
         !pivotPickModeRef.current &&
         !manualPeakModeRef.current &&
+        !insetArmedRef.current &&
         !baselineSplineModeRef.current;
 
       // Right-click deletion is handled exclusively in `onContextMenu` so long holds or
@@ -5402,7 +5870,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
 
       // Check interactive Integral Bounds (left/right edge handles) & Bias/Slope tilt handles
-      if (isNeutralMode && e.button === 0 && !e.altKey && isProtonSpectrum(s.nucleus)) {
+      if (isNeutralMode && e.button === 0 && !e.altKey) {
         const ih = findIntegralHandleAt(xCss, yCss, touchOrPen);
         if (ih) {
           canvas.setPointerCapture(e.pointerId);
@@ -5432,7 +5900,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
 
       // Alt+drag spawns an on-canvas WYSIWYG zoom inset box (outside Phase HUD)
-      if (!assignModeRef.current && !chromatogramOverlayRef.current && e.altKey && e.button === 0 && s.activeHud !== "phase") {
+      if (!assignModeRef.current && !chromatogramOverlayRef.current && (e.altKey || insetArmedRef.current) && e.button === 0 && s.activeHud !== "phase") {
+        setInsetArmed(false);
         canvas.setPointerCapture(e.pointerId);
         boxZoomDragRef.current = {
           pointerId: e.pointerId,
@@ -5445,9 +5914,9 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         return;
       }
 
-      // Check clickable integral calibration badge (1H spectra only, when not in assign/phase/zoom mode)
+      // Check clickable integral calibration badge (when not in assign/phase/zoom mode)
       const hitBadge =
-        isNeutralMode && isProtonSpectrum(s.nucleus)
+        isNeutralMode
           ? findIntegralBadgeAt(xCss, yCss, touchOrPen ? 6 : 0)
           : null;
       if (hitBadge && !touchOrPen) {
@@ -5565,7 +6034,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 callbacksRef.current.onSelectMultiplet?.(hitMultiplet.id);
                 return;
               }
-              if (hitBadge && isProtonSpectrum(curState.nucleus)) {
+              if (hitBadge) {
                 triggerOsiHaptic("medium");
                 openIntegralCalPopover(hitBadge, curRect);
                 return;
@@ -5578,7 +6047,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                     openIntegralCalPopover(matchingBox, curRect);
                   } else {
                     const normH = multipletNormalizedH(hitMultiplet) ?? 1.0;
-                    setCalDraft(normH.toFixed(1));
+                    setCalDraft(Math.abs(normH).toFixed(1));
                     setCalPopover({
                       id: hitMultiplet.id,
                       label: multipletDisplayLabel(hitMultiplet),
@@ -6022,8 +6491,18 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           if (Math.abs(drag.curX - drag.startX) < 6) {
             const rawPpm = xToPpm(drag.curX, rect.width);
             const snapped = snapToLocalExtremum(envelopeRef.current, rawPpm, plotW, stateRef.current.nucleus);
-            callbacksRef.current.onAddManualPeak?.(snapped.ppm);
-            notifyClassifyMultipletForPpm(snapped.ppm, { kind: "add", ppm: snapped.ppm });
+            // Clicking a peak that is already picked removes it (toggle).
+            const ppmPerPx = Math.abs(xToPpm(PAD_LEFT, rect.width) - xToPpm(PAD_LEFT + plotW, rect.width)) / plotW;
+            const picked = (manualPeaksRef.current ?? [])
+              .filter((pk) => Number.isFinite(pk.ppm) && Math.abs(pk.ppm - snapped.ppm) <= 2 * ppmPerPx)
+              .sort((a, b) => Math.abs(a.ppm - snapped.ppm) - Math.abs(b.ppm - snapped.ppm))[0];
+            if (picked) {
+              callbacksRef.current.onDeleteManualPeak?.(picked.id);
+              notifyClassifyMultipletForPpm(picked.ppm, { kind: "remove", id: picked.id });
+            } else {
+              callbacksRef.current.onAddManualPeak?.(snapped.ppm);
+              notifyClassifyMultipletForPpm(snapped.ppm, { kind: "add", ppm: snapped.ppm });
+            }
           } else {
             const clampedX1 = Math.max(PAD_LEFT, Math.min(rect.width - PAD_RIGHT, drag.startX));
             const clampedX2 = Math.max(PAD_LEFT, Math.min(rect.width - PAD_RIGHT, drag.curX));
@@ -6084,8 +6563,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         if (!cancelled && !activePan.moved && isTouchOrPen(activePan.pointerType)) {
           const rect = cachedRectRef.current;
           const xCss = e.clientX - rect.left;
-          const s = stateRef.current;
-          if (badgeTap && !assignModeRef.current && isProtonSpectrum(s.nucleus)) {
+          if (badgeTap && !assignModeRef.current) {
             triggerOsiHaptic("selection");
             openIntegralCalPopover(badgeTap, rect);
             lastTouchTap = null;
@@ -6154,7 +6632,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                 ppmHigh: hi,
                 ppmLow: lo,
                 xNorm: [0.04, 0.34, 0.62][slot] ?? 0.04,
-                yNorm: 0.04 + Math.floor(existing.length / 3) * 0.08,
+                yNorm: 0.1 + Math.floor(existing.length / 3) * 0.08,
                 wNorm: 0.34,
                 hNorm: 0.34,
                 title: `δ ${hi.toFixed(2)}–${lo.toFixed(2)} ppm`,
@@ -6250,6 +6728,12 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
     window.addEventListener("keydown", onShiftKeyChange);
     window.addEventListener("keyup", onShiftKeyChange);
     canvas.addEventListener("contextmenu", onContextMenu);
+    // Registered first, so that they can keep events in the upper panes from the handlers below.
+    canvas.addEventListener("pointerdown", onPanePointerDown);
+    canvas.addEventListener("pointermove", onPanePointerMove);
+    canvas.addEventListener("pointerup", onPanePointerEnd);
+    canvas.addEventListener("pointercancel", onPanePointerEnd);
+    canvas.addEventListener("dblclick", onPaneDoubleClick);
     canvas.addEventListener("pointerdown", onPointerDown);
     canvas.addEventListener("pointermove", onPointerMove);
     canvas.addEventListener("pointerup", onPointerUp);
@@ -6264,6 +6748,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       window.removeEventListener("keyup", onShiftKeyChange);
       detachTrackpad();
       canvas.removeEventListener("contextmenu", onContextMenu);
+      canvas.removeEventListener("pointerdown", onPanePointerDown);
+      canvas.removeEventListener("pointermove", onPanePointerMove);
+      canvas.removeEventListener("pointerup", onPanePointerEnd);
+      canvas.removeEventListener("pointercancel", onPanePointerEnd);
+      canvas.removeEventListener("dblclick", onPaneDoubleClick);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerup", onPointerUp);
@@ -6441,43 +6930,6 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         </div>
       )}
 
-      {!assignMode && !printPreviewLock && !chromatogramOverlay && displayPrefs.baselineMode === "fixed" && (
-        <div
-          className="spectra-baseline-rail"
-          onPointerDown={(e) => e.stopPropagation()}
-          title="Fixed baseline height (% from bottom). Double-click label to reset."
-        >
-          <button
-            type="button"
-            className="spectra-baseline-rail-val"
-            title={`Click to reset baseline to ${isDeptActive ? 50 : 12}%`}
-            onClick={() =>
-              updateDisplayPrefs(
-                isDeptActive ? { deptBaselineOffsetPct: 50 } : { baselineOffsetPct: 12 },
-              )
-            }
-          >
-            {Math.round(currentBaselineOffsetPct)}%
-          </button>
-          <input
-            type="range"
-            className="spectra-baseline-rail-slider"
-            min={0}
-            max={90}
-            step={1}
-            value={currentBaselineOffsetPct}
-            aria-label="Fixed baseline vertical position percent"
-            onChange={(e) => {
-              const nextVal = Math.max(0, Math.min(90, Number(e.target.value)));
-              updateDisplayPrefs(
-                isDeptActive ? { deptBaselineOffsetPct: nextVal } : { baselineOffsetPct: nextVal },
-              );
-            }}
-          />
-          <span className="spectra-baseline-rail-tag">0</span>
-        </div>
-      )}
-
       {/* Manual Shift Reference popover */}
       {!assignMode && refPopover && (
         <form
@@ -6521,8 +6973,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
         </form>
       )}
 
-      {/* Integral H calibration popover */}
-      {!assignMode && isProtonSpectrum(state.nucleus) && calPopover && (
+      {/* Integral calibration popover */}
+      {!assignMode && calPopover && (
         <form
           className="spectra-inline-popover"
           style={{ left: calPopover.x, top: calPopover.y }}
@@ -6535,7 +6987,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             setCalPopover(null);
           }}
         >
-          <div className="popover-section-title">Calibrate {calPopover.label} Integral (H)</div>
+          <div className="popover-section-title">Set {calPopover.label} integral to</div>
           <input
             autoFocus
             type="number"
@@ -6543,7 +6995,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             min="0.01"
             className="mono-input"
             value={calDraft}
-            aria-label="Reference proton count"
+            aria-label="Reference integral value"
             onChange={(e) => setCalDraft(e.target.value)}
             onKeyDown={(e) => {
               e.stopPropagation();
@@ -6555,7 +7007,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               Cancel
             </button>
             <button type="submit" className="primary-btn">
-              Set H
+              Set
             </button>
           </div>
         </form>
@@ -6776,13 +7228,13 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                       <span>Line width: {displayPrefs.traceLineWidth.toFixed(2)} px</span>
                       <input
                         type="range"
-                        min={0.75}
+                        min={0.5}
                         max={3.0}
                         step={0.05}
                         value={displayPrefs.traceLineWidth}
                         onChange={(e) =>
                           updateDisplayPrefs({
-                            traceLineWidth: Math.max(0.75, Math.min(3.0, Number(e.target.value))),
+                            traceLineWidth: Math.max(0.5, Math.min(3.0, Number(e.target.value))),
                           })
                         }
                       />
@@ -6790,6 +7242,36 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                   </div>
 
                   <div className="spectra-display-section">
+                    <div className="spectra-display-row">
+                      <span
+                        className="spectra-display-label"
+                        title="Fixed keeps peak heights when you move along the ppm axis. Auto refits them to the tallest visible peak."
+                      >
+                        Height When Moving
+                      </span>
+                      <div className="spectra-seg-group" role="group" aria-label="Peak height when moving along the axis">
+                        <button
+                          type="button"
+                          className={`spectra-seg-btn ${displayPrefs.panIntensityMode === "fixed" ? "is-active" : ""}`}
+                          onClick={() => {
+                            updateDisplayPrefs({ panIntensityMode: "fixed" });
+                            requestBinaryFrame.current?.();
+                          }}
+                        >
+                          Fixed
+                        </button>
+                        <button
+                          type="button"
+                          className={`spectra-seg-btn ${displayPrefs.panIntensityMode === "auto" ? "is-active" : ""}`}
+                          onClick={() => {
+                            updateDisplayPrefs({ panIntensityMode: "auto" });
+                            requestBinaryFrame.current?.();
+                          }}
+                        >
+                          Auto
+                        </button>
+                      </div>
+                    </div>
                     <div className="spectra-display-row">
                       <span className="spectra-display-label">Baseline Anchor</span>
                       <div className="spectra-seg-group" role="group" aria-label="Baseline anchor mode">
@@ -7185,7 +7667,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             >
               <kbd>I</kbd> Integrate
             </button>
-            <button type="button" className="pill-action" onClick={onFullSpectrum}>
+            <button
+              type="button"
+              className="pill-action"
+              onClick={() => {
+                paneWindowsRef.current.clear();
+                paneYScaleRef.current.clear();
+                layer0DirtyRef.current = true;
+                schedulerRef.current?.markDirty();
+                onFullSpectrum();
+              }}
+            >
               <kbd>F</kbd> Full
             </button>
             <button
@@ -7203,6 +7695,24 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               title="Box Zoom (sticky — Esc exits) (Z)"
             >
               <kbd>Z</kbd> Box Zoom
+            </button>
+            <button
+              type="button"
+              className={`pill-action ${insetArmed ? "is-active" : ""}`}
+              aria-pressed={insetArmed}
+              onClick={() => {
+                clearManualPeakIfActive();
+                setInsetArmed(!insetArmed);
+                onUpdateState({
+                  boxZoomActive: false,
+                  manualRefActive: false,
+                  integrateActive: false,
+                  activeHud: "none",
+                });
+              }}
+              title="Zoom inset: click, then drag across the signals to enlarge (or Alt+drag)"
+            >
+              Inset
             </button>
             <button
               type="button"

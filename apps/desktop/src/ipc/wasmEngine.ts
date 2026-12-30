@@ -5,6 +5,7 @@
  * Same command names, arguments and replies as the native plugin. The one difference: a page has
  * no file system, so commands that open a `path` also get the file's contents.
  */
+import { downloadEngine } from "./engineDownload";
 import { osiPlatform } from "./osiBridge";
 
 type Engine = typeof import("@bondsmith/wasm-engine");
@@ -32,7 +33,8 @@ let engine: Promise<Engine> | null = null;
 function loadEngine(): Promise<Engine> {
   engine ??= import("@bondsmith/wasm-engine")
     .then(async (module) => {
-      await module.default();
+      const engineUrl = new URL("../wasm/bondsmith_wasm_bg.wasm", import.meta.url).href;
+      await downloadEngine(engineUrl, (bytes) => module.default({ module_or_path: bytes as BufferSource }));
       return module;
     })
     .catch((err: unknown) => {

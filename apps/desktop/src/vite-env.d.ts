@@ -11,7 +11,7 @@ interface ImportMetaEnv {
  */
 declare module "@bondsmith/wasm-engine" {
   /** Downloads and starts the module. */
-  export default function init(): Promise<unknown>;
+  export default function init(options?: { module_or_path: BufferSource }): Promise<unknown>;
   export function dispatch_json(cmd: string, argsJson: string): string;
   export function dispatch_binary(cmd: string, argsJson: string): Uint8Array<ArrayBuffer>;
 }

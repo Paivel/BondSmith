@@ -48,10 +48,10 @@ use nmr_dsp::impurities::{
 use nmr_dsp::multiplet::classify_multiplet_with_max_j;
 use nmr_dsp::{
     Apodization, AutoPhaseMethod, BaselineMethod, BaselineResult, DEFAULT_LP_ORDER,
-    DigitalFilterMode, DspRecipe1D, ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D,
+    DigitalFilterMode, DspRecipe1D, ExperimentalFormatInput, ExperimentalStyle,
     LinearPredictionMode, MAX_LP_1D_BACKWARD_POINTS, MAX_LP_1D_FORWARD_POINTS, MAX_LP_1D_ORDER,
     MinMaxPyramid, Multiplet1D, MultipletConfig, NMR1_FLAG_BASELINE_APPLIED, PhaseParams,
-    Pipeline1D, Processed1D, analyze_multiplets, calibrate_integrals, format_experimental_1d,
+    Pipeline1D, Processed1D, analyze_multiplets, format_experimental_1d, format_signal,
     integrate_region, is_phase_edited_pulprog, parse_solvent, pick_peaks_1d, solvent_entry,
     wrap_deg_180,
 };
@@ -515,6 +515,9 @@ pub struct MultipletDto {
     pub bias: f64,
     #[serde(default)]
     pub slope: f64,
+    /// The signal as written in the experimental text, e.g. `7.48 (d, J = 8.3 Hz, 6H)`.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// Downsampled 1D NMR trace across any compound in the study (for Overlay & 2D Projections).
@@ -1322,6 +1325,10 @@ pub struct EngineCore {
     pub extra_spectra: Vec<CompoundSpectrumRecord>,
     /// When a non-1D spectrum (2D NMR or LC-MS) in `extra_spectra` is selected, holds its ID.
     pub active_extra_spectrum_id: Option<String>,
+    /// Display order of spectra per compound id. The active 1D spectrum is stored apart from the
+    /// others, so without this the list would be reshuffled on every switch. New spectra are
+    /// appended when they are first listed, hence the interior mutability.
+    pub spectrum_order: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
     /// Every compound of the open study. The ACTIVE slot's live state lives on `EngineCore`.
     pub slots: Vec<CompoundSlot>,
     pub active_slot: usize,
@@ -1652,6 +1659,7 @@ impl EngineCore {
             persisted_spectrum: None,
             extra_spectra: Vec::new(),
             active_extra_spectrum_id: None,
+            spectrum_order: std::sync::Mutex::new(BTreeMap::new()),
             slots: vec![CompoundSlot {
                 id: "cmpd_001".into(),
                 label: "Acetylsalicylic Acid (1a)".into(),
@@ -4711,7 +4719,163 @@ impl EngineCore {
 
     /// Lists all spectra attached to `compound_id` (or the active compound when `None`), covering
     /// `1H`, `13C`, `DEPT-135`, `19F`, `31P`, 2D (`HSQC`/`HMBC`/`COSY`/`NOESY`), and `LC-MS`.
+    ///
+    /// The order is stable: it does not depend on which spectrum is selected.
     pub fn list_compound_spectra(
+        &self,
+        compound_id: Option<&str>,
+    ) -> Result<Vec<CompoundSpectrumSummaryDto>, String> {
+        let idx = match compound_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => self.slot_index(cid)?,
+            None => self.active_slot,
+        };
+        let mut out = self.collect_compound_spectra(compound_id)?;
+        let mut orders = self
+            .spectrum_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let order = orders.entry(self.slots[idx].id.clone()).or_default();
+        order.retain(|id| out.iter().any(|s| s.id == *id));
+        for s in &out {
+            if !order.contains(&s.id) {
+                order.push(s.id.clone());
+            }
+        }
+        out.sort_by_key(|s| order.iter().position(|id| *id == s.id));
+        Ok(out)
+    }
+
+    /// Moves a spectrum within its compound or to another one, placing it before `before_id`
+    /// (or last). Returns the id of the moved spectrum, which is new when the compound changed.
+    pub fn move_spectrum(
+        &mut self,
+        spectrum_id: &str,
+        source_compound_id: &str,
+        target_compound_id: &str,
+        before_id: Option<&str>,
+    ) -> Result<String, String> {
+        let spectrum_id = spectrum_id.trim();
+        let source_idx = self.slot_index(source_compound_id.trim())?;
+        let target_idx = self.slot_index(target_compound_id.trim())?;
+        let source_cid = self.slots[source_idx].id.clone();
+        let target_cid = self.slots[target_idx].id.clone();
+        if !self
+            .list_compound_spectra(Some(&source_cid))?
+            .iter()
+            .any(|s| s.id == spectrum_id)
+        {
+            return Err(format!("spectrum `{spectrum_id}` not found on compound `{source_cid}`"));
+        }
+
+        let moved_id = if source_idx == target_idx {
+            spectrum_id.to_owned()
+        } else {
+            let known: Vec<String> = self
+                .list_compound_spectra(Some(&target_cid))?
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            self.push_study_undo("Move spectrum to another compound");
+            self.copy_spectrum_to_compound(&format!("{source_cid}::{spectrum_id}"), &target_cid)?;
+            let new_id = self
+                .list_compound_spectra(Some(&target_cid))?
+                .into_iter()
+                .map(|s| s.id)
+                .find(|id| !known.contains(id))
+                .ok_or_else(|| "moved spectrum was not attached to the target compound".to_owned())?;
+            self.detach_spectrum(source_idx, spectrum_id);
+            new_id
+        };
+
+        let mut ids: Vec<String> = self
+            .list_compound_spectra(Some(&target_cid))?
+            .into_iter()
+            .map(|s| s.id)
+            .filter(|id| *id != moved_id)
+            .collect();
+        let at = before_id
+            .and_then(|b| ids.iter().position(|id| id == b.trim()))
+            .unwrap_or(ids.len());
+        ids.insert(at, moved_id.clone());
+        self.spectrum_order
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(target_cid, ids);
+        self.mark_dirty();
+        Ok(moved_id)
+    }
+
+    /// Removes a spectrum with its analysis from any compound, as one undoable step.
+    pub fn remove_spectrum(&mut self, spectrum_id: &str, compound_id: &str) -> Result<(), String> {
+        let spectrum_id = spectrum_id.trim();
+        let idx = self.slot_index(compound_id.trim())?;
+        let cid = self.slots[idx].id.clone();
+        let spectrum = self
+            .list_compound_spectra(Some(&cid))?
+            .into_iter()
+            .find(|s| s.id == spectrum_id)
+            .ok_or_else(|| format!("spectrum `{spectrum_id}` not found on compound `{cid}`"))?;
+        self.push_study_undo(format!("Remove spectrum {}", spectrum.name));
+        self.detach_spectrum(idx, spectrum_id);
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Removes a spectrum from any compound without an undo step of its own. If it was the
+    /// compound's current 1D spectrum, another live 1D spectrum takes its place.
+    fn detach_spectrum(&mut self, slot_idx: usize, spectrum_id: &str) {
+        if slot_idx == self.active_slot {
+            let was_primary = self.bruker.as_ref().is_some_and(|s| s.spectrum_id == spectrum_id)
+                || self.persisted_spectrum.as_ref().is_some_and(|s| s.meta.id == spectrum_id);
+            self.assignments.retain(|l| l.spectrum_id != spectrum_id);
+            self.extra_spectra.retain(|e| e.id != spectrum_id);
+            if self.active_extra_spectrum_id.as_deref() == Some(spectrum_id) {
+                self.active_extra_spectrum_id = None;
+            }
+            if was_primary {
+                self.bruker = None;
+                self.persisted_spectrum = None;
+                self.multiplets.clear();
+                self.manual_peaks.clear();
+                self.calibration_factor = None;
+                self.integral_biases.clear();
+                if let Some(pos) = self.extra_spectra.iter().position(|e| e.live_1d.is_some()) {
+                    let next = self.extra_spectra.remove(pos);
+                    self.bruker = next.live_1d;
+                    self.calibration_factor = infer_calibration_scale(&next.multiplets);
+                    self.multiplets = next.multiplets;
+                    self.manual_peaks = next.manual_peaks;
+                }
+                self.sync_nmr1_snapshot();
+            }
+            return;
+        }
+        let slot = &mut self.slots[slot_idx];
+        let was_primary = slot.bruker.as_ref().is_some_and(|s| s.spectrum_id == spectrum_id)
+            || slot.persisted_spectrum.as_ref().is_some_and(|s| s.meta.id == spectrum_id);
+        slot.assignments.retain(|l| l.spectrum_id != spectrum_id);
+        slot.extra_spectra.retain(|e| e.id != spectrum_id);
+        if slot.active_extra_spectrum_id.as_deref() == Some(spectrum_id) {
+            slot.active_extra_spectrum_id = None;
+        }
+        if was_primary {
+            slot.bruker = None;
+            slot.persisted_spectrum = None;
+            slot.multiplets.clear();
+            slot.manual_peaks.clear();
+            slot.calibration_factor = None;
+            slot.integral_biases.clear();
+            if let Some(pos) = slot.extra_spectra.iter().position(|e| e.live_1d.is_some()) {
+                let next = slot.extra_spectra.remove(pos);
+                slot.bruker = next.live_1d;
+                slot.calibration_factor = infer_calibration_scale(&next.multiplets);
+                slot.multiplets = next.multiplets;
+                slot.manual_peaks = next.manual_peaks;
+            }
+        }
+    }
+
+    fn collect_compound_spectra(
         &self,
         compound_id: Option<&str>,
     ) -> Result<Vec<CompoundSpectrumSummaryDto>, String> {
@@ -5207,6 +5371,10 @@ impl EngineCore {
             compound.meta.characterization = slot.characterization.clone();
             compound.meta.salt_forms = slot.salt_forms.clone();
             compound.meta.spectrum_views = slot.spectrum_views.clone();
+            compound.meta.spectrum_order = self
+                .list_compound_spectra(Some(&slot.id))
+                .map(|list| list.into_iter().map(|s| s.id).collect())
+                .unwrap_or_default();
 
             for extra_rec in extra_spectra {
                 let mut rec = spectrum_record_from_compound_extra(extra_rec);
@@ -5766,8 +5934,10 @@ impl EngineCore {
             }
         }
         let mut slots = Vec::with_capacity(order.len());
+        let mut spectrum_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for id in order {
-            if let Some(c) = study.compounds.remove(&id) {
+            if let Some(mut c) = study.compounds.remove(&id) {
+                spectrum_order.insert(id.clone(), std::mem::take(&mut c.meta.spectrum_order));
                 let label = study
                     .manifest
                     .compound_labels
@@ -5875,6 +6045,7 @@ impl EngineCore {
         {
             self.active_style_id = first.scene.style_id.clone();
         }
+        self.spectrum_order = std::sync::Mutex::new(spectrum_order);
         self.slots = slots;
         self.scene = SceneGraph::new(&self.active_style_id);
         self.undo_stack.clear();
@@ -7604,6 +7775,14 @@ impl EngineCore {
             }
         }
 
+        // Automatic integration makes sense for protons only. On other nuclei auto-pick marks the
+        // signals, and the user integrates by hand the ones worth comparing.
+        if !is_1h {
+            for m in &mut records {
+                m.n_h = None;
+            }
+        }
+
         let active_sid = self.active_1d_spectrum_id().map(str::to_owned);
         if mark_dirty {
             self.push_nmr_undo("Auto-analyze 1D multiplets");
@@ -7631,12 +7810,32 @@ impl EngineCore {
             .unwrap_or(400.0)
     }
 
+    fn active_nucleus(&self) -> &str {
+        self.bruker
+            .as_ref()
+            .map(|s| s.exp.acqus.nuc1.as_str())
+            .or_else(|| self.persisted_spectrum.as_ref().map(|s| s.meta.nucleus.as_str()))
+            .unwrap_or("1H")
+    }
+
+    /// Applies an integral scale. Protons are all integrated; on other nuclei only the signals the
+    /// user has already integrated (and `target`) get a value.
+    fn apply_integral_scale(&mut self, scale: f64, target: Option<usize>) {
+        let all = is_proton_nucleus(self.active_nucleus());
+        for (i, m) in self.multiplets.iter_mut().enumerate() {
+            if all || m.n_h.is_some() || target == Some(i) {
+                m.n_h = Some(m.raw_area * scale).filter(|v| v.is_finite());
+            }
+        }
+    }
+
     #[must_use]
     pub fn get_multiplets(&self) -> Vec<MultipletDto> {
         let sf_mhz = self.active_sf_mhz();
+        let nucleus = self.active_nucleus();
         self.multiplets
             .iter()
-            .map(|m| multiplet_to_dto(m, sf_mhz, self.integral_biases.get(&m.id).copied()))
+            .map(|m| multiplet_to_dto(m, sf_mhz, nucleus, self.integral_biases.get(&m.id).copied()))
             .collect()
     }
 
@@ -7744,6 +7943,15 @@ impl EngineCore {
             }
         }
 
+        // The threshold applies to the whole region: manual peaks below it are unpicked, so that
+        // repeating the drag at a higher level removes what no longer qualifies.
+        let below: Vec<String> = self
+            .manual_peaks
+            .iter()
+            .filter(|pk| pk.ppm >= lo && pk.ppm <= hi && pk.intensity < y_threshold)
+            .map(|pk| pk.id.clone())
+            .collect();
+
         // Prioritize higher intensity peaks when deduplicating nearby maxima within `dedup_tol`,
         // then sort accepted peaks in descending ppm order.
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.total_cmp(&a.0)));
@@ -7755,7 +7963,9 @@ impl EngineCore {
             let near_existing = self
                 .manual_peaks
                 .iter()
-                .any(|existing| (existing.ppm - ppm).abs() <= dedup_tol);
+                .any(|existing| {
+                    !below.contains(&existing.id) && (existing.ppm - ppm).abs() <= dedup_tol
+                });
             if near_existing {
                 continue;
             }
@@ -7768,7 +7978,7 @@ impl EngineCore {
             accepted.push((ppm, intensity));
         }
 
-        if accepted.is_empty() {
+        if accepted.is_empty() && below.is_empty() {
             return Ok(self.list_manual_peaks());
         }
 
@@ -7778,6 +7988,7 @@ impl EngineCore {
             accepted.len(),
             if accepted.len() == 1 { "" } else { "s" }
         ));
+        self.manual_peaks.retain(|pk| !below.contains(&pk.id));
         for (ppm, intensity) in accepted {
             self.manual_peaks.push(ManualPeakDto {
                 id: format!("pk_{}", Uuid::now_v7()),
@@ -7907,17 +8118,8 @@ impl EngineCore {
         let old_raw_area = self.multiplets[pos].raw_area;
         let old_n_h = self.multiplets[pos].n_h;
         let calibration_scale = old_n_h
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .and_then(|nh| {
-                (old_raw_area.is_finite() && old_raw_area > 1e-30).then(|| nh / old_raw_area)
-            })
-            .or_else(|| {
-                self.multiplets.iter().find_map(|other| {
-                    let nh = other.n_h.filter(|v| v.is_finite() && *v > 0.0)?;
-                    (other.raw_area.is_finite() && other.raw_area > 1e-30)
-                        .then(|| nh / other.raw_area)
-                })
-            });
+            .and_then(|nh| integral_scale(nh, old_raw_area))
+            .or_else(|| infer_calibration_scale(&self.multiplets));
 
         self.push_nmr_undo(format!("Edit multiplet {}", spec.id));
 
@@ -7951,9 +8153,9 @@ impl EngineCore {
                     m.raw_area = region.raw_area;
                     if spec.normalized_h.is_none()
                         && let Some(scale) = calibration_scale
-                        && (old_n_h.is_some() || !is_carbon_nucleus(&session.exp.acqus.nuc1))
+                        && (old_n_h.is_some() || is_proton_nucleus(&session.exp.acqus.nuc1))
                     {
-                        let rescaled = (region.raw_area * scale).max(0.0);
+                        let rescaled = region.raw_area * scale;
                         if rescaled.is_finite() {
                             m.n_h = Some(rescaled);
                         }
@@ -8028,10 +8230,9 @@ impl EngineCore {
                         m.raw_area = region.raw_area;
                         if spec.normalized_h.is_none()
                             && let Some(scale) = calibration_scale
-                            && (old_n_h.is_some()
-                                || !is_carbon_nucleus(&session.exp.acqus.nuc1))
+                            && (old_n_h.is_some() || is_proton_nucleus(&session.exp.acqus.nuc1))
                         {
-                            let rescaled = (region.raw_area * scale).max(0.0);
+                            let rescaled = region.raw_area * scale;
                             if rescaled.is_finite() {
                                 m.n_h = Some(rescaled);
                             }
@@ -8076,10 +8277,7 @@ impl EngineCore {
         self.push_nmr_undo(format!("Merge {} multiplets", indices.len()));
 
         // Determine existing integral calibration scale before mutating.
-        let existing_scale = self.multiplets.iter().find_map(|m| {
-            let nh = m.n_h.filter(|v| v.is_finite() && *v > 0.0)?;
-            (m.raw_area.is_finite() && m.raw_area > 1e-30).then(|| nh / m.raw_area)
-        });
+        let existing_scale = infer_calibration_scale(&self.multiplets);
 
         let selected: Vec<MultipletRecord> =
             indices.iter().map(|&i| self.multiplets[i].clone()).collect();
@@ -8138,15 +8336,14 @@ impl EngineCore {
                 );
                 k_start = region.k_start;
                 k_end = region.k_end;
-                let nh = if is_carbon_nucleus(&session.exp.acqus.nuc1) {
-                    None
-                } else {
-                    sum_nh_opt.or_else(|| {
-                        existing_scale
-                            .map(|s| (region.raw_area * s).max(0.0))
-                            .filter(|v| v.is_finite())
-                    })
-                };
+                let integrated = is_proton_nucleus(&session.exp.acqus.nuc1)
+                    || selected.iter().any(|m| m.n_h.is_some());
+                let nh = sum_nh_opt.or_else(|| {
+                    existing_scale
+                        .filter(|_| integrated)
+                        .map(|s| region.raw_area * s)
+                        .filter(|v| v.is_finite())
+                });
                 (region.raw_area, nh)
             } else {
                 (selected.iter().map(|m| m.raw_area).sum(), sum_nh_opt)
@@ -8309,7 +8506,7 @@ impl EngineCore {
 
             let (left_nh, right_nh) = if let Some(total_nh) = orig.n_h {
                 let sum_area = left_reg.raw_area + right_reg.raw_area;
-                if left_reg.raw_area >= 0.0 && right_reg.raw_area >= 0.0 && sum_area > 1e-30 {
+                if left_reg.raw_area * right_reg.raw_area >= 0.0 && sum_area.abs() > 1e-30 {
                     let frac = (left_reg.raw_area / sum_area).clamp(0.0, 1.0);
                     (Some(total_nh * frac), Some(total_nh * (1.0 - frac)))
                 } else {
@@ -8474,43 +8671,28 @@ impl EngineCore {
             _ => "m".to_owned(),
         };
 
-        // Inherit existing integral calibration scale if any multiplet is already calibrated,
-        // unless this is a 13C spectrum. When no integral is calibrated yet on a non-13C spectrum
-        // and `raw_area.abs() > 1e-12`, automatically calibrate so the first manual integral shows
-        // `1.00` right away instead of `—` (Issue #5).
-        let is_c13 = is_carbon_nucleus(&session.exp.acqus.nuc1);
+        // Inherit the existing integral scale if there is one; otherwise the first integral becomes
+        // `1.00` (Issue #5). Integrals are relative numbers on every nucleus and keep their sign, so
+        // 13C and DEPT (negative CH2) work the same way and an empty region reads `0.0`, not `—`.
         let existing_scale = self
             .calibration_factor
             .filter(|s| s.is_finite() && *s > 0.0)
             .or_else(|| infer_calibration_scale(&self.multiplets));
-        let mut auto_cal_scale: Option<f64> = None;
-        let n_h = if is_c13 || !region.raw_area.is_finite() {
-            None
-        } else if let Some(s) = existing_scale {
-            (region.raw_area > 0.0)
-                .then_some(region.raw_area * s)
-                .filter(|v| v.is_finite() && *v > 0.0)
-        } else if region.raw_area.abs() > 1e-12 {
-            let scale = 1.0 / region.raw_area.abs();
-            if scale.is_finite() && scale > 0.0 {
-                auto_cal_scale = Some(scale);
-                Some(1.0)
-            } else {
-                None
-            }
+        let auto_cal_scale: Option<f64> = if existing_scale.is_none() && region.raw_area.abs() > 1e-12 {
+            Some(1.0 / region.raw_area.abs()).filter(|s| s.is_finite() && *s > 0.0)
         } else {
             None
         };
+        let n_h = existing_scale
+            .or(auto_cal_scale)
+            .map(|s| region.raw_area * s)
+            .filter(|v| v.is_finite());
 
         let next_label = next_unused_multiplet_label(&self.multiplets);
         self.push_nmr_undo(format!("Add integral region {hi:.2}..{lo:.2} ppm"));
         if let Some(scale) = auto_cal_scale {
             self.calibration_factor = Some(scale);
-            for m in &mut self.multiplets {
-                m.n_h = (m.raw_area.is_finite() && m.raw_area > 0.0)
-                    .then_some(m.raw_area * scale)
-                    .filter(|v| v.is_finite() && *v > 0.0);
-            }
+            self.apply_integral_scale(scale, None);
         } else if let Some(s) = existing_scale {
             self.calibration_factor = Some(s);
         }
@@ -8571,17 +8753,12 @@ impl EngineCore {
             0.0
         };
 
-        let is_c13 = is_carbon_nucleus(&session.exp.acqus.nuc1);
         let old_raw = self.multiplets[pos].raw_area;
         let old_nh = self.multiplets[pos].n_h;
         let scale = self
             .calibration_factor
             .filter(|s| s.is_finite() && *s > 0.0)
-            .or_else(|| {
-                old_nh.filter(|v| v.is_finite() && *v > 0.0).and_then(|nh| {
-                    (old_raw.is_finite() && old_raw.abs() > 1e-30).then(|| nh / old_raw.abs())
-                })
-            })
+            .or_else(|| old_nh.and_then(|nh| integral_scale(nh, old_raw)))
             .or_else(|| infer_calibration_scale(&self.multiplets));
 
         let (k_start, k_end) = if self.multiplets[pos].k_start < self.multiplets[pos].k_end
@@ -8624,22 +8801,17 @@ impl EngineCore {
         self.multiplets[pos].k_end = k_end;
         self.multiplets[pos].raw_area = new_raw_area;
 
-        if !is_c13 {
-            if let Some(s) = scale {
-                self.calibration_factor = Some(s);
-                self.multiplets[pos].n_h = new_raw_area
-                    .is_finite()
-                    .then(|| (new_raw_area * s).max(0.0));
-                for (i, m) in self.multiplets.iter_mut().enumerate() {
-                    if i != pos && m.n_h.is_none() && m.raw_area.is_finite() && m.raw_area > 0.0 {
-                        m.n_h = Some(m.raw_area * s);
-                    }
+        if let Some(s) = scale {
+            self.calibration_factor = Some(s);
+            self.multiplets[pos].n_h = Some(new_raw_area * s).filter(|v| v.is_finite());
+            if is_proton_nucleus(self.active_nucleus()) {
+                for m in self.multiplets.iter_mut().filter(|m| m.n_h.is_none()) {
+                    m.n_h = Some(m.raw_area * s).filter(|v| v.is_finite());
                 }
-            } else if new_raw_area.is_finite() && new_raw_area.abs() > 1e-12 {
-                let s = 1.0 / new_raw_area.abs();
-                self.calibration_factor = Some(s);
-                self.multiplets[pos].n_h = Some(1.0);
             }
+        } else if new_raw_area.is_finite() && new_raw_area.abs() > 1e-12 {
+            self.calibration_factor = Some(1.0 / new_raw_area.abs());
+            self.multiplets[pos].n_h = Some(new_raw_area.signum());
         }
 
         self.mark_dirty();
@@ -8846,17 +9018,6 @@ impl EngineCore {
         id: &str,
         reference_h: f64,
     ) -> Result<Vec<MultipletDto>, String> {
-        if let Some(session) = self.bruker.as_ref()
-            && is_carbon_nucleus(&session.exp.acqus.nuc1)
-        {
-            return Err("cannot calibrate proton integrals on a 13C spectrum".into());
-        }
-        if self.bruker.is_none()
-            && let Some(spec) = self.persisted_spectrum.as_ref()
-            && is_carbon_nucleus(&spec.meta.nucleus)
-        {
-            return Err("cannot calibrate proton integrals on a 13C spectrum".into());
-        }
         if !(reference_h.is_finite() && reference_h > 0.0) {
             return Err("reference_h must be finite and positive".into());
         }
@@ -8867,34 +9028,17 @@ impl EngineCore {
             .position(|m| m.id.to_string() == target || m.label.as_deref() == Some(target))
             .ok_or_else(|| format!("multiplet `{id}` not found"))?;
         let ref_area = self.multiplets[ref_idx].raw_area;
-        if !ref_area.is_finite() || ref_area <= 1e-30 {
-            return Err(
-                "cannot calibrate integral: target multiplet has zero or non-positive area".into(),
-            );
+        if !ref_area.is_finite() || ref_area.abs() <= 1e-30 {
+            return Err("cannot calibrate integral: target multiplet has zero area".into());
         }
-        let scale = reference_h / ref_area;
+        let scale = reference_h / ref_area.abs();
         if !(scale.is_finite() && scale > 0.0) {
             return Err(
                 "cannot calibrate integral: calibration scale is non-finite or non-positive".into(),
             );
         }
-        self.push_nmr_undo(format!("Calibrate integral {target} = {reference_h:.2}H"));
-        let mut regions: Vec<IntegralRegion1D> = self
-            .multiplets
-            .iter()
-            .map(|m| IntegralRegion1D {
-                k_start: m.k_start,
-                k_end: m.k_end,
-                ppm_high: m.ppm_high,
-                ppm_low: m.ppm_low,
-                raw_area: m.raw_area,
-                normalized_h: m.n_h,
-            })
-            .collect();
-        calibrate_integrals(&mut regions, ref_idx, reference_h);
-        for (m, r) in self.multiplets.iter_mut().zip(regions) {
-            m.n_h = r.normalized_h;
-        }
+        self.push_nmr_undo(format!("Calibrate integral {target} = {reference_h:.2}"));
+        self.apply_integral_scale(scale, Some(ref_idx));
         self.calibration_factor = Some(scale);
         self.mark_dirty();
         Ok(self.get_multiplets())
@@ -8909,7 +9053,7 @@ impl EngineCore {
         let limit = if max_points == 0 {
             2048
         } else {
-            max_points.clamp(256, 8192)
+            max_points.clamp(256, 1 << 20)
         };
         let mut out = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
@@ -9344,6 +9488,11 @@ impl EngineCore {
                         &session.exp.acqus.solvent,
                         &cfg,
                     );
+                    if !is_1h {
+                        for m in &mut found {
+                            m.normalized_h = None;
+                        }
+                    }
                     if is_1h && found.iter().any(|m| m.normalized_h.is_none()) {
                         let min_pos_area = found
                             .iter()
@@ -9486,7 +9635,7 @@ impl EngineCore {
                     ppm_high: m.ppm_high,
                     ppm_low: m.ppm_low,
                     n_h: nh,
-                    label: Some(format!("{nh:.2}H")),
+                    label: Some(format!("{nh:.2}")),
                 })
             })
             .collect();
@@ -9745,7 +9894,7 @@ impl EngineCore {
                     ppm_high: m.ppm_high,
                     ppm_low: m.ppm_low,
                     n_h: nh,
-                    label: Some(format!("{nh:.2}H")),
+                    label: Some(format!("{nh:.2}")),
                 })
             })
             .collect();
@@ -12169,9 +12318,15 @@ fn build_spectra_dto(
 
 fn infer_calibration_scale(multiplets: &[MultipletRecord]) -> Option<f64> {
     multiplets.iter().find_map(|m| {
-        let nh = m.n_h.filter(|v| v.is_finite() && *v > 0.0)?;
-        (m.raw_area.is_finite() && m.raw_area.abs() > 1e-30).then(|| nh / m.raw_area.abs())
+        integral_scale(m.n_h?, m.raw_area)
     })
+}
+
+/// Positive scale `n_h / raw_area`, ignoring the sign (negative DEPT peaks have negative integrals).
+fn integral_scale(n_h: f64, raw_area: f64) -> Option<f64> {
+    (raw_area.is_finite() && raw_area.abs() > 1e-30)
+        .then(|| n_h.abs() / raw_area.abs())
+        .filter(|s| s.is_finite() && *s > 0.0)
 }
 
 /// Computes linear-chord + interactive `(bias, slope)` baseline-subtracted raw area over
@@ -13954,12 +14109,12 @@ fn sync_multiplets_after_reprocess(
     let sw = processed.sw_ppm.max(1e-6);
     let old_total_nh: f64 = multiplets
         .iter()
-        .filter_map(|m| m.n_h.filter(|v| v.is_finite() && *v > 0.0))
+        .filter_map(|m| m.n_h.map(f64::abs).filter(|v| v.is_finite()))
         .sum();
     let old_total_area: f64 = multiplets
         .iter()
-        .filter(|m| m.n_h.is_some() && m.raw_area.is_finite() && m.raw_area > 0.0)
-        .map(|m| m.raw_area)
+        .filter(|m| m.n_h.is_some() && m.raw_area.is_finite())
+        .map(|m| m.raw_area.abs())
         .sum();
     let had_calibration = old_total_nh > 0.0;
 
@@ -13990,8 +14145,8 @@ fn sync_multiplets_after_reprocess(
     if had_calibration {
         let new_total_area: f64 = multiplets
             .iter()
-            .filter(|m| m.n_h.is_some() && m.raw_area.is_finite() && m.raw_area > 0.0)
-            .map(|m| m.raw_area)
+            .filter(|m| m.n_h.is_some() && m.raw_area.is_finite())
+            .map(|m| m.raw_area.abs())
             .sum();
         let scale = if new_total_area > 1e-30 {
             Some(old_total_nh / new_total_area)
@@ -14003,7 +14158,7 @@ fn sync_multiplets_after_reprocess(
         if let Some(s) = scale {
             for m in multiplets.iter_mut() {
                 if m.n_h.is_some() {
-                    m.n_h = Some((m.raw_area * s).max(0.0));
+                    m.n_h = Some(m.raw_area * s);
                 }
             }
         }
@@ -14485,6 +14640,7 @@ fn restore_bruker_session_from_record(
 fn multiplet_to_dto(
     m: &MultipletRecord,
     sf_mhz: f64,
+    nucleus: &str,
     bias_slope: Option<(f64, f64)>,
 ) -> MultipletDto {
     let lines_ppm = if sf_mhz.is_finite() && sf_mhz > 0.0 {
@@ -14514,6 +14670,10 @@ fn multiplet_to_dto(
         label: m.label.clone(),
         bias,
         slope,
+        text: records_to_multiplets_1d(std::slice::from_ref(m))
+            .first()
+            .map(|sig| format_signal(sig, nucleus))
+            .unwrap_or_default(),
     }
 }
 
@@ -15640,6 +15800,7 @@ mod tests {
             label: Some("M1".into()),
             bias: 0.0,
             slope: 0.0,
+            text: String::new(),
         };
         let json_val = serde_json::to_value(&dto).unwrap();
         assert_eq!(json_val["normalized_h"], 3.0);
@@ -16425,24 +16586,13 @@ mod tests {
             "open_document must re-derive valid k_start/k_end from ppm bounds"
         );
 
-        // 6. 13C guards: add_integral_region leaves n_h = None & calibrate_integral rejects 13C!
+        // 6. 13C: a region integrated by hand has a value and can be calibrated.
         e.open_bruker_1d(&f_13c.path).expect("open 13C");
         let c13_ms = e
             .add_integral_region(120.0, 110.0)
             .expect("13C manual region");
-        assert_eq!(
-            c13_ms[0].n_h, None,
-            "13C integral region must have n_h: None"
-        );
-        e.mark_clean();
-        assert!(
-            e.calibrate_integral(&c13_ms[0].id, 1.0).is_err(),
-            "calibrate_integral must reject 13C spectrum"
-        );
-        assert!(
-            !e.is_dirty(),
-            "rejected calibrate_integral must not set dirty"
-        );
+        assert!(c13_ms[0].n_h.is_some(), "13C region integrated by hand must have a value");
+        e.calibrate_integral(&c13_ms[0].id, 1.0).expect("calibrate a 13C integral");
 
         // 7. DEPT-135 inverted peak export anchors to slice min (negative intensity) + atomic write.
         e.open_bruker_1d(&f_dept.path).expect("open DEPT-135");

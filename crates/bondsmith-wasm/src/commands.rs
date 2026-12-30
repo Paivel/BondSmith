@@ -98,6 +98,7 @@ pub const JSON_COMMANDS: &[&str] = &[
     "study_state",
     "study_new_empty",
     "study_save_compound",
+    "study_export_compound_bytes",
     "study_open_path",
     "study_export_bytes",
     "study_open_lab_example",
@@ -128,6 +129,13 @@ pub const JSON_COMMANDS: &[&str] = &[
     "spectra_get_study_1d_traces",
     "spectra_copy_to_compound",
     "spectra_pick_peaks_in_region",
+    "list_compound_spectra",
+    "reorder_compounds",
+    "spectra_move",
+    "spectra_remove",
+    "select_compound_spectrum",
+    "nmr_add_manual_peak",
+    "nmr_delete_manual_peak",
     "spectra_set_linear_prediction",
     "spectra_scan_nmr_path",
     "spectra_open_detected_nmr",
@@ -772,6 +780,12 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .unwrap_or(true);
             reply(e.save_single_compound(&path, compound_id.as_deref(), include_raw_2d)?)
         }
+        "study_export_compound_bytes" => {
+            let compound_id: Option<String> = args.opt("compoundId")?;
+            let file_name: String = args.req("fileName")?;
+            let include_raw_2d: bool = args.opt("includeRaw2d")?.unwrap_or(true);
+            reply(payload::compound_bytes(e, compound_id.as_deref(), &file_name, include_raw_2d)?)
+        }
         "study_open_path" => {
             let file = args.file()?;
             let study = payload::open_study(e, file.path())?;
@@ -862,7 +876,12 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .opt("maxPoints")?
                 .or(args.opt("max_points")?)
                 .unwrap_or(2048);
-            reply(e.get_study_1d_traces(max_points))
+            let spectrum_id: Option<String> = args.opt("spectrumId")?;
+            let mut traces = e.get_study_1d_traces(max_points);
+            if let Some(id) = spectrum_id {
+                traces.retain(|t| t.spectrum_id == id);
+            }
+            reply(traces)
         }
         "spectra_copy_to_compound" => {
             let spectrum_id: String = args
@@ -889,6 +908,47 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .or(args.opt("y_threshold")?)
                 .ok_or_else(|| "missing argument `yThreshold`".to_owned())?;
             reply(e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold)?)
+        }
+        "reorder_compounds" => {
+            let order: Vec<String> = args.req("order")?;
+            reply(e.reorder_compounds(&order)?)
+        }
+        "spectra_move" => {
+            let spectrum_id: String = args.req("spectrumId")?;
+            let source: String = args.req("sourceCompoundId")?;
+            let target: String = args.req("targetCompoundId")?;
+            let before: Option<String> = args.opt("beforeId")?;
+            let moved_id = e.move_spectrum(&spectrum_id, &source, &target, before.as_deref())?;
+            Ok(json!({ "spectrum_id": moved_id, "study": reply(e.study_state("Moved spectrum"))? }))
+        }
+        "spectra_remove" => {
+            let spectrum_id: String = args.req("spectrumId")?;
+            let compound_id: String = args.req("compoundId")?;
+            e.remove_spectrum(&spectrum_id, &compound_id)?;
+            reply(e.study_state("Removed spectrum"))
+        }
+        "list_compound_spectra" => {
+            let compound_id: Option<String> =
+                args.opt("compoundId")?.or(args.opt("compound_id")?);
+            reply(e.list_compound_spectra(compound_id.as_deref())?)
+        }
+        "select_compound_spectrum" => {
+            let spectrum_id: String = args
+                .opt("spectrumId")?
+                .or(args.opt("spectrum_id")?)
+                .ok_or_else(|| "missing argument `spectrumId`".to_owned())?;
+            reply(e.select_compound_spectrum(&spectrum_id)?)
+        }
+        "nmr_add_manual_peak" => {
+            let ppm: f64 = args.req("ppm")?;
+            reply(e.add_manual_peak(ppm)?)
+        }
+        "nmr_delete_manual_peak" => {
+            let peak_id: String = args
+                .opt("peakId")?
+                .or(args.opt("peak_id")?)
+                .ok_or_else(|| "missing argument `peakId`".to_owned())?;
+            reply(e.delete_manual_peak(&peak_id)?)
         }
         "spectra_set_linear_prediction" => {
             let mode: String = args.req("mode")?;
