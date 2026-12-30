@@ -116,6 +116,13 @@ pub struct DspRecipe1D {
     /// Number of corrupted initial points to reconstruct backward (`0..=64`).
     #[serde(default)]
     pub lp_backward_points: usize,
+    /// Show TopSpin's processed `1r` as it is, instead of processing the FID. The other fields
+    /// are kept but not applied, so switching back restores the user's own processing.
+    #[serde(default)]
+    pub use_pdata: bool,
+    /// Manual chemical shift delta (ppm) for `1r` while `use_pdata` is on.
+    #[serde(default)]
+    pub pdata_shift_delta_ppm: f64,
 }
 
 impl Default for DspRecipe1D {
@@ -137,6 +144,8 @@ impl Default for DspRecipe1D {
             lp_order: DEFAULT_LP_ORDER,
             lp_forward_points: 0,
             lp_backward_points: 0,
+            use_pdata: false,
+            pdata_shift_delta_ppm: 0.0,
         }
     }
 }
@@ -204,6 +213,8 @@ impl DspRecipe1D {
             lp_order: DEFAULT_LP_ORDER,
             lp_forward_points: 0,
             lp_backward_points: 0,
+            use_pdata: false,
+            pdata_shift_delta_ppm: 0.0,
         };
         (recipe, warnings)
     }
@@ -1174,7 +1185,22 @@ fn validate_recipe_1d(recipe: &DspRecipe1D) -> Result<(), NmrDspError> {
         let positive_finite = |v: f64| v.is_finite() && v > 0.0;
         let acq = &exp.acqus;
 
-        if fid_slice.is_empty() {
+        let show_pdata =
+            recipe.use_pdata && exp.processed.as_ref().is_some_and(|p| !p.real.is_empty());
+        let as_is;
+        let recipe = if show_pdata {
+            as_is = DspRecipe1D {
+                manual_phase: None,
+                baseline: BaselineMethod::None,
+                auto_reference: false,
+                manual_shift_delta_ppm: recipe.pdata_shift_delta_ppm,
+                ..recipe.clone()
+            };
+            &as_is
+        } else {
+            recipe
+        };
+        if fid_slice.is_empty() || show_pdata {
             let Some(proc_spec) = exp.processed.as_ref().filter(|p| !p.real.is_empty()) else {
                 return Err(NmrDspError::EmptyInput { what: "fid" });
             };

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-split-multiplet"
+description = "Enables the nmr_split_multiplet command without any pre-configured scope."
+commands.allow = ["nmr_split_multiplet"]
+
+[[permission]]
+identifier = "deny-nmr-split-multiplet"
+description = "Denies the nmr_split_multiplet command without any pre-configured scope."
+commands.deny = ["nmr_split_multiplet"]

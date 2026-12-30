@@ -440,6 +440,8 @@ export interface SpectraLoadedDto {
   readonly lb_hz?: number;
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
+  readonly topspin_shown?: boolean;
+  readonly topspin_available?: boolean;
   readonly manual_peaks?: readonly ManualPeakDto[];
   readonly folder_name?: string | null;
   readonly lp_mode?: string;
@@ -472,6 +474,8 @@ export interface UpdateRecipeRequest {
   readonly lb_hz?: number;
   readonly zf_factor?: number;
   readonly manual_baseline_knots_ppm?: readonly number[];
+  readonly topspin_shown?: boolean;
+  readonly topspin_available?: boolean;
   readonly manual_peaks?: readonly ManualPeakDto[];
   readonly folder_name?: string | null;
   readonly lp_mode?: string;
@@ -2084,6 +2088,36 @@ export async function getStudyState(): Promise<StudyState | null> {
   return studioInvoke<StudyState>("study_state");
 }
 
+/** One study file open in this window. */
+export interface StudyFileDto {
+  readonly id: number;
+  readonly name: string;
+  readonly path: string | null;
+  readonly dirty: boolean;
+  readonly active: boolean;
+  readonly compounds: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly spectra: readonly CompoundSpectrumSummaryDto[];
+  }[];
+}
+
+export async function getStudyFiles(): Promise<readonly StudyFileDto[]> {
+  return pureRustInvoke<StudyFileDto[]>("study_files", undefined, () => []);
+}
+
+export async function newStudyFile(): Promise<StudyState> {
+  return studioInvoke<StudyState>("study_file_new");
+}
+
+export async function selectStudyFile(id: number, compoundId?: string): Promise<StudyState> {
+  return studioInvoke<StudyState>("study_file_select", { id, compoundId: compoundId ?? null });
+}
+
+export async function closeStudyFile(id: number): Promise<StudyState> {
+  return studioInvoke<StudyState>("study_file_close", { id });
+}
+
 export async function newCompound(): Promise<StudyState> {
   if (!isTauriRuntime()) throw new Error(`New Compound ${DESKTOP_ONLY}`);
   return studioInvoke<StudyState>("compound_new");
@@ -2214,6 +2248,20 @@ export async function studySaveCompoundDialog(defaultName?: string): Promise<str
     );
   }
   return null;
+}
+
+/** Browser counterpart of {@link studySaveCompound}: hands the compound over as a download. */
+export async function downloadCompound(
+  fileName: string,
+  compoundId: string,
+  includeRaw2d = true,
+): Promise<void> {
+  const payload = await studioInvoke<ExportPayloadBytesDto>("study_export_compound_bytes", {
+    compoundId,
+    fileName,
+    includeRaw2d,
+  });
+  triggerBrowserDownload(base64ToUint8Array(payload.bytes_base64), fileName, payload.mime_type);
 }
 
 export async function studySaveCompound(
@@ -2352,21 +2400,21 @@ export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
   if (isWasmRuntime()) {
     const files = await pickBrowserFiles({
       accept: ".chemz,.chem,.cdx,.cdxml,.mol,.sdf,.smi",
-      multiple: false,
+      multiple: true,
     });
     if (files.length === 0) {
       return { cancelled: true, result: null, message: "Open cancelled" };
     }
-    const file = files[0]!;
-    const [registeredPath] = await registerDroppedFiles([file]);
-    if (!registeredPath) {
+    const paths = await registerDroppedFiles(files);
+    let study: StudyState | null = null;
+    for (const path of paths) study = await studioInvoke<StudyState>("study_open_path", { path });
+    if (!study) {
       return { cancelled: true, result: null, message: "Open cancelled" };
     }
-    const study = await studioInvoke<StudyState>("study_open_path", { path: registeredPath });
     return {
       cancelled: false,
       result: study,
-      message: study.message || `Opened ${file.name}`,
+      message: paths.length > 1 ? `Opened ${paths.length} files` : study.message || `Opened ${files[0]!.name}`,
     };
   }
   if (!isDesktopNativeRuntime()) throw new Error(`Opening studies ${DESKTOP_ONLY}`);
@@ -2865,6 +2913,8 @@ export interface MultipletDto {
   readonly j_hz: readonly number[];
   readonly bias?: number;
   readonly slope?: number;
+  /** The signal as written in the experimental text, e.g. `7.48 (d, J = 8.3 Hz, 6H)`. */
+  readonly text?: string;
 }
 
 export function multipletDisplayLabel(m: Pick<MultipletDto, "id" | "label">): string {
@@ -3315,10 +3365,11 @@ export async function spectraClassifyMultipletFromPeaks(req: {
 
 export async function spectraGetStudy1DTraces(
   maxPoints = 2048,
+  spectrumId?: string,
 ): Promise<readonly Study1DTraceDto[]> {
   return pureRustInvoke<Study1DTraceDto[]>(
     "spectra_get_study_1d_traces",
-    { maxPoints },
+    { maxPoints, spectrumId: spectrumId ?? null },
     () => [],
   );
 }
@@ -3445,6 +3496,43 @@ export async function spectraExportFigure(
 }
 
 export const exportSpectrum = spectraExportFigure;
+
+const FIGURE_MIME = { svg: "image/svg+xml", pdf: "application/pdf", png: "image/png" } as const;
+
+/** Saves a figure that the interface has already drawn (SVG, PDF or PNG). */
+export async function saveViewFigure(
+  bytes: Uint8Array,
+  fileName: string,
+  format: keyof typeof FIGURE_MIME,
+): Promise<ActionReceipt> {
+  const t0 = performance.now();
+  const receipt = (ok: boolean, message: string): ActionReceipt => ({
+    ok,
+    message,
+    elapsed_ms: performance.now() - t0,
+  });
+  const toBase64 = (): string => {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+  };
+  if (isOsiMobileHost()) {
+    const saved = await osiPlatform.saveOrShareFile(fileName, toBase64(), FIGURE_MIME[format]);
+    return wasDelivered(saved, fileName, FIGURE_MIME[format])
+      ? receipt(true, `Shared ${fileName}`)
+      : receipt(false, "Figure export cancelled");
+  }
+  if (isDesktopNativeRuntime()) {
+    const path = await pickSavePathDialog(fileName, "Spectrum figure", [format]);
+    if (!path) return receipt(false, "Figure export cancelled");
+    await desktopOnlyInvoke<void>("spectra_save_view_figure", { path, bytesBase64: toBase64() });
+    return receipt(true, `Saved ${path}`);
+  }
+  triggerBrowserDownload(bytes, fileName, FIGURE_MIME[format]);
+  return receipt(true, `Downloaded ${fileName}`);
+}
 
 export async function assignListLinks(): Promise<readonly AssignmentLinkDto[]> {
   if (!isTauriRuntime()) return [];
@@ -5640,6 +5728,25 @@ export interface UpdateNmrProcessingParamsRequest {
   readonly manual_baseline_knots_ppm?: readonly number[] | null;
   readonly manual_shift_delta_ppm?: number | null;
   readonly auto_reference?: boolean | null;
+  /** Show TopSpin's processed `1r` instead of the reprocessed FID. */
+  readonly use_topspin?: boolean | null;
+  /** Start again from the FID with the opening options, dropping changes made by hand. */
+  readonly restart?: boolean;
+}
+
+/** What happens to a Bruker 1D spectrum when it is opened. */
+export interface SpectrumOpenOptions {
+  readonly useTopspin: boolean;
+  readonly autoPhase: boolean;
+  readonly baseline: boolean;
+  readonly solventReference: boolean;
+  readonly lineBroadening: boolean;
+  /** Zero-fill factor; `0` keeps the default size. */
+  readonly zeroFill: number;
+}
+
+export async function setSpectrumOpenOptions(options: SpectrumOpenOptions): Promise<void> {
+  if (isTauriRuntime()) await studioInvoke<null>("spectra_set_open_options", { options });
 }
 
 export async function deconvolveNmrRegion(
@@ -5912,37 +6019,26 @@ export async function batchProcessNmrFolder(
 }
 
 export async function addManualPeak(ppm: number): Promise<readonly ManualPeakDto[]> {
-  if (isDesktopOnlyRestricted()) {
-    throw desktopOnlyError("Manual peak picking");
-  }
-  if (isTauriRuntime()) {
-    return desktopOnlyInvoke<ManualPeakDto[]>("nmr_add_manual_peak", { ppm }, "Manual peak picking");
-  }
-  return [{ id: `pk_${Math.round(ppm * 1000)}`, ppm, intensity: 0.85, label: null, manual: true }];
+  return pureRustInvoke<ManualPeakDto[]>("nmr_add_manual_peak", { ppm }, () => {
+    if (isDesktopOnlyRestricted()) throw desktopOnlyError("Manual peak picking");
+    return [{ id: `pk_${Math.round(ppm * 1000)}`, ppm, intensity: 0.85, label: null, manual: true }];
+  });
 }
 
 export async function deleteManualPeak(peakId: string): Promise<readonly ManualPeakDto[]> {
-  if (isDesktopOnlyRestricted()) {
-    throw desktopOnlyError("Manual peak deletion");
-  }
-  if (isTauriRuntime()) {
-    return desktopOnlyInvoke<ManualPeakDto[]>(
-      "nmr_delete_manual_peak",
-      { peakId },
-      "Manual peak deletion",
-    );
-  }
-  throw new Error(`manual peak not found: ${peakId}`);
+  return pureRustInvoke<ManualPeakDto[]>("nmr_delete_manual_peak", { peakId }, () => {
+    throw new Error(`manual peak not found: ${peakId}`);
+  });
 }
 
 export async function editMultiplet(
   req: EditMultipletRequest,
 ): Promise<readonly MultipletDto[]> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Multiplet editing");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<MultipletDto[]>("nmr_edit_multiplet", { req }, "Multiplet editing");
+    return studioInvoke<MultipletDto[]>("nmr_edit_multiplet", { req });
   }
   const hi = req.ppm_high ?? 3.76;
   const lo = req.ppm_low ?? 3.66;
@@ -5961,18 +6057,31 @@ export async function editMultiplet(
   ];
 }
 
+/** Returns how many marked peaks were removed and the manual peaks that are left. */
+export async function deletePeaksInRegion(
+  hi: number,
+  lo: number,
+  singleLines: boolean,
+): Promise<readonly [number, readonly ManualPeakDto[]]> {
+  return studioInvoke<[number, ManualPeakDto[]]>("nmr_delete_peaks_in_region", { hi, lo, singleLines });
+}
+
+export async function deleteMultipletLine(id: string, ppm: number): Promise<readonly MultipletDto[]> {
+  return studioInvoke<MultipletDto[]>("nmr_delete_multiplet_line", { id, ppm });
+}
+
+export async function deleteMultiplets(ids: readonly string[]): Promise<readonly MultipletDto[]> {
+  return studioInvoke<MultipletDto[]>("nmr_delete_multiplets", { ids: [...ids] });
+}
+
 export async function mergeMultiplets(
   ids: readonly string[],
 ): Promise<readonly MultipletDto[]> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Multiplet merging");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<MultipletDto[]>(
-      "nmr_merge_multiplets",
-      { ids: [...ids] },
-      "Multiplet merging",
-    );
+    return studioInvoke<MultipletDto[]>("nmr_merge_multiplets", { ids: [...ids] });
   }
   return [
     {
@@ -5993,15 +6102,11 @@ export async function splitMultiplet(
   id: string,
   splitPpm: number,
 ): Promise<readonly MultipletDto[]> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Multiplet splitting");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<MultipletDto[]>(
-      "nmr_split_multiplet",
-      { id, splitPpm },
-      "Multiplet splitting",
-    );
+    return studioInvoke<MultipletDto[]>("nmr_split_multiplet", { id, splitPpm });
   }
   return [
     { id: `${id}a`, label: `${id}a`, ppm_center: splitPpm + 0.05, ppm_high: splitPpm + 0.1, ppm_low: splitPpm, raw_area: 1.0, normalized_h: 1.0, multiplicity: "d", j_hz: [8.0] },
@@ -6012,15 +6117,11 @@ export async function splitMultiplet(
 export async function updateProcessingParams(
   req: UpdateNmrProcessingParamsRequest,
 ): Promise<SpectraLoadedDto> {
-  if (isDesktopOnlyRestricted()) {
+  if (isOsiMobileHost()) {
     throw desktopOnlyError("Advanced NMR processing");
   }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<SpectraLoadedDto>(
-      "nmr_update_processing_params",
-      { req },
-      "Advanced NMR processing",
-    );
+    return studioInvoke<SpectraLoadedDto>("nmr_update_processing_params", { req });
   }
   const base = await openBruker1d("preview/ibuprofen_1H");
   return {
@@ -7240,25 +7341,55 @@ export async function discardAutosaveRecovery(): Promise<ActionReceipt> {
 }
 
 export async function reorderCompounds(order: string[]): Promise<StudyState> {
-  if (isDesktopOnlyRestricted()) {
+  return pureRustInvoke<StudyState>("reorder_compounds", { order }, () => {
     throw desktopOnlyError("Reordering compounds");
-  }
-  if (isTauriRuntime()) {
-    return desktopOnlyInvoke<StudyState>("reorder_compounds", { order }, "Reordering compounds");
-  }
-  throw new Error(`Reordering compounds ${DESKTOP_ONLY}`);
+  });
+}
+
+export interface MoveSpectrumResultDto {
+  /** Id after the move; it is new when the spectrum changed compound. */
+  readonly spectrum_id: string;
+  readonly study: StudyState;
+}
+
+export async function moveSpectrum(req: {
+  readonly spectrumId: string;
+  readonly sourceCompoundId: string;
+  readonly targetCompoundId: string;
+  /** Insert before this spectrum; `null` puts it last. */
+  readonly beforeId: string | null;
+}): Promise<MoveSpectrumResultDto> {
+  return pureRustInvoke<MoveSpectrumResultDto>("spectra_move", { ...req }, () => {
+    throw desktopOnlyError("Moving spectra");
+  });
+}
+
+export async function moveSpectrumBetweenFiles(req: {
+  readonly spectrumId: string;
+  readonly sourceFileId: number;
+  readonly sourceCompoundId: string;
+  readonly targetFileId: number;
+  readonly targetCompoundId: string;
+  readonly beforeId: string | null;
+}): Promise<MoveSpectrumResultDto> {
+  return studioInvoke<MoveSpectrumResultDto>("spectra_move_between_files", { ...req });
+}
+
+export async function removeSpectrum(compoundId: string, spectrumId: string): Promise<StudyState> {
+  return pureRustInvoke<StudyState>("spectra_remove", { compoundId, spectrumId }, () => {
+    throw desktopOnlyError("Removing spectra");
+  });
 }
 
 export async function listCompoundSpectra(
   compoundId?: string,
 ): Promise<readonly CompoundSpectrumSummaryDto[]> {
-  if (isDesktopOnlyRestricted()) {
-    return [];
-  }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<CompoundSpectrumSummaryDto[]>("list_compound_spectra", {
-      compoundId: compoundId ?? null,
-    });
+    return pureRustInvoke<CompoundSpectrumSummaryDto[]>(
+      "list_compound_spectra",
+      { compoundId: compoundId ?? null },
+      () => [],
+    );
   }
   return [
     {
@@ -7293,14 +7424,13 @@ export async function listCompoundSpectra(
 export async function selectCompoundSpectrum(
   spectrumId: string,
 ): Promise<SelectCompoundSpectrumResultDto> {
-  if (isDesktopOnlyRestricted()) {
-    throw desktopOnlyError("Multi-spectrum switching");
-  }
   if (isTauriRuntime()) {
-    return desktopOnlyInvoke<SelectCompoundSpectrumResultDto>(
+    return pureRustInvoke<SelectCompoundSpectrumResultDto>(
       "select_compound_spectrum",
       { spectrumId },
-      "Multi-spectrum switching",
+      () => {
+        throw desktopOnlyError("Multi-spectrum switching");
+      },
     );
   }
   const is2d = /2d|hsqc|hmbc|cosy|noesy|roesy|tocsy|dosy/i.test(spectrumId);

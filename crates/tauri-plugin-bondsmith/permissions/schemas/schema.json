@@ -1075,6 +1075,18 @@
           "markdownDescription": "Denies the get_runtime_status command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_compound_spectra command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-compound-spectra",
+          "markdownDescription": "Enables the list_compound_spectra command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_compound_spectra command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-compound-spectra",
+          "markdownDescription": "Denies the list_compound_spectra command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_dev_bmrb_fixtures command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-dev-bmrb-fixtures",
@@ -1219,6 +1231,18 @@
           "markdownDescription": "Denies the ms_match_hrms_envelope command without any pre-configured scope."
         },
         {
+          "description": "Enables the nmr_add_manual_peak command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-add-manual-peak",
+          "markdownDescription": "Enables the nmr_add_manual_peak command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_add_manual_peak command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-add-manual-peak",
+          "markdownDescription": "Denies the nmr_add_manual_peak command without any pre-configured scope."
+        },
+        {
           "description": "Enables the nmr_auto_assign command without any pre-configured scope.",
           "type": "string",
           "const": "allow-nmr-auto-assign",
@@ -1279,6 +1303,54 @@
           "markdownDescription": "Denies the nmr_deconvolve_region command without any pre-configured scope."
         },
         {
+          "description": "Enables the nmr_delete_manual_peak command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-delete-manual-peak",
+          "markdownDescription": "Enables the nmr_delete_manual_peak command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_delete_manual_peak command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-delete-manual-peak",
+          "markdownDescription": "Denies the nmr_delete_manual_peak command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_delete_multiplet_line command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-delete-multiplet-line",
+          "markdownDescription": "Enables the nmr_delete_multiplet_line command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_delete_multiplet_line command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-delete-multiplet-line",
+          "markdownDescription": "Denies the nmr_delete_multiplet_line command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_delete_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-delete-multiplets",
+          "markdownDescription": "Enables the nmr_delete_multiplets command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_delete_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-delete-multiplets",
+          "markdownDescription": "Denies the nmr_delete_multiplets command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_delete_peaks_in_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-delete-peaks-in-region",
+          "markdownDescription": "Enables the nmr_delete_peaks_in_region command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_delete_peaks_in_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-delete-peaks-in-region",
+          "markdownDescription": "Denies the nmr_delete_peaks_in_region command without any pre-configured scope."
+        },
+        {
           "description": "Enables the nmr_detect_impurities command without any pre-configured scope.",
           "type": "string",
           "const": "allow-nmr-detect-impurities",
@@ -1289,6 +1361,18 @@
           "type": "string",
           "const": "deny-nmr-detect-impurities",
           "markdownDescription": "Denies the nmr_detect_impurities command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_edit_multiplet command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-edit-multiplet",
+          "markdownDescription": "Enables the nmr_edit_multiplet command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_edit_multiplet command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-edit-multiplet",
+          "markdownDescription": "Denies the nmr_edit_multiplet command without any pre-configured scope."
         },
         {
           "description": "Enables the nmr_exec_cli command without any pre-configured scope.",
@@ -1337,6 +1421,18 @@
           "type": "string",
           "const": "deny-nmr-load-2d-spectrum",
           "markdownDescription": "Denies the nmr_load_2d_spectrum command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_merge_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-merge-multiplets",
+          "markdownDescription": "Enables the nmr_merge_multiplets command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_merge_multiplets command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-merge-multiplets",
+          "markdownDescription": "Denies the nmr_merge_multiplets command without any pre-configured scope."
         },
         {
           "description": "Enables the nmr_pick_2d_peaks command without any pre-configured scope.",
@@ -1399,6 +1495,30 @@
           "markdownDescription": "Denies the nmr_set_2d_linear_prediction command without any pre-configured scope."
         },
         {
+          "description": "Enables the nmr_split_multiplet command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-split-multiplet",
+          "markdownDescription": "Enables the nmr_split_multiplet command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_split_multiplet command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-split-multiplet",
+          "markdownDescription": "Denies the nmr_split_multiplet command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the nmr_update_processing_params command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-nmr-update-processing-params",
+          "markdownDescription": "Enables the nmr_update_processing_params command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the nmr_update_processing_params command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-nmr-update-processing-params",
+          "markdownDescription": "Denies the nmr_update_processing_params command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_bruker_1d command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-bruker-1d",
@@ -1409,6 +1529,18 @@
           "type": "string",
           "const": "deny-open-bruker-1d",
           "markdownDescription": "Denies the open_bruker_1d command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the reorder_compounds command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reorder-compounds",
+          "markdownDescription": "Enables the reorder_compounds command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the reorder_compounds command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reorder-compounds",
+          "markdownDescription": "Denies the reorder_compounds command without any pre-configured scope."
         },
         {
           "description": "Enables the scheme_align command without any pre-configured scope.",
@@ -1481,6 +1613,18 @@
           "type": "string",
           "const": "deny-scheme-ungroup",
           "markdownDescription": "Denies the scheme_ungroup command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the select_compound_spectrum command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-select-compound-spectrum",
+          "markdownDescription": "Enables the select_compound_spectrum command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the select_compound_spectrum command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-select-compound-spectrum",
+          "markdownDescription": "Denies the select_compound_spectrum command without any pre-configured scope."
         },
         {
           "description": "Enables the spectra_add_integral_region command without any pre-configured scope.",
@@ -1639,6 +1783,30 @@
           "markdownDescription": "Denies the spectra_load_overlay_path command without any pre-configured scope."
         },
         {
+          "description": "Enables the spectra_move command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-move",
+          "markdownDescription": "Enables the spectra_move command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_move command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-move",
+          "markdownDescription": "Denies the spectra_move command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_move_between_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-move-between-files",
+          "markdownDescription": "Enables the spectra_move_between_files command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_move_between_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-move-between-files",
+          "markdownDescription": "Denies the spectra_move_between_files command without any pre-configured scope."
+        },
+        {
           "description": "Enables the spectra_open_detected_nmr command without any pre-configured scope.",
           "type": "string",
           "const": "allow-spectra-open-detected-nmr",
@@ -1663,6 +1831,18 @@
           "markdownDescription": "Denies the spectra_pick_peaks_in_region command without any pre-configured scope."
         },
         {
+          "description": "Enables the spectra_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-remove",
+          "markdownDescription": "Enables the spectra_remove command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-remove",
+          "markdownDescription": "Denies the spectra_remove command without any pre-configured scope."
+        },
+        {
           "description": "Enables the spectra_scan_nmr_path command without any pre-configured scope.",
           "type": "string",
           "const": "allow-spectra-scan-nmr-path",
@@ -1685,6 +1865,18 @@
           "type": "string",
           "const": "deny-spectra-set-linear-prediction",
           "markdownDescription": "Denies the spectra_set_linear_prediction command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the spectra_set_open_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-spectra-set-open-options",
+          "markdownDescription": "Enables the spectra_set_open_options command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the spectra_set_open_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-spectra-set-open-options",
+          "markdownDescription": "Denies the spectra_set_open_options command without any pre-configured scope."
         },
         {
           "description": "Enables the spectra_set_view_state command without any pre-configured scope.",
@@ -1733,6 +1925,66 @@
           "type": "string",
           "const": "deny-study-export-bytes",
           "markdownDescription": "Denies the study_export_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_export_compound_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-export-compound-bytes",
+          "markdownDescription": "Enables the study_export_compound_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_export_compound_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-export-compound-bytes",
+          "markdownDescription": "Denies the study_export_compound_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_file_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-file-close",
+          "markdownDescription": "Enables the study_file_close command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_file_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-file-close",
+          "markdownDescription": "Denies the study_file_close command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_file_new command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-file-new",
+          "markdownDescription": "Enables the study_file_new command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_file_new command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-file-new",
+          "markdownDescription": "Denies the study_file_new command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_file_select command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-file-select",
+          "markdownDescription": "Enables the study_file_select command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_file_select command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-file-select",
+          "markdownDescription": "Denies the study_file_select command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the study_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-study-files",
+          "markdownDescription": "Enables the study_files command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the study_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-study-files",
+          "markdownDescription": "Denies the study_files command without any pre-configured scope."
         },
         {
           "description": "Enables the study_new_empty command without any pre-configured scope.",
@@ -1831,10 +2083,10 @@
           "markdownDescription": "Denies the study_state command without any pre-configured scope."
         },
         {
-          "description": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-new-empty`\n- `allow-study-save-compound`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-update-integral-bias`\n- `allow-spectra-classify-multiplet-from-peaks`\n- `allow-spectra-get-study-1d-traces`\n- `allow-spectra-copy-to-compound`\n- `allow-spectra-pick-peaks-in-region`\n- `allow-spectra-set-linear-prediction`\n- `allow-spectra-scan-nmr-path`\n- `allow-spectra-open-detected-nmr`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-set-2d-linear-prediction`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-clear-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-ms-analyze-chiral-certified`\n- `allow-ms-analyze-pda-homogeneity`\n- `allow-lookup-get-status`\n- `allow-lookup-blur-reaction-preview`\n- `allow-lookup-reaction-precedents`\n- `allow-lookup-compound-novelty`\n- `allow-lookup-reference-nmr`\n- `allow-lookup-export-verified-ord`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`\n- `allow-ai-compact-handoff`",
+          "description": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-new-empty`\n- `allow-study-save-compound`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-update-integral-bias`\n- `allow-spectra-classify-multiplet-from-peaks`\n- `allow-spectra-get-study-1d-traces`\n- `allow-spectra-copy-to-compound`\n- `allow-spectra-pick-peaks-in-region`\n- `allow-study-export-compound-bytes`\n- `allow-study-files`\n- `allow-study-file-new`\n- `allow-study-file-select`\n- `allow-study-file-close`\n- `allow-spectra-set-open-options`\n- `allow-nmr-update-processing-params`\n- `allow-nmr-edit-multiplet`\n- `allow-nmr-merge-multiplets`\n- `allow-nmr-delete-multiplets`\n- `allow-nmr-delete-multiplet-line`\n- `allow-nmr-delete-peaks-in-region`\n- `allow-nmr-split-multiplet`\n- `allow-list-compound-spectra`\n- `allow-reorder-compounds`\n- `allow-spectra-move`\n- `allow-spectra-remove`\n- `allow-spectra-move-between-files`\n- `allow-select-compound-spectrum`\n- `allow-nmr-add-manual-peak`\n- `allow-nmr-delete-manual-peak`\n- `allow-spectra-set-linear-prediction`\n- `allow-spectra-scan-nmr-path`\n- `allow-spectra-open-detected-nmr`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-set-2d-linear-prediction`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-clear-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-ms-analyze-chiral-certified`\n- `allow-ms-analyze-pda-homogeneity`\n- `allow-lookup-get-status`\n- `allow-lookup-blur-reaction-preview`\n- `allow-lookup-reaction-precedents`\n- `allow-lookup-compound-novelty`\n- `allow-lookup-reference-nmr`\n- `allow-lookup-export-verified-ord`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`\n- `allow-ai-compact-handoff`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-new-empty`\n- `allow-study-save-compound`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-update-integral-bias`\n- `allow-spectra-classify-multiplet-from-peaks`\n- `allow-spectra-get-study-1d-traces`\n- `allow-spectra-copy-to-compound`\n- `allow-spectra-pick-peaks-in-region`\n- `allow-spectra-set-linear-prediction`\n- `allow-spectra-scan-nmr-path`\n- `allow-spectra-open-detected-nmr`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-set-2d-linear-prediction`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-clear-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-ms-analyze-chiral-certified`\n- `allow-ms-analyze-pda-homogeneity`\n- `allow-lookup-get-status`\n- `allow-lookup-blur-reaction-preview`\n- `allow-lookup-reaction-precedents`\n- `allow-lookup-compound-novelty`\n- `allow-lookup-reference-nmr`\n- `allow-lookup-export-verified-ord`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`\n- `allow-ai-compact-handoff`"
+          "markdownDescription": "Grants every `plugin:bondsmith|*` command to the webviews the host capability lists\n(`\"bondsmith:default\"` in the host's `capabilities/default.json`).\n\n#### This default permission set includes:\n\n- `allow-get-runtime-status`\n- `allow-get-runtime-capabilities`\n- `allow-draw-get-scene-binary`\n- `allow-draw-get-scene-json`\n- `allow-draw-set-style`\n- `allow-draw-load-smiles`\n- `allow-draw-insert-smiles`\n- `allow-draw-smart-paste`\n- `allow-draw-import-file`\n- `allow-draw-apply-action`\n- `allow-draw-apply-edit`\n- `allow-draw-preview-edit`\n- `allow-draw-refresh-properties`\n- `allow-draw-validate-structure`\n- `allow-draw-apply-lint-fix`\n- `allow-draw-flip-chair`\n- `allow-draw-auto-abbreviate`\n- `allow-draw-diff-reaction-step`\n- `allow-scheme-align`\n- `allow-scheme-group`\n- `allow-scheme-ungroup`\n- `allow-scheme-copy-selection`\n- `allow-scheme-insert-template`\n- `allow-scheme-list-templates`\n- `allow-clipboard-copy`\n- `allow-clipboard-serialize-ios`\n- `allow-export-payload-bytes`\n- `allow-export-open-in-figsmith`\n- `allow-export-structure-with-options`\n- `allow-document-save`\n- `allow-document-open`\n- `allow-document-is-dirty`\n- `allow-document-mark-clean`\n- `allow-study-state`\n- `allow-study-new-empty`\n- `allow-study-save-compound`\n- `allow-study-open-path`\n- `allow-study-export-bytes`\n- `allow-study-open-lab-example`\n- `allow-study-run-pre-submission-audit`\n- `allow-study-renumber-compounds-atomic`\n- `allow-study-set-characterization`\n- `allow-compound-new`\n- `allow-compound-select`\n- `allow-compound-rename`\n- `allow-compound-duplicate`\n- `allow-compound-delete`\n- `allow-list-dev-bmrb-fixtures`\n- `allow-open-bruker-1d`\n- `allow-spectra-import-path`\n- `allow-spectra-load-overlay-path`\n- `allow-spectra-update-recipe`\n- `allow-spectra-auto-phase`\n- `allow-drag-phase-frame`\n- `allow-spectra-analyze-multiplets`\n- `allow-spectra-get-multiplets`\n- `allow-spectra-add-integral-region`\n- `allow-spectra-delete-multiplet`\n- `allow-spectra-calibrate-integral`\n- `allow-spectra-update-integral-bias`\n- `allow-spectra-classify-multiplet-from-peaks`\n- `allow-spectra-get-study-1d-traces`\n- `allow-spectra-copy-to-compound`\n- `allow-spectra-pick-peaks-in-region`\n- `allow-study-export-compound-bytes`\n- `allow-study-files`\n- `allow-study-file-new`\n- `allow-study-file-select`\n- `allow-study-file-close`\n- `allow-spectra-set-open-options`\n- `allow-nmr-update-processing-params`\n- `allow-nmr-edit-multiplet`\n- `allow-nmr-merge-multiplets`\n- `allow-nmr-delete-multiplets`\n- `allow-nmr-delete-multiplet-line`\n- `allow-nmr-delete-peaks-in-region`\n- `allow-nmr-split-multiplet`\n- `allow-list-compound-spectra`\n- `allow-reorder-compounds`\n- `allow-spectra-move`\n- `allow-spectra-remove`\n- `allow-spectra-move-between-files`\n- `allow-select-compound-spectrum`\n- `allow-nmr-add-manual-peak`\n- `allow-nmr-delete-manual-peak`\n- `allow-spectra-set-linear-prediction`\n- `allow-spectra-scan-nmr-path`\n- `allow-spectra-open-detected-nmr`\n- `allow-spectra-draft-experimental`\n- `allow-spectra-export-figure`\n- `allow-spectra-set-view-state`\n- `allow-nmr-exec-cli`\n- `allow-assign-list-links`\n- `allow-assign-create-link`\n- `allow-assign-delete-link`\n- `allow-nmr-predict-shifts`\n- `allow-nmr-auto-assign`\n- `allow-nmr-detect-impurities`\n- `allow-nmr-deconvolve-region`\n- `allow-nmr-load-2d-spectrum`\n- `allow-nmr-process-2d-spectrum`\n- `allow-nmr-set-2d-linear-prediction`\n- `allow-nmr-render-2d-frame-nmr2`\n- `allow-nmr-pick-2d-peaks`\n- `allow-nmr-clear-2d-peaks`\n- `allow-nmr-auto-assign-2d`\n- `allow-nmr-export-2d-figure`\n- `allow-nmr-compute-qnmr`\n- `allow-nmr-fit-pseudo2d`\n- `allow-ms-load-mzml`\n- `allow-ms-extract-eic`\n- `allow-ms-match-hrms-envelope`\n- `allow-ms-analyze-chiral-certified`\n- `allow-ms-analyze-pda-homogeneity`\n- `allow-lookup-get-status`\n- `allow-lookup-blur-reaction-preview`\n- `allow-lookup-reaction-precedents`\n- `allow-lookup-compound-novelty`\n- `allow-lookup-reference-nmr`\n- `allow-lookup-export-verified-ord`\n- `allow-chem-search-names`\n- `allow-chem-resolve-name`\n- `allow-chem-structure-to-name`\n- `allow-chem-list-templates`\n- `allow-chem-insert-quick`\n- `allow-chem-compute-descriptors`\n- `allow-chem-simulate-isotope`\n- `allow-chem-compute-stoichiometry`\n- `allow-chem-generate-conformer-3d`\n- `allow-chem-copy-format-text`\n- `allow-chem-measure-3d-geometry`\n- `allow-chem-check-mechanism-step`\n- `allow-chem-render-tlc-svg`\n- `allow-chem-export-chemfig`\n- `allow-chem-export-nmredata`\n- `allow-chem-export-si-docx`\n- `allow-chem-compile-si-pdf`\n- `allow-chem-patch-docx-in-place`\n- `allow-chem-export-overleaf-compounds-sty`\n- `allow-chem-build-helm-biopolymer`\n- `allow-ai-detect-providers`\n- `allow-ai-save-settings`\n- `allow-ai-chat`\n- `allow-ai-chat-stream`\n- `allow-ai-chat-cancel`\n- `allow-ai-list-models`\n- `allow-ai-test-connection`\n- `allow-ai-update-selection`\n- `allow-ai-compact-handoff`"
         }
       ]
     }

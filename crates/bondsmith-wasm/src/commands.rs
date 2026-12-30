@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bondsmith_engine::RuntimeCapabilities;
-use bondsmith_engine::backend::{EngineCore, prepare_bruker_import};
+use bondsmith_engine::backend::{EditMultipletSpec, EngineCore, prepare_bruker_import};
 use bondsmith_engine::draw_ops::{self, DrawOp};
 use bondsmith_engine::multi_spectra_import::{
     DetectedVendorFormat, detect_vendor_format, load_multi_vendor_1d,
@@ -98,7 +98,12 @@ pub const JSON_COMMANDS: &[&str] = &[
     "study_state",
     "study_new_empty",
     "study_save_compound",
+    "study_export_compound_bytes",
     "study_open_path",
+    "study_files",
+    "study_file_new",
+    "study_file_select",
+    "study_file_close",
     "study_export_bytes",
     "study_open_lab_example",
     "study_run_pre_submission_audit",
@@ -118,6 +123,14 @@ pub const JSON_COMMANDS: &[&str] = &[
     "spectra_load_overlay_path",
     "spectra_update_recipe",
     "spectra_auto_phase",
+    "spectra_set_open_options",
+    "nmr_update_processing_params",
+    "nmr_edit_multiplet",
+    "nmr_merge_multiplets",
+    "nmr_delete_multiplets",
+    "nmr_delete_multiplet_line",
+    "nmr_delete_peaks_in_region",
+    "nmr_split_multiplet",
     "spectra_analyze_multiplets",
     "spectra_get_multiplets",
     "spectra_add_integral_region",
@@ -128,6 +141,14 @@ pub const JSON_COMMANDS: &[&str] = &[
     "spectra_get_study_1d_traces",
     "spectra_copy_to_compound",
     "spectra_pick_peaks_in_region",
+    "list_compound_spectra",
+    "reorder_compounds",
+    "spectra_move",
+    "spectra_remove",
+    "spectra_move_between_files",
+    "select_compound_spectrum",
+    "nmr_add_manual_peak",
+    "nmr_delete_manual_peak",
     "spectra_set_linear_prediction",
     "spectra_scan_nmr_path",
     "spectra_open_detected_nmr",
@@ -252,6 +273,11 @@ fn clear_active_mzml_slot() {
 
 fn clear_wasm_study_session(e: &EngineCore) {
     e.v05_session().clear_study_session();
+    refresh_wasm_views(e);
+}
+
+/// Drops what the views cached for the study shown before.
+fn refresh_wasm_views(e: &EngineCore) {
     e.viewport_snapshots().invalidate_bsds();
     e.viewport_snapshots().clear_nmr1();
     e.viewport_snapshots().clear_nmr2();
@@ -268,7 +294,7 @@ fn sanitize_upload_file_name(raw: &str) -> Result<String, String> {
     let clean: String = base
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
                 c
             } else {
                 '_'
@@ -772,9 +798,34 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .unwrap_or(true);
             reply(e.save_single_compound(&path, compound_id.as_deref(), include_raw_2d)?)
         }
+        "study_files" => reply(e.study_files()),
+        "study_file_new" => {
+            e.new_study_file();
+            refresh_wasm_views(e);
+            reply(e.study_state("New study file"))
+        }
+        "study_file_select" => {
+            e.select_study_file(args.req("id")?)?;
+            if let Some(compound_id) = args.opt::<String>("compoundId")? {
+                e.select_compound(&compound_id)?;
+            }
+            refresh_wasm_views(e);
+            reply(e.study_state(""))
+        }
+        "study_file_close" => {
+            e.close_study_file(args.req("id")?)?;
+            refresh_wasm_views(e);
+            reply(e.study_state("Closed study file"))
+        }
+        "study_export_compound_bytes" => {
+            let compound_id: Option<String> = args.opt("compoundId")?;
+            let file_name: String = args.req("fileName")?;
+            let include_raw_2d: bool = args.opt("includeRaw2d")?.unwrap_or(true);
+            reply(payload::compound_bytes(e, compound_id.as_deref(), &file_name, include_raw_2d)?)
+        }
         "study_open_path" => {
             let file = args.file()?;
-            let study = payload::open_study(e, file.path())?;
+            let study = e.open_in_new_file(|e| payload::open_study(e, file.path()))?;
             clear_wasm_study_session(e);
             reply(study)
         }
@@ -824,6 +875,31 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         }
         "spectra_load_overlay_path" => load_overlay(args.file()?.path()),
         "spectra_update_recipe" => reply(e.reprocess_bruker_recipe(args.req("req")?)?),
+        "nmr_update_processing_params" => reply(e.reprocess_bruker_recipe(args.req("req")?)?),
+        "nmr_edit_multiplet" => {
+            reply(e.edit_multiplet_full(&args.req::<EditMultipletSpec>("req")?)?)
+        }
+        "nmr_delete_peaks_in_region" => {
+            let count = e.delete_peaks_in_region(
+                args.req::<f64>("hi")?,
+                args.req::<f64>("lo")?,
+                args.req::<bool>("singleLines")?,
+            )?;
+            reply((count, e.list_manual_peaks()))
+        }
+        "nmr_delete_multiplet_line" => reply(
+            e.delete_multiplet_line(&args.req::<String>("id")?, args.req::<f64>("ppm")?)?,
+        ),
+        "nmr_delete_multiplets" => reply(e.delete_multiplets(&args.req::<Vec<String>>("ids")?)),
+        "nmr_merge_multiplets" => reply(e.merge_multiplets(&args.req::<Vec<String>>("ids")?)?),
+        "nmr_split_multiplet" => {
+            let split_ppm = args.req("splitPpm")?;
+            reply(e.split_multiplet(&args.req::<String>("id")?, split_ppm)?)
+        }
+        "spectra_set_open_options" => {
+            e.open_options = args.req("options")?;
+            Ok(Value::Null)
+        }
         "spectra_auto_phase" => reply(e.run_auto_phase()?),
         "spectra_analyze_multiplets" => reply(e.analyze_multiplets(args.opt("expectedTotalH")?)?),
         "spectra_get_multiplets" => reply(e.get_multiplets()),
@@ -862,7 +938,12 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .opt("maxPoints")?
                 .or(args.opt("max_points")?)
                 .unwrap_or(2048);
-            reply(e.get_study_1d_traces(max_points))
+            let spectrum_id: Option<String> = args.opt("spectrumId")?;
+            let mut traces = e.get_study_1d_traces(max_points);
+            if let Some(id) = spectrum_id {
+                traces.retain(|t| t.spectrum_id == id);
+            }
+            reply(traces)
         }
         "spectra_copy_to_compound" => {
             let spectrum_id: String = args
@@ -889,6 +970,60 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .or(args.opt("y_threshold")?)
                 .ok_or_else(|| "missing argument `yThreshold`".to_owned())?;
             reply(e.pick_peaks_in_region(ppm_high, ppm_low, y_threshold)?)
+        }
+        "reorder_compounds" => {
+            let order: Vec<String> = args.req("order")?;
+            reply(e.reorder_compounds(&order)?)
+        }
+        "spectra_move" => {
+            let spectrum_id: String = args.req("spectrumId")?;
+            let source: String = args.req("sourceCompoundId")?;
+            let target: String = args.req("targetCompoundId")?;
+            let before: Option<String> = args.opt("beforeId")?;
+            let moved_id = e.move_spectrum(&spectrum_id, &source, &target, before.as_deref())?;
+            Ok(json!({ "spectrum_id": moved_id, "study": reply(e.study_state("Moved spectrum"))? }))
+        }
+        "spectra_move_between_files" => {
+            let spectrum_id: String = args.req("spectrumId")?;
+            let source_compound: String = args.req("sourceCompoundId")?;
+            let target_compound: String = args.req("targetCompoundId")?;
+            let before: Option<String> = args.opt("beforeId")?;
+            let moved_id = e.move_spectrum_between_files(
+                &spectrum_id,
+                (args.req("sourceFileId")?, &source_compound),
+                (args.req("targetFileId")?, &target_compound),
+                before.as_deref(),
+            )?;
+            Ok(json!({ "spectrum_id": moved_id, "study": reply(e.study_state("Moved spectrum"))? }))
+        }
+        "spectra_remove" => {
+            let spectrum_id: String = args.req("spectrumId")?;
+            let compound_id: String = args.req("compoundId")?;
+            e.remove_spectrum(&spectrum_id, &compound_id)?;
+            reply(e.study_state("Removed spectrum"))
+        }
+        "list_compound_spectra" => {
+            let compound_id: Option<String> =
+                args.opt("compoundId")?.or(args.opt("compound_id")?);
+            reply(e.list_compound_spectra(compound_id.as_deref())?)
+        }
+        "select_compound_spectrum" => {
+            let spectrum_id: String = args
+                .opt("spectrumId")?
+                .or(args.opt("spectrum_id")?)
+                .ok_or_else(|| "missing argument `spectrumId`".to_owned())?;
+            reply(e.select_compound_spectrum(&spectrum_id)?)
+        }
+        "nmr_add_manual_peak" => {
+            let ppm: f64 = args.req("ppm")?;
+            reply(e.add_manual_peak(ppm)?)
+        }
+        "nmr_delete_manual_peak" => {
+            let peak_id: String = args
+                .opt("peakId")?
+                .or(args.opt("peak_id")?)
+                .ok_or_else(|| "missing argument `peakId`".to_owned())?;
+            reply(e.delete_manual_peak(&peak_id)?)
         }
         "spectra_set_linear_prediction" => {
             let mode: String = args.req("mode")?;

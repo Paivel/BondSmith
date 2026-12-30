@@ -1,10 +1,11 @@
+import type { SpectrumOpenOptions } from "../ipc/client";
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import type { ChiralCertifiedResultDto } from "../ipc/client";
 
 const ChiralPdaPanel = lazy(() =>
   import("./ChiralPdaPanel").then((m) => ({ default: m.ChiralPdaPanel })),
 );
-import type { SpectraState } from "../canvas/SpectraCanvas";
+import type { SpectraState, ViewFigureFormat } from "../canvas/SpectraCanvas";
 import {
   isProtonSpectrum,
   multipletDisplayLabel,
@@ -207,6 +208,8 @@ export interface SpectraInspectorProps {
   readonly onCalibrateIntegral: (id: string, referenceH: number) => void;
   readonly onCopyExperimental: (style: ExperimentalStyle) => void;
   readonly onExportFigure: (req: SpectraExportFigureRequest) => void;
+  /** Saves the 1D spectrum exactly as it is on screen, with the chosen labels. */
+  readonly onExportViewFigure?: (format: ViewFigureFormat, labels: ViewFigureLabels) => void;
   readonly onExport2DFigure?: (format: "svg" | "pdf") => void;
   readonly onLoadBrukerFolder: (folderPath: string) => void;
   readonly onPickBrukerFolder: () => void;
@@ -238,6 +241,8 @@ export interface SpectraInspectorProps {
   readonly onOpenMultiVendorFile?: () => void;
   readonly stackSpacingPct?: number;
   readonly onStackSpacingChange?: (pct: number) => void;
+  /** Integrates one signal by hand (nuclei other than 1H are not integrated automatically). */
+  readonly onIntegrateMultiplet?: (id: string) => void;
   readonly onFocusMultipletRegion?: (ppmHigh: number, ppmLow: number) => void;
   // v0.5-v1.0 Processing & Apodization
   readonly processingWindow?: ApodizationWindowKind;
@@ -312,6 +317,13 @@ export interface SpectraInspectorProps {
     readonly forwardPoints: number;
     readonly backwardPoints: number;
   };
+  readonly onDeleteMultiplets?: (ids: readonly string[]) => void;
+  readonly openOptions?: SpectrumOpenOptions;
+  readonly onChangeOpenOptions?: (options: SpectrumOpenOptions) => void;
+  readonly onShowTopspin?: (show: boolean) => void;
+  readonly onReprocess?: () => void;
+  readonly baselineKnotsHidden?: boolean;
+  readonly onHideBaselineKnots?: (hidden: boolean) => void;
   readonly onApply1DLinearPrediction?: (
     mode: string,
     order: number,
@@ -772,6 +784,70 @@ const SCOPED_STYLES = `
 }
 `;
 
+const OPEN_STEP_CHOICES: readonly (readonly [
+  "autoPhase" | "baseline" | "solventReference" | "lineBroadening",
+  string,
+])[] = [
+  ["autoPhase", "Automatic phase"],
+  ["baseline", "Baseline (arPLS)"],
+  ["solventReference", "Solvent reference"],
+  ["lineBroadening", "Line broadening (EM)"],
+];
+
+export interface ViewFigureLabels {
+  readonly peakLabels: boolean;
+  readonly integrals: boolean;
+  readonly axisLabel: boolean;
+  readonly insets: boolean;
+  readonly onePeakColor: boolean;
+  readonly title: boolean;
+  readonly info: boolean;
+  readonly transparent: boolean;
+}
+
+const FIGURE_LABELS_KEY = "bondsmith.spectra.figureLabels.v1";
+
+const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])[] = [
+  ["peakLabels", "Peak labels"],
+  ["integrals", "Integrals"],
+  ["axisLabel", "Axis title"],
+  ["insets", "Zoom insets"],
+  ["onePeakColor", "Peaks in one color"],
+  ["title", "Name"],
+  ["info", "Nucleus, MHz, solvent"],
+  ["transparent", "Transparent"],
+];
+
+function readFigureLabels(): ViewFigureLabels {
+  const base: ViewFigureLabels = {
+    peakLabels: true,
+    integrals: true,
+    axisLabel: true,
+    insets: true,
+    onePeakColor: false,
+    title: false,
+    info: false,
+    transparent: false,
+  };
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(FIGURE_LABELS_KEY) ?? "{}") as Partial<ViewFigureLabels>;
+    const pick = (key: keyof ViewFigureLabels): boolean =>
+      typeof saved[key] === "boolean" ? saved[key] : base[key];
+    return {
+      peakLabels: pick("peakLabels"),
+      integrals: pick("integrals"),
+      axisLabel: pick("axisLabel"),
+      insets: pick("insets"),
+      onePeakColor: pick("onePeakColor"),
+      title: pick("title"),
+      info: pick("info"),
+      transparent: pick("transparent"),
+    };
+  } catch {
+    return base;
+  }
+}
+
 export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   state,
   multiplets,
@@ -783,8 +859,10 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onAnalyzeMultiplets,
   onDeleteMultiplet,
   onCalibrateIntegral,
+  onIntegrateMultiplet,
   onCopyExperimental,
   onExportFigure,
+  onExportViewFigure,
   onExport2DFigure,
   onLoadBrukerFolder,
   onPickBrukerFolder,
@@ -869,6 +947,13 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   process2DBusy = false,
   onRun2DProcess,
   lp1DParams,
+  onDeleteMultiplets,
+  openOptions,
+  onChangeOpenOptions,
+  onShowTopspin,
+  onReprocess,
+  baselineKnotsHidden = false,
+  onHideBaselineKnots,
   onApply1DLinearPrediction,
   lp2DParams,
   onApply2DLinearPrediction,
@@ -893,6 +978,16 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const [expStyle, setExpStyle] = useState<ExperimentalStyle>("acs");
   const [insetHigh, setInsetHigh] = useState<string>("");
   const [insetLow, setInsetLow] = useState<string>("");
+  const [figureLabels, setFigureLabels] = useState<ViewFigureLabels>(readFigureLabels);
+  const setFigureLabel = (key: keyof ViewFigureLabels, value: boolean): void => {
+    const next = { ...figureLabels, [key]: value };
+    setFigureLabels(next);
+    try {
+      window.localStorage.setItem(FIGURE_LABELS_KEY, JSON.stringify(next));
+    } catch {
+      // Storage may be unavailable; the choice then lasts until reload.
+    }
+  };
   const [exportTransparent, setExportTransparent] = useState<boolean>(true);
   const [calId, setCalId] = useState<string | null>(null);
   const [calVal, setCalVal] = useState<string>("1.0");
@@ -1243,6 +1338,69 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
           >
             Open JCAMP / Varian / CSV…
           </button>
+        )}
+        {!is2DMode && openOptions && onChangeOpenOptions && (
+          <details className="spectra-open-options">
+            <summary>
+              When opening: <strong>{openOptions.useTopspin ? "TopSpin result" : "reprocess"}</strong>
+            </summary>
+            <div className="segmented-choice" role="radiogroup" aria-label="How to open Bruker spectra">
+              {([[true, "TopSpin result"], [false, "Reprocess FID"]] as const).map(([useTopspin, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  role="radio"
+                  aria-checked={openOptions.useTopspin === useTopspin}
+                  className={`choice-btn ${openOptions.useTopspin === useTopspin ? "is-active" : ""}`}
+                  onClick={() => {
+                    onChangeOpenOptions({ ...openOptions, useTopspin });
+                    onShowTopspin?.(useTopspin);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="bs-spec-label">Reprocessing includes</span>
+            {OPEN_STEP_CHOICES.map(([key, label]) => (
+              <label key={key} className="inspector-checkbox">
+                <input
+                  type="checkbox"
+                  checked={openOptions[key]}
+                  onChange={(e) => onChangeOpenOptions({ ...openOptions, [key]: e.target.checked })}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+            <label className="inspector-checkbox">
+              <span>Zero-fill</span>
+              <select
+                className="solvent-select"
+                aria-label="Zero-fill when opening"
+                value={openOptions.zeroFill}
+                onChange={(e) => onChangeOpenOptions({ ...openOptions, zeroFill: Number(e.target.value) })}
+              >
+                <option value={0}>Default</option>
+                <option value={1}>1x</option>
+                <option value={2}>2x</option>
+                <option value={4}>4x</option>
+              </select>
+            </label>
+            <p className="panel-hint">
+              TopSpin result or Reprocess FID also switches the spectrum on screen. The boxes apply to spectra
+              opened from now on, or to this one with the button.
+            </p>
+            {onReprocess && (
+              <button
+                type="button"
+                className="secondary-btn"
+                title="Process the FID again with these settings. Phase and baseline points set by hand are dropped (undo brings them back)."
+                onClick={onReprocess}
+              >
+                Apply to This Spectrum
+              </button>
+            )}
+          </details>
         )}
         {!is2DMode && onOpenKineticsSeries && (
           <div className="inspector-row-actions" style={{ marginTop: 4 }}>
@@ -2473,7 +2631,17 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 Spline Knots
               </button>
             </div>
-            {effectiveBaselineMode === "spline_knots" && (
+            {effectiveBaselineMode === "spline_knots" && baselineKnotsHidden && (
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ marginTop: 4, padding: "4px 6px", fontSize: 10.5 }}
+                onClick={() => onHideBaselineKnots?.(false)}
+              >
+                Edit Knots ({effectiveSplineKnots.length})
+              </button>
+            )}
+            {effectiveBaselineMode === "spline_knots" && !baselineKnotsHidden && (
               <div style={{ display: "flex", flexDirection: "column", gap: 5, marginTop: 4 }}>
                 <div className="bs-spec-row">
                   <input
@@ -2538,6 +2706,18 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                       </span>
                     ))}
                   </div>
+                )}
+                {onHideBaselineKnots && (
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    style={{ padding: "4px 6px", fontSize: 10.5 }}
+                    disabled={effectiveSplineKnots.length < 2}
+                    title="Keep the baseline correction and hide its points"
+                    onClick={() => onHideBaselineKnots(true)}
+                  >
+                    Done
+                  </button>
                 )}
               </div>
             )}
@@ -2649,6 +2829,23 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
             >
               Split
             </button>
+            {onDeleteMultiplets && (
+              <button
+                type="button"
+                className="secondary-btn"
+                style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+                disabled={multiplets.length === 0}
+                title="Delete the checked signals, or all of them when none is checked. Manual peaks stay."
+                onClick={() => {
+                  onDeleteMultiplets(
+                    selectedMultipletIds.length > 0 ? selectedMultipletIds : multiplets.map((m) => m.id),
+                  );
+                  setSelectedMultipletIds([]);
+                }}
+              >
+                {selectedMultipletIds.length > 0 ? `Delete (${selectedMultipletIds.length})` : "Delete All"}
+              </button>
+            )}
           </div>
         )}
 
@@ -2672,6 +2869,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                         : undefined
                     }
                   >
+                    <div className="multiplet-head">
                     <div className="multiplet-main">
                       <input
                         type="checkbox"
@@ -2682,13 +2880,28 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                       />
                       <span className="mono multiplet-id">{displayLabel}</span>
                       <span className="mono">
-                        δ {m.ppm_center.toFixed(2)} ({m.multiplicity}
-                        {m.j_hz.length > 0 ? `, J=${m.j_hz.map((j) => j.toFixed(1)).join(",")}` : ""})
+                        δ{" "}
+                        {(m.text || `${m.ppm_center.toFixed(2)} (${m.multiplicity})`)
+                          .split(/\bJ(?= = )/)
+                          .map((part, idx) => (
+                            <React.Fragment key={idx}>
+                              {idx > 0 && <i>J</i>}
+                              {part}
+                            </React.Fragment>
+                          ))}
                       </span>
                     </div>
-                    <div className="multiplet-controls" onClick={(e) => e.stopPropagation()}>
-                      {isProton &&
-                        (calId === m.id ? (
+                    <div className="multiplet-values" onClick={(e) => e.stopPropagation()}>
+                      {normH == null && calId !== m.id && onIntegrateMultiplet ? (
+                          <button
+                            type="button"
+                            className="mini-link-btn"
+                            title={`Integrate ${displayLabel}`}
+                            onClick={() => onIntegrateMultiplet(m.id)}
+                          >
+                            ∫ Integrate
+                          </button>
+                        ) : (calId === m.id ? (
                           <form
                             className="multiplet-cal-inline"
                             onSubmit={(e) => {
@@ -2720,15 +2933,27 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                           <button
                             type="button"
                             className="mini-link-btn mono"
-                            title="Click to calibrate integral H count"
+                            title="Click to set this integral as the reference"
                             onClick={() => {
                               setCalId(m.id);
-                              setCalVal(normH != null ? normH.toFixed(1) : "1.0");
+                              setCalVal(normH != null ? Math.abs(normH).toFixed(1) : "1.0");
                             }}
                           >
-                            {normH != null ? `${normH.toFixed(1)}H` : "-"}
+                            {normH != null ? normH.toFixed(1).replace(/^-(0\.0)$/, "$1") : "-"}
                           </button>
                         ))}
+                      <button
+                        type="button"
+                        className="compound-action danger"
+                        aria-label={`Delete ${displayLabel}`}
+                        title="Delete multiplet"
+                        onClick={() => onDeleteMultiplet(m.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    </div>
+                    <div className="multiplet-controls" onClick={(e) => e.stopPropagation()}>
                       {onClassifyMultipletFromPeaks && (() => {
                         const lo = Math.min(m.ppm_low, m.ppm_high);
                         const hi = Math.max(m.ppm_low, m.ppm_high);
@@ -2776,15 +3001,6 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                           Split
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="compound-action danger"
-                        aria-label={`Delete ${displayLabel}`}
-                        title="Delete multiplet"
-                        onClick={() => onDeleteMultiplet(m.id)}
-                      >
-                        ×
-                      </button>
                     </div>
                   </div>
                   {isEditing && (
@@ -3327,8 +3543,40 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
               )}
             </div>
 
+            {onExportViewFigure && (
+              <div className="inset-row" style={{ marginTop: 8 }}>
+                <span className="panel-subtitle">Figure as on screen</span>
+                <div className="figure-label-grid">
+                  {FIGURE_LABEL_CHOICES.map(([key, label]) => (
+                    <label key={key} className="inspector-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={figureLabels[key]}
+                        onChange={(e) => setFigureLabel(key, e.target.checked)}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="inspector-row-actions" style={{ marginTop: 6 }}>
+                  {(["svg", "pdf", "png"] as const).map((format) => (
+                    <button
+                      key={format}
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      title="Same ppm range, height, colors and labels as on screen"
+                      onClick={() => onExportViewFigure(format, figureLabels)}
+                    >
+                      {format.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="inset-row" style={{ marginTop: 8 }}>
-              <span className="panel-subtitle">Zoom inset (optional ppm)</span>
+              <span className="panel-subtitle">Full-range figure · zoom inset (optional ppm)</span>
               <div className="inset-inputs">
                 <input
                   type="number"

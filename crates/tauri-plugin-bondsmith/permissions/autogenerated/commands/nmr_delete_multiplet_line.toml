@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-nmr-delete-multiplet-line"
+description = "Enables the nmr_delete_multiplet_line command without any pre-configured scope."
+commands.allow = ["nmr_delete_multiplet_line"]
+
+[[permission]]
+identifier = "deny-nmr-delete-multiplet-line"
+description = "Denies the nmr_delete_multiplet_line command without any pre-configured scope."
+commands.deny = ["nmr_delete_multiplet_line"]

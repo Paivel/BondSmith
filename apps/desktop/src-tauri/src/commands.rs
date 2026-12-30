@@ -488,7 +488,7 @@ pub fn document_open(
             .engine
             .lock()
             .map_err(|_| "engine lock poisoned".to_owned())?;
-        engine.open_document(&target)?
+        engine.open_in_new_file(|e| e.open_document(&target))?
     };
     v05.clear_study_session();
     Ok(props)
@@ -828,13 +828,18 @@ pub fn spectra_classify_multiplet_from_peaks(
 #[tauri::command]
 pub fn spectra_get_study_1d_traces(
     max_points: Option<usize>,
+    spectrum_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<Study1DTraceDto>, String> {
     let engine = state
         .engine
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
-    Ok(engine.get_study_1d_traces(max_points.unwrap_or(2048)))
+    let mut traces = engine.get_study_1d_traces(max_points.unwrap_or(2048));
+    if let Some(id) = spectrum_id {
+        traces.retain(|t| t.spectrum_id == id);
+    }
+    Ok(traces)
 }
 
 #[tauri::command]
@@ -848,6 +853,119 @@ pub fn spectra_copy_to_compound(
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
     engine.copy_spectrum_to_compound(&spectrum_id, &target_compound_id)
+}
+
+/// Writes a figure drawn by the interface to the path chosen in the save dialog.
+#[tauri::command(async)]
+pub fn spectra_save_view_figure(path: String, bytes_base64: String) -> Result<(), String> {
+    let target = std::path::Path::new(path.trim());
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "svg" | "pdf" | "png") {
+        return Err(format!("unsupported figure format `{ext}`"));
+    }
+    let bytes = crate::v05_dto::decode_base64(&bytes_base64)?;
+    std::fs::write(target, bytes).map_err(|e| format!("could not write {}: {e}", target.display()))
+}
+
+/// Moves a spectrum within its compound or to another one (see `EngineCore::move_spectrum`).
+#[tauri::command]
+pub fn spectra_move(
+    spectrum_id: String,
+    source_compound_id: String,
+    target_compound_id: String,
+    before_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<serde_json::Value, String> {
+    let mut engine = state
+        .engine
+        .lock()
+        .map_err(|_| "engine lock poisoned".to_owned())?;
+    let moved_id = engine.move_spectrum(
+        &spectrum_id,
+        &source_compound_id,
+        &target_compound_id,
+        before_id.as_deref(),
+    )?;
+    let study = serde_json::to_value(engine.study_state("Moved spectrum")).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "spectrum_id": moved_id, "study": study }))
+}
+
+#[tauri::command]
+pub fn study_files(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<bondsmith_engine::backend::StudyFileDto>, String> {
+    with_engine(&state, |e| Ok(e.study_files()))
+}
+
+#[tauri::command]
+pub fn study_file_new(state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.new_study_file();
+        Ok(e.study_state("New study file"))
+    })
+}
+
+#[tauri::command]
+pub fn study_file_select(
+    id: u32,
+    compound_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.select_study_file(id)?;
+        if let Some(compound_id) = compound_id {
+            e.select_compound(&compound_id)?;
+        }
+        Ok(e.study_state(""))
+    })
+}
+
+#[tauri::command]
+pub fn study_file_close(id: u32, state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.close_study_file(id)?;
+        Ok(e.study_state("Closed study file"))
+    })
+}
+
+/// Moves a spectrum to another open file (see `EngineCore::move_spectrum_between_files`).
+#[tauri::command]
+pub fn spectra_move_between_files(
+    spectrum_id: String,
+    source_file_id: u32,
+    source_compound_id: String,
+    target_file_id: u32,
+    target_compound_id: String,
+    before_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<serde_json::Value, String> {
+    with_engine(&state, |e| {
+        let moved_id = e.move_spectrum_between_files(
+            &spectrum_id,
+            (source_file_id, &source_compound_id),
+            (target_file_id, &target_compound_id),
+            before_id.as_deref(),
+        )?;
+        let study = serde_json::to_value(e.study_state("Moved spectrum")).map_err(|err| err.to_string())?;
+        Ok(serde_json::json!({ "spectrum_id": moved_id, "study": study }))
+    })
+}
+
+/// Removes a spectrum from any compound (see `EngineCore::remove_spectrum`).
+#[tauri::command]
+pub fn spectra_remove(
+    spectrum_id: String,
+    compound_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.remove_spectrum(&spectrum_id, &compound_id)?;
+        Ok(e.study_state("Removed spectrum"))
+    })
 }
 
 #[tauri::command]
@@ -1056,6 +1174,17 @@ pub fn assign_delete_link(
         .lock()
         .map_err(|_| "engine lock poisoned".to_owned())?;
     engine.delete_assignment_link(&id)
+}
+
+#[tauri::command]
+pub fn spectra_set_open_options(
+    options: bondsmith_engine::backend::SpectrumOpenOptions,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    with_engine(&state, |e| {
+        e.open_options = options;
+        Ok(())
+    })
 }
 
 #[tauri::command(async)]
@@ -1539,6 +1668,36 @@ pub fn nmr_edit_multiplet(
     state: State<'_, DesktopState>,
 ) -> Result<Vec<MultipletDto>, String> {
     with_engine(&state, |e| e.edit_multiplet_full(&req))
+}
+
+#[tauri::command]
+pub fn nmr_delete_peaks_in_region(
+    hi: f64,
+    lo: f64,
+    single_lines: bool,
+    state: State<'_, DesktopState>,
+) -> Result<(usize, Vec<bondsmith_engine::backend::ManualPeakDto>), String> {
+    with_engine(&state, |e| {
+        let count = e.delete_peaks_in_region(hi, lo, single_lines)?;
+        Ok((count, e.list_manual_peaks()))
+    })
+}
+
+#[tauri::command]
+pub fn nmr_delete_multiplet_line(
+    id: String,
+    ppm: f64,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| e.delete_multiplet_line(&id, ppm))
+}
+
+#[tauri::command]
+pub fn nmr_delete_multiplets(
+    ids: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<MultipletDto>, String> {
+    with_engine(&state, |e| Ok(e.delete_multiplets(&ids)))
 }
 
 #[tauri::command]

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-reorder-compounds"
+description = "Enables the reorder_compounds command without any pre-configured scope."
+commands.allow = ["reorder_compounds"]
+
+[[permission]]
+identifier = "deny-reorder-compounds"
+description = "Denies the reorder_compounds command without any pre-configured scope."
+commands.deny = ["reorder_compounds"]

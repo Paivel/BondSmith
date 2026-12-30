@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-list-compound-spectra"
+description = "Enables the list_compound_spectra command without any pre-configured scope."
+commands.allow = ["list_compound_spectra"]
+
+[[permission]]
+identifier = "deny-list-compound-spectra"
+description = "Denies the list_compound_spectra command without any pre-configured scope."
+commands.deny = ["list_compound_spectra"]

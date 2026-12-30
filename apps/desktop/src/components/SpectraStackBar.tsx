@@ -1,6 +1,6 @@
 import React from "react";
 
-export type SpectraStackMode = "single" | "overlay" | "stacked";
+export type SpectraStackMode = "single" | "overlay" | "stacked" | "split";
 
 export interface SpectraOverlayItem {
   readonly id: string;
@@ -34,6 +34,7 @@ const MODE_OPTIONS: readonly { readonly id: SpectraStackMode; readonly label: st
   { id: "single", label: "Single" },
   { id: "overlay", label: "Overlay" },
   { id: "stacked", label: "Stacked" },
+  { id: "split", label: "Split" },
 ];
 
 const EyeOpenIcon: React.FC = () => (

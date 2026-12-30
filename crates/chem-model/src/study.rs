@@ -379,6 +379,11 @@ pub struct DspRecipe {
     /// Manual baseline spline knots (ppm) of a 1D spectrum.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manual_baseline_knots_ppm: Vec<f64>,
+    /// `true` when TopSpin's `1r` is shown instead of the reprocessed FID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_vendor_processed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_shift_delta_ppm: Option<f64>,
 }
 
 impl Default for DspRecipe {
@@ -405,6 +410,8 @@ impl Default for DspRecipe {
             f1_lp_order: None,
             f1_lp_points: None,
             manual_baseline_knots_ppm: Vec::new(),
+            show_vendor_processed: false,
+            vendor_shift_delta_ppm: None,
         }
     }
 }
@@ -901,6 +908,9 @@ pub struct CompoundMetadata {
     /// Persisted per-spectrum view state keyed by `spectrum_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub spectrum_views: BTreeMap<String, SpectrumViewState>,
+    /// Display order of the attached spectra (`spectrum_id`s); empty in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spectrum_order: Vec<String>,
 }
 
 impl CompoundMetadata {
@@ -920,6 +930,7 @@ impl CompoundMetadata {
             characterization: None,
             salt_forms: Vec::new(),
             spectrum_views: BTreeMap::new(),
+            spectrum_order: Vec::new(),
         }
     }
 }

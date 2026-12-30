@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-file-new"
+description = "Enables the study_file_new command without any pre-configured scope."
+commands.allow = ["study_file_new"]
+
+[[permission]]
+identifier = "deny-study-file-new"
+description = "Denies the study_file_new command without any pre-configured scope."
+commands.deny = ["study_file_new"]

@@ -52,7 +52,7 @@ pub use multiplet::{
     ExperimentalFormatInput, ExperimentalStyle, IntegralRegion1D, MAX_FINITE_SNR, Multiplet1D,
     MultipletConfig, MultipletQcCode, MultipletQcIssue, MultipletQcReport, MultipletQcSeverity,
     Peak1D, analyze_multiplets, audit_integral_regions_qc, audit_multiplet_qc,
-    calibrate_integrals, format_experimental_1d, integrate_region, pick_peaks_1d,
+    calibrate_integrals, format_experimental_1d, format_signal, integrate_region, pick_peaks_1d,
     solvent_exclusion_windows, solvent_exclusion_windows_for_nucleus,
 };
 pub use nus2d::{
