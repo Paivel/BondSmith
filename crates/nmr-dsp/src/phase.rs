@@ -1322,6 +1322,209 @@ fn auto_phase_highpass_acme(
     }
 }
 
+/// Fine-tunes a phase on the flat parts of the spectrum around the signals.
+///
+/// Between signals an absorption line has died away as `1/d^2`, while a phase error leaves a tail
+/// that falls only as `1/d` and changes sign across the line: the baseline climbs on one side of a
+/// strong signal and dips on the other. Entropy looks at the signals themselves and is off by 5-10
+/// degrees when they overlap; here the overlap does not matter, because all their tails add up.
+/// The smooth part of the baseline is fitted at every step, so it does not count as a tail.
+fn refine_phase_by_tails(
+    spec: &[Complex64],
+    cfg: &AutoPhaseConfig,
+    coarse: AutoPhaseResult,
+) -> AutoPhaseResult {
+    const BLOCKS: usize = 2048;
+    const STIFF: usize = 8;
+    const FLEXIBLE: usize = 20;
+    const SAME_DEG: f64 = 4.0;
+    const CLEAR_GAIN: f64 = 10.0;
+    const TEMPER: f64 = 0.3;
+    const FIRST_ESTIMATE_DEG: f64 = 12.0;
+    const USUAL_SLOPE_DEG: f64 = 150.0;
+    let n = spec.len();
+    let hz_per_bin = cfg.sw_hz / n as f64;
+    if n < 4096 || !(hz_per_bin.is_finite() && hz_per_bin > 0.0) {
+        return coarse;
+    }
+    let bins = |hz: f64| ((hz / hz_per_bin).round() as usize).max(1);
+
+    // Leave out the signals with their closest surroundings.
+    let narrow = complex_high_pass(spec, bins(35.0).clamp(4, n / 12));
+    let floor = 6.0 * complex_noise_sigma(&narrow);
+    let top = narrow.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
+    if !(floor > 0.0 && top > 5.0 * floor) {
+        return coarse;
+    }
+    let gap = bins(12.0);
+    let mut used = vec![true; n];
+    let mut blocked_to = 0usize;
+    for k in 0..n {
+        if narrow[k].norm() > floor {
+            let from = k.saturating_sub(gap).max(blocked_to);
+            let to = (k + gap + 1).min(n);
+            if from < to {
+                used[from..to].fill(false);
+            }
+            blocked_to = blocked_to.max(to);
+        }
+    }
+
+    // Average what is left in blocks: position, value, weight.
+    let size = n.div_ceil(BLOCKS);
+    let mut points: Vec<(f64, Complex64, f64)> = Vec::with_capacity(BLOCKS);
+    for (b, block) in spec.chunks(size).enumerate() {
+        let mut sum = Complex64::new(0.0, 0.0);
+        let mut at = 0.0;
+        let mut count = 0usize;
+        for (j, &z) in block.iter().enumerate() {
+            if used[b * size + j] {
+                sum += z;
+                at += (b * size + j) as f64;
+                count += 1;
+            }
+        }
+        // The filter edges of the spectrum say nothing about the phase.
+        let x = at / count.max(1) as f64 / n as f64;
+        if 4 * count >= size && (0.03..=0.97).contains(&x) {
+            points.push((x, sum / count as f64, (count as f64 / size as f64).sqrt()));
+        }
+    }
+    if points.len() < BLOCKS / 4 {
+        return coarse;
+    }
+
+    let start = coarse.params;
+    // Where the signals are: the phase there is what counts, the slope matters only through it.
+    let (mut total, mut centre, mut spread) = (0.0, 0.0, 0.0);
+    for (k, z) in narrow.iter().enumerate() {
+        if z.norm() > floor {
+            total += z.norm();
+            let x = k as f64 / n as f64 - cfg.pivot_frac;
+            centre += z.norm() * x;
+            spread += z.norm() * x * x;
+        }
+    }
+    let centre = centre / total.max(1e-300);
+    let spread = (spread / total.max(1e-300) - centre * centre).max(0.0);
+    let start_there = start.ph0_deg + start.ph1_deg * centre;
+
+    // Likelihood of the tails, with the first estimate at the signals and a moderate slope as prior
+    // knowledge. Returns the phase at the signals, the slope and how clearly the tails ask for it.
+    let evidence = TEMPER * points.len() as f64;
+    let fit = |misfit: &dyn Fn(f64, f64) -> f64| {
+        let scale = misfit(start.ph0_deg, start.ph1_deg).max(1e-300);
+        let cost = |there: f64, ph1: f64| {
+            evidence * (misfit(there - ph1 * centre, ph1) / scale).ln()
+                + 0.5 * ((there - start_there).powi(2) + (ph1 - start.ph1_deg).powi(2) * spread)
+                    / FIRST_ESTIMATE_DEG.powi(2)
+                + 0.5 * (ph1 / USUAL_SLOPE_DEG).powi(2)
+        };
+        let mut best = (start_there, start.ph1_deg, cost(start_there, start.ph1_deg));
+        for slope in [start.ph1_deg, 0.0] {
+            let found = nelder_mead_2d((start_there, slope), (6.0, 15.0), 100, 0.1, cost);
+            if found.2 < best.2 {
+                best = found;
+            }
+        }
+        let gain = evidence * (scale / misfit(best.0 - best.1 * centre, best.1)).ln();
+        (best.0, best.1, gain)
+    };
+    let real_part = |ph0: f64, ph1: f64| -> Vec<f64> {
+        points
+            .iter()
+            .map(|&(x, z, _)| {
+                let (sin, cos) = (ph0 + ph1 * (x - cfg.pivot_frac)).to_radians().sin_cos();
+                z.re * cos + z.im * sin
+            })
+            .collect()
+    };
+    let (there, ph1, gain) = fit(&|a, b| tail_misfit::<STIFF>(&points, &real_part(a, b)));
+    if gain < CLEAR_GAIN || (there - start_there).abs() > 45.0 {
+        return coarse;
+    }
+    // A broad hump under the signals can pass for tails, and then a more flexible baseline gives
+    // another phase. Only a phase that both agree on is taken.
+    let (flexible, flexible_ph1, _) =
+        fit(&|a, b| tail_misfit::<FLEXIBLE>(&points, &real_part(a, b)));
+    let apart = (there - flexible).hypot((ph1 - flexible_ph1) * spread.sqrt());
+    if apart > SAME_DEG {
+        return coarse;
+    }
+    AutoPhaseResult {
+        params: PhaseParams {
+            ph0_deg: wrap_deg_180(there - ph1 * centre),
+            ph1_deg: ph1,
+            pivot_frac: start.pivot_frac,
+        },
+        ..coarse
+    }
+}
+
+/// Mean absolute deviation (weighted, robust to a few leftover signals) of `values` from a smooth
+/// polynomial baseline with `T` terms.
+fn tail_misfit<const T: usize>(points: &[(f64, Complex64, f64)], values: &[f64]) -> f64 {
+    let mut fit = [0.0_f64; T];
+    let mut limit = f64::INFINITY;
+    let mut result = 0.0;
+    let basis = |x: f64| {
+        // Chebyshev polynomials keep the fit well conditioned.
+        let t = 2.0 * x - 1.0;
+        let mut p = [1.0_f64; T];
+        if T > 1 {
+            p[1] = t;
+        }
+        for i in 2..T {
+            p[i] = 2.0 * t * p[i - 1] - p[i - 2];
+        }
+        p
+    };
+    let deviation = |fit: &[f64; T], p: &[f64; T], v: f64| {
+        v - fit.iter().zip(p).map(|(a, b)| a * b).sum::<f64>()
+    };
+    for _ in 0..3 {
+        let mut a = [[0.0_f64; T]; T];
+        let mut b = [0.0_f64; T];
+        for (&(x, _, w), &v) in points.iter().zip(values) {
+            let p = basis(x);
+            let d = deviation(&fit, &p, v).abs();
+            let w = if d > limit { w * limit / d } else { w };
+            for i in 0..T {
+                for j in 0..T {
+                    a[i][j] += w * p[i] * p[j];
+                }
+                b[i] += w * p[i] * v;
+            }
+        }
+        // Gaussian elimination; the matrix is symmetric and positive.
+        for i in 0..T {
+            if a[i][i].abs() < 1e-300 {
+                return f64::INFINITY;
+            }
+            for k in (i + 1)..T {
+                let f = a[k][i] / a[i][i];
+                for j in i..T {
+                    a[k][j] -= f * a[i][j];
+                }
+                b[k] -= f * b[i];
+            }
+        }
+        for i in (0..T).rev() {
+            let known: f64 = ((i + 1)..T).map(|j| a[i][j] * fit[j]).sum();
+            fit[i] = (b[i] - known) / a[i][i];
+        }
+        let mut all: Vec<f64> = points
+            .iter()
+            .zip(values)
+            .map(|(&(x, _, _), &v)| deviation(&fit, &basis(x), v).abs())
+            .collect();
+        result = all.iter().sum::<f64>() / all.len() as f64;
+        let mid = all.len() / 2;
+        limit = (3.0 * *all.select_nth_unstable_by(mid, f64::total_cmp).1).max(1e-300);
+    }
+    result
+}
+
 /// Sign-invariant Local Wing-Symmetry auto-phaser for DEPT-135 / APT / phase-edited spectra.
 ///
 /// Works identically when peaks are positive (`CH`/`CH3`) OR negative (`CH2`):
@@ -1505,7 +1708,9 @@ pub fn auto_phase_with_carrier(
 
     match method {
         AutoPhaseMethod::HighPassAcme => {
-            auto_phase_highpass_acme(&work_spec, &work_masks, cfg, work_sigma)
+            let coarse = auto_phase_highpass_acme(&work_spec, &work_masks, cfg, work_sigma);
+            // The residue of a suppressed solvent has a phase and tails of its own.
+            if work_masks.is_empty() { refine_phase_by_tails(spec, cfg, coarse) } else { coarse }
         }
         AutoPhaseMethod::WingSymmetry => {
             auto_phase_wing_symmetry(&work_spec, &work_masks, cfg, work_sigma)

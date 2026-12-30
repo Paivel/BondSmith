@@ -1,0 +1,129 @@
+//! Automatic phase on crowded spectra with a known phase: overlapping aromatic multiplets next to
+//! broad, strong alkyl signals.
+
+use std::f64::consts::PI;
+
+use nmr_dsp::phase::{AutoPhaseConfig, angle_diff_deg, auto_phase_with_carrier};
+use nmr_dsp::FftCache;
+use num_complex::Complex64;
+
+const SF_MHZ: f64 = 400.13;
+const SW_HZ: f64 = 8012.8;
+const OFFSET_PPM: f64 = 16.0;
+
+/// Small deterministic generator (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.unit()
+    }
+
+    fn gauss(&mut self) -> f64 {
+        (-2.0 * self.unit().max(1e-300).ln()).sqrt() * (2.0 * PI * self.unit()).cos()
+    }
+}
+
+struct Line {
+    ppm: f64,
+    area: f64,
+    width_hz: f64,
+}
+
+/// A singlet, doublet, triplet or quartet.
+fn multiplet(lines: &mut Vec<Line>, random: &mut Random, ppm: f64, area: f64) {
+    let width_hz = random.range(0.9, 2.0);
+    let j = random.range(6.5, 8.0) / SF_MHZ;
+    let pattern: &[f64] = match (random.unit() * 4.0) as usize {
+        0 => &[1.0],
+        1 => &[0.5, 0.5],
+        2 => &[0.25, 0.5, 0.25],
+        _ => &[0.125, 0.375, 0.375, 0.125],
+    };
+    for (i, share) in pattern.iter().enumerate() {
+        let shift = (i as f64 - (pattern.len() - 1) as f64 / 2.0) * j;
+        lines.push(Line { ppm: ppm + shift, area: area * share, width_hz });
+    }
+}
+
+/// Largest phase error (degrees) over all signals of one random spectrum.
+fn worst_phase_error(seed: u64) -> f64 {
+    let mut random = Random(seed * 7919 + 104_729);
+    for _ in 0..8 {
+        random.unit();
+    }
+    let ph0 = random.range(-180.0, 180.0);
+    let ph1 = random.range(-90.0, 90.0);
+    let mut lines = Vec::new();
+    for _ in 0..14 {
+        let ppm = random.range(6.9, 8.0);
+        multiplet(&mut lines, &mut random, ppm, 1.0);
+    }
+    for _ in 0..3 {
+        lines.push(Line {
+            ppm: random.range(1.55, 2.15),
+            area: random.range(6.0, 15.0),
+            width_hz: random.range(6.0, 25.0),
+        });
+    }
+    for _ in 0..6 {
+        let ppm = random.range(1.0, 4.5);
+        multiplet(&mut lines, &mut random, ppm, 2.0);
+    }
+
+    let sw_ppm = SW_HZ / SF_MHZ;
+    let phase_at = |ppm: f64| ph0 + ph1 * (OFFSET_PPM - ppm) / sw_ppm;
+    let mut fid = vec![Complex64::new(0.0, 0.0); 32_768];
+    for line in &lines {
+        let hz = (line.ppm - (OFFSET_PPM - sw_ppm / 2.0)) * SF_MHZ;
+        let step = Complex64::from_polar((-PI * line.width_hz / SW_HZ).exp(), 2.0 * PI * hz / SW_HZ);
+        let mut z = Complex64::from_polar(line.area, phase_at(line.ppm).to_radians());
+        for point in &mut fid {
+            *point += z;
+            z *= step;
+        }
+    }
+    let noise = 0.6 * (-random.range(0.0, 5.0)).exp();
+    for (i, point) in fid.iter_mut().enumerate() {
+        *point += Complex64::new(random.gauss() * noise, random.gauss() * noise);
+        *point *= (-PI * 0.3 * i as f64 / SW_HZ).exp();
+    }
+    fid[0] *= 0.5;
+
+    let spectrum = FftCache::new().bruker_spectrum(&fid, 65_536);
+    let cfg = AutoPhaseConfig {
+        pulprog: "zg30".into(),
+        solvent: "CDCl3".into(),
+        temp_k: Some(298.0),
+        offset_ppm: OFFSET_PPM,
+        sw_hz: SW_HZ,
+        sf_mhz: SF_MHZ,
+        pivot_frac: 0.0,
+        force_method: None,
+        water_mask_ppm: None,
+    };
+    let found = auto_phase_with_carrier(&spectrum, &cfg, Some(6.0), &[]).params;
+    lines
+        .iter()
+        .map(|line| {
+            let at = found.ph0_deg + found.ph1_deg * (OFFSET_PPM - line.ppm) / sw_ppm;
+            angle_diff_deg(at, phase_at(line.ppm)).abs()
+        })
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn crowded_spectra_are_phased_within_five_degrees() {
+    let errors: Vec<f64> = (1..=16).map(worst_phase_error).collect();
+    assert!(
+        errors.iter().all(|e| *e < 5.0),
+        "phase error of each spectrum in degrees: {errors:.1?}"
+    );
+}
