@@ -2615,7 +2615,14 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
               );
             }
           } else {
-            queuePeakLabel(m.id, m.ppm_center, xMid, tickColor, isArmed || isHl, false);
+            queuePeakLabel(
+              m.id,
+              m.ppm_center,
+              ppmToX(m.ppm_center, cssW, ppmL, ppmR),
+              tickColor,
+              isArmed || isHl,
+              false,
+            );
           }
 
           if (!isProton) continue;

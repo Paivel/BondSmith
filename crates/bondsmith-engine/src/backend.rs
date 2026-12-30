@@ -7504,10 +7504,8 @@ impl EngineCore {
         let num_bins = req.num_bins.clamp(128, 4096) as usize;
         let sw = p.sw_ppm.max(1e-6);
 
-        let k_start_f = ((p.offset_ppm - f64::from(req.ppm_left)) / sw) * (n as f64);
-        let k_end_f = ((p.offset_ppm - f64::from(req.ppm_right)) / sw) * (n as f64);
-        let k_start = (k_start_f.floor().max(0.0) as usize).min(n.saturating_sub(1));
-        let k_end = (k_end_f.ceil().max((k_start + 1) as f64) as usize).min(n);
+        let (k_start, k_end) =
+            p.frame_range(f64::from(req.ppm_left), f64::from(req.ppm_right), num_bins);
 
         let pivot_frac = ((p.offset_ppm - f64::from(req.pivot_ppm)) / sw).clamp(0.0, 1.0);
         let pivot_differs = (pivot_frac - p.phase.pivot_frac).abs() > 1e-5
@@ -7966,7 +7964,9 @@ impl EngineCore {
                 m.ppm_high = hi;
                 m.ppm_low = lo;
             }
-            if spec.shift_ppm.is_none() {
+            // New integral limits do not move the signal itself, unless they no longer contain it.
+            let center = self.multiplets[pos].ppm_center;
+            if spec.shift_ppm.is_none() && !(center >= lo && center <= hi) {
                 self.multiplets[pos].ppm_center = 0.5 * (hi + lo);
             }
         }
@@ -13966,10 +13966,11 @@ fn sync_multiplets_after_reprocess(
     for m in multiplets.iter_mut() {
         let hi = m.ppm_high.max(m.ppm_low);
         let lo = m.ppm_high.min(m.ppm_low);
-        let k_start = (((processed.offset_ppm - hi) / sw) * n as f64)
+        // The limits sit on data points: rounding must not take one more on each side.
+        let k_start = (((processed.offset_ppm - hi) / sw) * n as f64 + 1e-3)
             .floor()
             .clamp(0.0, (n - 1) as f64) as usize;
-        let k_end = (((processed.offset_ppm - lo) / sw) * n as f64)
+        let k_end = (((processed.offset_ppm - lo) / sw) * n as f64 - 1e-3)
             .ceil()
             .clamp(k_start as f64, (n - 1) as f64) as usize;
         let region = integrate_region(
@@ -14193,6 +14194,7 @@ fn dsp_recipe_to_model(recipe: &DspRecipe1D, processed: &Processed1D, zf_factor:
         f1_lp_enabled: None,
         f1_lp_order: None,
         f1_lp_points: None,
+        manual_baseline_knots_ppm: Vec::new(),
     }
 }
 
@@ -14345,7 +14347,10 @@ fn spectrum_record_from_session(
             title,
             raw_blob_key: None,
         },
-        recipe: dsp_recipe_to_model(&session.recipe, &session.processed, session.zf_factor),
+        recipe: DspRecipe {
+            manual_baseline_knots_ppm: session.manual_baseline_knots_ppm.clone(),
+            ..dsp_recipe_to_model(&session.recipe, &session.processed, session.zf_factor)
+        },
         multiplets: multiplets.to_vec(),
         manual_peaks: persisted_manual_peaks_from_dtos(manual_peaks),
         raw_files: session.raw_files.clone(),
@@ -14434,7 +14439,10 @@ fn restore_bruker_session_from_record(
     })?;
 
     let (recipe, zf_factor) = dsp_recipe_from_model(&spec.recipe, &exp);
-    let processed = pipeline.process_bruker(&exp, &recipe).map_err(|e| {
+    let mut manual_baseline_knots_ppm = spec.recipe.manual_baseline_knots_ppm.clone();
+    manual_baseline_knots_ppm.retain(|k| k.is_finite());
+    manual_baseline_knots_ppm.truncate(256);
+    let processed = reprocess_session_with_knots(pipeline, &exp, &recipe, &manual_baseline_knots_ppm).map_err(|e| {
         if let Some(ref td) = temp_dir {
             let _ = std::fs::remove_dir_all(td);
         }
@@ -14468,7 +14476,7 @@ fn restore_bruker_session_from_record(
         processed,
         last_arpls_log10_lambda,
         zf_factor,
-        manual_baseline_knots_ppm: Vec::new(),
+        manual_baseline_knots_ppm,
         raw_files,
         temp_dir: temp_dir.map(|p| Arc::new(TempDirGuard::new(p))),
     })
@@ -18142,6 +18150,10 @@ mod tests {
             "widening bounds must rescale n_h: got {:?}, expected {expected_nh}",
             widened[0].n_h
         );
+        assert!(
+            (widened[0].ppm_center - cal[0].ppm_center).abs() < 1e-9,
+            "new integral limits must not move the signal"
+        );
 
         // 6. Shifting `shift_ppm` outside `[ppm_low, ppm_high]` recomputes k_start/k_end/raw_area & shifts lines_hz.
         let old_k_start = widened[0].k_start;
@@ -19459,6 +19471,14 @@ mod tests {
         crate::v05_engine::attach_2d_summary_to_engine(&mut writer, &sum_2d);
         let hsqc_id = sum_2d.id.clone();
 
+        // Manual baseline points are part of the processing, so they are saved too.
+        writer
+            .reprocess_bruker_recipe(UpdateRecipeRequest {
+                manual_baseline_knots_ppm: Some(vec![9.0, 5.0, 1.0]),
+                ..UpdateRecipeRequest::default()
+            })
+            .expect("set C1 baseline points");
+
         // Compound 2: 1D + 1 manual peak
         writer.new_compound();
         let dto_c2 = writer
@@ -19481,6 +19501,13 @@ mod tests {
         let mut reader = EngineCore::new();
         reader.open_document(&chemz_path).expect("reopen .chemz");
         let state = reader.study_state("");
+
+        reader.select_compound("cmpd_001").expect("select C1");
+        assert_eq!(
+            reader.bruker.as_ref().expect("C1 1D spectrum").manual_baseline_knots_ppm.len(),
+            3,
+            "baseline points must survive save and reopen"
+        );
 
         // (a) spectra_by_compound IMMEDIATELY lists spectra for BOTH compounds!
         assert_eq!(state.spectra_by_compound.len(), 2);

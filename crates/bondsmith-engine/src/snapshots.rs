@@ -171,10 +171,8 @@ pub fn render_nmr1_frame_from_processed(
     let num_bins = req.num_bins.clamp(128, 4096) as usize;
     let sw = p.sw_ppm.max(1e-6);
 
-    let k_start_f = ((p.offset_ppm - f64::from(req.ppm_left)) / sw) * (n as f64);
-    let k_end_f = ((p.offset_ppm - f64::from(req.ppm_right)) / sw) * (n as f64);
-    let k_start = (k_start_f.floor().max(0.0) as usize).min(n.saturating_sub(1));
-    let k_end = (k_end_f.ceil().max((k_start + 1) as f64) as usize).min(n);
+    let (k_start, k_end) =
+        p.frame_range(f64::from(req.ppm_left), f64::from(req.ppm_right), num_bins);
 
     let pivot_frac = ((p.offset_ppm - f64::from(req.pivot_ppm)) / sw).clamp(0.0, 1.0);
     let pivot_differs = (pivot_frac - p.phase.pivot_frac).abs() > 1e-5
