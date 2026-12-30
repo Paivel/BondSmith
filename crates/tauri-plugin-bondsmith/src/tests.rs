@@ -31,6 +31,7 @@ const DESKTOP_ONLY: &[&str] = &[
     "app_check_update",
     "app_consume_pending_open_paths",
     "app_download_and_open_update",
+    "app_install_signed_update",
     "app_open_guide_book",
     "app_open_releases_page",
     "check_autosave_recovery",
