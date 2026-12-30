@@ -481,8 +481,18 @@ pub fn drag_phase_with_baseline_to_nmr1(
     #[allow(clippy::cast_possible_truncation)]
     let ppm_left = (offset_ppm - (k_start as f64 / n as f64) * sw_ppm) as f32;
     #[allow(clippy::cast_possible_truncation)]
-    let ppm_right = (offset_ppm - (k_end_clamped as f64 / n as f64) * sw_ppm) as f32;
+    let ppm_right =
+        (offset_ppm - (frame_right_edge(k_start, k_end_clamped, num_bins) / n as f64) * sw_ppm) as f32;
     encode_nmr1_envelope(flags, ppm_left, ppm_right, y_min, y_max, &bins)
+}
+
+/// Point index that the last bin of a frame over `[k_start..k_end)` stands for. When there are no
+/// more points than bins, the bins run from the first point to the last one, so the frame ends at
+/// `k_end - 1`; ending it at `k_end` stretches the trace and moves peaks by up to one point.
+#[must_use]
+pub fn frame_right_edge(k_start: usize, k_end: usize, num_bins: usize) -> f64 {
+    let span = k_end.saturating_sub(k_start);
+    if (2..=num_bins).contains(&span) { (k_end - 1) as f64 } else { k_end as f64 }
 }
 
 // ============================================================================
@@ -1522,6 +1532,32 @@ pub fn all_finite(data: &[f64]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zoomed in to a few points, the peak drawn from a frame must stand at its own shift.
+    #[test]
+    fn zoomed_frame_keeps_peaks_at_their_shift() {
+        let (n, peak) = (1000usize, 510usize);
+        let (offset_ppm, sw_ppm) = (12.0, 10.0);
+        let mut spec = vec![Complex64::new(0.0, 0.0); n];
+        spec[peak] = Complex64::new(1.0, 0.0);
+        let num_bins = 401usize;
+        let frame = drag_phase_to_nmr1(
+            &spec, offset_ppm, sw_ppm, 500, 521, num_bins, PhaseParams::default(), 0,
+        );
+        let f32_at = |byte: usize| {
+            f64::from(f32::from_le_bytes(frame[byte..byte + 4].try_into().unwrap()))
+        };
+        let (left, right) = (f32_at(16), f32_at(20));
+        let highest = (0..num_bins)
+            .max_by(|&a, &b| {
+                let max_of = |bin: usize| f32_at(NMR1_HEADER_BYTES + bin * 8 + 4);
+                max_of(a).total_cmp(&max_of(b))
+            })
+            .unwrap();
+        let drawn = left + (right - left) * highest as f64 / (num_bins - 1) as f64;
+        let expected = offset_ppm - peak as f64 / n as f64 * sw_ppm;
+        assert!((drawn - expected).abs() < 5e-4, "drawn at {drawn}, expected {expected}");
+    }
 
     #[test]
     fn fused_drag_phase_matches_full_phase_real_min_max() {

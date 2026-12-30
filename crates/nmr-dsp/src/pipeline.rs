@@ -299,7 +299,9 @@ impl MinMaxPyramid {
         }
         let span = k_end - k_start;
         let pts_per_bin = span / num_bins;
-        if pts_per_bin < 4 || self.levels.is_empty() {
+        // Mipmap blocks are not aligned to bin edges and widen narrow peaks by up to a block on each
+        // side, which is visible when a bin holds only a few points: scan those exactly instead.
+        if pts_per_bin < 32 || self.levels.is_empty() {
             return bin_real_viewport(real, k_start, k_end, out_min_max);
         }
 
@@ -390,6 +392,22 @@ impl Processed1D {
         self.offset_ppm - (k / self.real.len().max(1) as f64) * self.sw_ppm
     }
 
+    /// Points `[k_start..k_end)` that a frame needs to cover the shift range on screen.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn frame_range(&self, ppm_left: f64, ppm_right: f64, num_bins: usize) -> (usize, usize) {
+        // Shifts travel as `f32`: do not take one more point because of its rounding.
+        const ROUNDING: f64 = 0.01;
+        let n = self.real.len();
+        let sw = self.sw_ppm.max(1e-6);
+        let k_of = |ppm: f64| ((self.offset_ppm - ppm) / sw) * (n as f64);
+        let k_start = ((k_of(ppm_left) + ROUNDING).floor().max(0.0) as usize).min(n.saturating_sub(1));
+        let k_end = ((k_of(ppm_right) - ROUNDING).ceil().max((k_start + 1) as f64) as usize).min(n);
+        // Zoomed in, a frame ends at its last point, so take the point at the right edge too.
+        let k_end = if k_end - k_start < num_bins { (k_end + 1).min(n) } else { k_end };
+        (k_start, k_end)
+    }
+
     /// Encode the current processed real spectrum viewport `[k_start..k_end)` to Tier-2 `NMR1` bytes.
     #[must_use]
     pub fn viewport_to_nmr1(&self, k_start: usize, k_end: usize, num_bins: usize) -> Vec<u8> {
@@ -400,7 +418,8 @@ impl Processed1D {
         #[allow(clippy::cast_possible_truncation)]
         let ppm_left = self.ppm_at(k_start as f64) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let ppm_right = self.ppm_at(k_end_c as f64) as f32;
+        let ppm_right =
+            self.ppm_at(crate::phase::frame_right_edge(k_start, k_end_c, num_bins)) as f32;
         encode_nmr1_envelope(self.nmr1_flags, ppm_left, ppm_right, y_min, y_max, &bins)
     }
 

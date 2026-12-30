@@ -376,6 +376,9 @@ pub struct DspRecipe {
     pub f1_lp_order: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f1_lp_points: Option<usize>,
+    /// Manual baseline spline knots (ppm) of a 1D spectrum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_baseline_knots_ppm: Vec<f64>,
 }
 
 impl Default for DspRecipe {
@@ -401,6 +404,7 @@ impl Default for DspRecipe {
             f1_lp_enabled: None,
             f1_lp_order: None,
             f1_lp_points: None,
+            manual_baseline_knots_ppm: Vec::new(),
         }
     }
 }
