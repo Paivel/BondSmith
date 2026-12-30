@@ -488,7 +488,7 @@ pub fn document_open(
             .engine
             .lock()
             .map_err(|_| "engine lock poisoned".to_owned())?;
-        engine.open_document(&target)?
+        engine.open_in_new_file(|e| e.open_document(&target))?
     };
     v05.clear_study_session();
     Ok(props)
@@ -892,6 +892,67 @@ pub fn spectra_move(
     )?;
     let study = serde_json::to_value(engine.study_state("Moved spectrum")).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "spectrum_id": moved_id, "study": study }))
+}
+
+#[tauri::command]
+pub fn study_files(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<bondsmith_engine::backend::StudyFileDto>, String> {
+    with_engine(&state, |e| Ok(e.study_files()))
+}
+
+#[tauri::command]
+pub fn study_file_new(state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.new_study_file();
+        Ok(e.study_state("New study file"))
+    })
+}
+
+#[tauri::command]
+pub fn study_file_select(
+    id: u32,
+    compound_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.select_study_file(id)?;
+        if let Some(compound_id) = compound_id {
+            e.select_compound(&compound_id)?;
+        }
+        Ok(e.study_state(""))
+    })
+}
+
+#[tauri::command]
+pub fn study_file_close(id: u32, state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
+    with_engine(&state, |e| {
+        e.close_study_file(id)?;
+        Ok(e.study_state("Closed study file"))
+    })
+}
+
+/// Moves a spectrum to another open file (see `EngineCore::move_spectrum_between_files`).
+#[tauri::command]
+pub fn spectra_move_between_files(
+    spectrum_id: String,
+    source_file_id: u32,
+    source_compound_id: String,
+    target_file_id: u32,
+    target_compound_id: String,
+    before_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<serde_json::Value, String> {
+    with_engine(&state, |e| {
+        let moved_id = e.move_spectrum_between_files(
+            &spectrum_id,
+            (source_file_id, &source_compound_id),
+            (target_file_id, &target_compound_id),
+            before_id.as_deref(),
+        )?;
+        let study = serde_json::to_value(e.study_state("Moved spectrum")).map_err(|err| err.to_string())?;
+        Ok(serde_json::json!({ "spectrum_id": moved_id, "study": study }))
+    })
 }
 
 /// Removes a spectrum from any compound (see `EngineCore::remove_spectrum`).

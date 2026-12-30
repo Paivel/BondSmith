@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-file-select"
+description = "Enables the study_file_select command without any pre-configured scope."
+commands.allow = ["study_file_select"]
+
+[[permission]]
+identifier = "deny-study-file-select"
+description = "Denies the study_file_select command without any pre-configured scope."
+commands.deny = ["study_file_select"]

@@ -70,10 +70,15 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-spectra-copy-to-compound`
 - `allow-spectra-pick-peaks-in-region`
 - `allow-study-export-compound-bytes`
+- `allow-study-files`
+- `allow-study-file-new`
+- `allow-study-file-select`
+- `allow-study-file-close`
 - `allow-list-compound-spectra`
 - `allow-reorder-compounds`
 - `allow-spectra-move`
 - `allow-spectra-remove`
+- `allow-spectra-move-between-files`
 - `allow-select-compound-spectrum`
 - `allow-nmr-add-manual-peak`
 - `allow-nmr-delete-manual-peak`
@@ -3222,6 +3227,32 @@ Denies the spectra_move command without any pre-configured scope.
 <tr>
 <td>
 
+`bondsmith:allow-spectra-move-between-files`
+
+</td>
+<td>
+
+Enables the spectra_move_between_files command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-spectra-move-between-files`
+
+</td>
+<td>
+
+Denies the spectra_move_between_files command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `bondsmith:allow-spectra-open-detected-nmr`
 
 </td>
@@ -3475,6 +3506,110 @@ Enables the study_export_compound_bytes command without any pre-configured scope
 <td>
 
 Denies the study_export_compound_bytes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-file-close`
+
+</td>
+<td>
+
+Enables the study_file_close command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-file-close`
+
+</td>
+<td>
+
+Denies the study_file_close command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-file-new`
+
+</td>
+<td>
+
+Enables the study_file_new command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-file-new`
+
+</td>
+<td>
+
+Denies the study_file_new command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-file-select`
+
+</td>
+<td>
+
+Enables the study_file_select command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-file-select`
+
+</td>
+<td>
+
+Denies the study_file_select command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-files`
+
+</td>
+<td>
+
+Enables the study_files command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-files`
+
+</td>
+<td>
+
+Denies the study_files command without any pre-configured scope.
 
 </td>
 </tr>

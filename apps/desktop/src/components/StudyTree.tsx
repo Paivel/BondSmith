@@ -77,9 +77,25 @@ export interface StudyTreeProps {
   /** Called when a spectrum chip is dropped at a new place, in the same or another compound. */
   readonly onMoveSpectrum?: (move: SpectrumMove) => void;
   readonly onRemoveSpectrum?: (compoundId: string, spectrumId: string) => void;
+  /** Other open study files, shown around the compounds of the active one. */
+  readonly filesBefore?: React.ReactNode;
+  readonly filesAfter?: React.ReactNode;
 }
 
+/** Spectrum being dragged; `fileId` is set when it comes from a file that is not on screen. */
+export interface DraggedSpectrum {
+  readonly fileId?: number;
+  readonly compoundId: string;
+  readonly id: string;
+}
+
+/** Shared by the lists of the sidebar, because a spectrum can be dropped into another file. */
+export const spectrumDrag: { current: DraggedSpectrum | null } = { current: null };
+
 export interface SpectrumMove {
+  /** Files are given only when they differ from the one on screen. */
+  readonly sourceFileId?: number;
+  readonly targetFileId?: number;
   readonly spectrumId: string;
   readonly sourceCompoundId: string;
   readonly targetCompoundId: string;
@@ -669,6 +685,8 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
   onReorder,
   onMoveSpectrum,
   onRemoveSpectrum,
+  filesBefore,
+  filesAfter,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<string>("");
@@ -677,7 +695,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ readonly id: string; readonly position: DropPosition } | null>(null);
-  const [draggedSpec, setDraggedSpec] = useState<{ readonly compoundId: string; readonly id: string } | null>(null);
+  const [draggedSpec, setDraggedSpec] = useState<DraggedSpectrum | null>(null);
   /** Drop place for a dragged spectrum: before `beforeId`, or last in the compound when `null`. */
   const [specDrop, setSpecDrop] = useState<{ readonly compoundId: string; readonly beforeId: string | null } | null>(null);
   const [liveStatus, setLiveStatus] = useState<string>("");
@@ -818,6 +836,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
       )}
 
       <div className="tree-list" role="list" aria-label="Compound list">
+        {filesBefore}
         {filteredCompounds.length === 0 ? (
           <div className="st-empty-filter">
             <span>No compounds match "{searchQuery.trim()}"</span>
@@ -854,7 +873,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
                   e.dataTransfer.setData("text/plain", c.id);
                 }}
                 onDragOver={(e) => {
-                  if (draggedSpec) {
+                  if (draggedSpec ?? spectrumDrag.current) {
                     e.preventDefault();
                     e.dataTransfer.dropEffect = "move";
                     const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
@@ -885,17 +904,19 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
                 }}
                 onDrop={(e) => {
                   e.preventDefault();
-                  if (draggedSpec) {
+                  const from = draggedSpec ?? spectrumDrag.current;
+                  if (from) {
                     const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
-                    const from = draggedSpec;
+                    spectrumDrag.current = null;
                     setDraggedSpec(null);
                     setSpecDrop(null);
-                    if (from.compoundId === c.id) {
+                    if (from.fileId === undefined && from.compoundId === c.id) {
                       const at = spectra.findIndex((s) => s.id === from.id);
                       if (beforeId === from.id || beforeId === (spectra[at + 1]?.id ?? null)) return;
                     }
                     setLiveStatus(`Moved spectrum to ${c.label}`);
                     onMoveSpectrum?.({
+                      sourceFileId: from.fileId,
                       spectrumId: from.id,
                       sourceCompoundId: from.compoundId,
                       targetCompoundId: c.id,
@@ -1128,12 +1149,14 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
                           draggable={onMoveSpectrum !== undefined}
                           onDragStart={(e) => {
                             e.stopPropagation();
-                            setDraggedSpec({ compoundId: c.id, id: spec.id });
+                            spectrumDrag.current = { compoundId: c.id, id: spec.id };
+                            setDraggedSpec(spectrumDrag.current);
                             e.dataTransfer.effectAllowed = "move";
                             e.dataTransfer.setData("text/plain", spec.id);
                           }}
                           onDragEnd={(e) => {
                             e.stopPropagation();
+                            spectrumDrag.current = null;
                             setDraggedSpec(null);
                             setSpecDrop(null);
                           }}
@@ -1208,6 +1231,7 @@ export const StudyTree: React.FC<StudyTreeProps> = React.memo(({
             );
           })
         )}
+        {filesAfter}
       </div>
 
       <div className="tree-samples">

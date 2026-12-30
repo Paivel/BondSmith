@@ -1,3 +1,4 @@
+import { StudyFiles } from "./components/StudyFiles";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -351,6 +352,12 @@ import {
   renderTlcSvg,
   moveSpectrum,
   removeSpectrum,
+  moveSpectrumBetweenFiles,
+  getStudyFiles,
+  newStudyFile,
+  selectStudyFile,
+  closeStudyFile,
+  type StudyFileDto,
   reorderCompounds,
   resolveNameOrCas,
   restoreAutosaveRecovery,
@@ -641,6 +648,7 @@ type PendingLeave = (
   | { readonly kind: "hub" }
   | { readonly kind: "figsmith" }
   | { readonly kind: "new_study" }
+  | { readonly kind: "close_file"; readonly id: number }
   | { readonly kind: "open_dialog" }
   | { readonly kind: "open_path"; readonly path: string }
   | { readonly kind: "open_example"; readonly id: LabExampleId }
@@ -1852,6 +1860,7 @@ export const App: React.FC = () => {
   pendingLeaveRef.current = pendingLeave;
   const leaveBusyRef = useRef<boolean>(false);
   const leaveDialogRef = useRef<HTMLDivElement | null>(null);
+  const [studyFiles, setStudyFiles] = useState<readonly StudyFileDto[]>([]);
   const saveNameInputRef = useRef<HTMLInputElement | null>(null);
   const [saveNamePrompt, setSaveNamePrompt] = useState<{
     readonly stem: string;
@@ -2121,8 +2130,10 @@ export const App: React.FC = () => {
       pivotCommitTimerRef.current = null;
     }
     invalidateAutoAssign();
-    setOverlayTraces([]);
-    setStackMode("single");
+    if (!overlayLockedRef.current) {
+      setOverlayTraces([]);
+      setStackMode("single");
+    }
     setPrimaryVisible(true);
     setConformer3dOpen(false);
     setConformer3d(null);
@@ -2435,13 +2446,22 @@ export const App: React.FC = () => {
   }, [toast]);
 
   /** True when nothing would be lost. Otherwise raises the unsaved-changes prompt for `leave`. */
+  const otherFileDirtyRef = useRef(false);
+  otherFileDirtyRef.current = studyFiles.some((f) => f.dirty && !f.active);
+  const switchStudyFileRef = useRef<(id: number) => Promise<boolean>>(async () => false);
   const canLeave = useCallback(
     async (leave: PendingLeave): Promise<boolean> => {
       if (leaveBusyRef.current) return false;
       if (!(await settleDrafts())) return false;
       if (leaveBusyRef.current) return false;
       // The engine can be dirty before React hears about it, so ask it too.
-      if (!dirtyRef.current && !(await documentIsDirty())) return true;
+      if (!dirtyRef.current && !(await documentIsDirty())) {
+        if (leave.kind !== "close" && leave.kind !== "hub") return true;
+        const unsaved = (await getStudyFiles().catch(() => [])).find((f) => f.dirty);
+        if (!unsaved) return true;
+        // Show the file the question is about.
+        await switchStudyFileRef.current(unsaved.id);
+      }
       if (leaveBusyRef.current) return false;
       setPendingLeave(leave);
       return false;
@@ -2551,7 +2571,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (hasNativeBondSmithPlugin()) return;
     const onBeforeUnload = (e: BeforeUnloadEvent): void => {
-      if (dirtyRef.current && !allowCloseRef.current) e.preventDefault();
+      if ((dirtyRef.current || otherFileDirtyRef.current) && !allowCloseRef.current) e.preventDefault();
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
@@ -3106,26 +3126,6 @@ export const App: React.FC = () => {
     [applyStudy, askCompoundFileName, settleDrafts, study?.active_id, study?.compounds, toast],
   );
 
-  const handleNewEmptyStudy = useCallback(async () => {
-    if (!(await settleDrafts())) return;
-    try {
-      const emptySt = await studyNewEmpty();
-      setStudyResetSeq((seq) => seq + 1);
-      setSpectrum2D(null);
-      setNmr2Frame(null);
-      setCrossPeaks2D([]);
-      setIs2DView(false);
-      setOverlayTraces([]);
-      setStackMode("single");
-      setSpectraByCompound({});
-      applyStudy(emptySt, true);
-      setDirty(false);
-      await refreshScene(emptySt.properties.active_style_id || "acs_journal_14_4pt");
-      toast("ok", "Started new empty study");
-    } catch (err) {
-      toast("error", `New empty study failed: ${errorText(err)}`);
-    }
-  }, [applyStudy, refreshScene, settleDrafts, toast]);
 
   const handleLoadSampleStudyAspirin = useCallback(async () => {
     try {
@@ -3168,6 +3168,61 @@ export const App: React.FC = () => {
     ((mzmlPath: string) => Promise<MzmlRunSummaryDto | null>) | null
   >(null);
 
+  useEffect(() => {
+    let stale = false;
+    void getStudyFiles()
+      .then((files) => {
+        if (!stale) setStudyFiles(files);
+      })
+      .catch(() => undefined);
+    return () => {
+      stale = true;
+    };
+  }, [study, spectraByCompound, dirty]);
+
+  /** Shows a study that replaced the one on screen: opened, switched to, or left after a close. */
+  const showStudy = useCallback(
+    async (next: StudyState) => {
+      resetTransientWorkspaceForNewStudy();
+      // Compound ids repeat between files, so nothing of the previous file may stay.
+      setSpectraByCompound({});
+      applyStudy(next, true);
+      setDirty(next.dirty === true);
+      drawRef.current?.clearSelection();
+      await refreshScene(next.properties.active_style_id);
+      drawRef.current?.fitCamera();
+      scheduleRdkitRefresh();
+      void refreshStudy1DTraces();
+    },
+    [applyStudy, refreshScene, refreshStudy1DTraces, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh],
+  );
+
+  const switchStudyFile = useCallback(
+    async (id: number, compoundId?: string): Promise<boolean> => {
+      if (!(await settleDrafts())) return false;
+      try {
+        await showStudy(await selectStudyFile(id, compoundId));
+        return true;
+      } catch (err) {
+        toast("error", `Could not switch file: ${errorText(err)}`);
+        return false;
+      }
+    },
+    [settleDrafts, showStudy, toast],
+  );
+
+  switchStudyFileRef.current = switchStudyFile;
+
+  const handleNewEmptyStudy = useCallback(async () => {
+    if (!(await settleDrafts())) return;
+    try {
+      await showStudy(await newStudyFile());
+      toast("ok", "Started new empty study");
+    } catch (err) {
+      toast("error", `New empty study failed: ${errorText(err)}`);
+    }
+  }, [settleDrafts, showStudy, toast]);
+
   const openStudyFromDialog = useCallback(async () => {
     try {
       const outcome = await openStudyDialog();
@@ -3204,27 +3259,16 @@ export const App: React.FC = () => {
         toast("ok", outcome.message);
         return;
       }
-      resetTransientWorkspaceForNewStudy();
-      if (outcome.result) {
-        applyStudy(outcome.result, true);
-        setActiveStyleId(outcome.result.properties.active_style_id);
-        activeStyleRef.current = outcome.result.properties.active_style_id;
-      }
-      setDirty(false);
-      setActiveMode("draw");
-      drawRef.current?.clearSelection();
-      await refreshScene();
-      drawRef.current?.fitCamera();
-      scheduleRdkitRefresh();
+      if (outcome.result) await showStudy(outcome.result);
+      setHomeOpen(false);
+      if (activeModeRef.current !== "spectra") setActiveMode("draw");
       toast("ok", outcome.message);
     } catch (err) {
       toast("error", `Open failed: ${errorText(err)}`);
     }
   }, [
     applyStudy,
-    refreshScene,
-    resetTransientWorkspaceForNewStudy,
-    scheduleRdkitRefresh,
+    showStudy,
     study?.active_id,
     toast,
   ]);
@@ -3236,20 +3280,14 @@ export const App: React.FC = () => {
       try {
         await openStudyDocument(path);
         const st = await getStudyState();
-        resetTransientWorkspaceForNewStudy();
-        if (st) applyStudy(st, true);
-        setDirty(false);
-        setActiveMode("draw");
-        drawRef.current?.clearSelection();
-        await refreshScene();
-        drawRef.current?.fitCamera();
-        scheduleRdkitRefresh();
+        if (st) await showStudy(st);
+        if (activeModeRef.current !== "spectra") setActiveMode("draw");
         toast("ok", `Opened ${fileNameOf(path)}`);
       } catch (err) {
         toast("error", `Open failed: ${errorText(err)}`);
       }
     },
-    [applyStudy, refreshScene, resetTransientWorkspaceForNewStudy, scheduleRdkitRefresh, toast],
+    [showStudy, toast],
   );
 
   const openLabExampleNow = useCallback(
@@ -3306,6 +3344,8 @@ export const App: React.FC = () => {
         resetTransientWorkspaceForNewStudy();
         setActiveMode("draw");
         await clearCanvas();
+      } else if (leave.kind === "close_file") {
+        await showStudy(await closeStudyFile(leave.id));
       } else if (leave.kind === "open_dialog") {
         await openStudyFromDialog();
       } else if (leave.kind === "open_path") {
@@ -3335,20 +3375,22 @@ export const App: React.FC = () => {
       openStudyFromPath,
       resetTransientWorkspaceForNewStudy,
       sendToFigsmith,
+      showStudy,
       toast,
     ],
   );
 
-  /** Opening replaces every compound and the undo history, so ask first when work is unsaved. */
+  /** Asks about unsaved work, except when opening a file: it opens next to the current ones. */
   const requestOpen = useCallback(
     async (leave: PendingLeave) => {
       if (leaveBusyRef.current) {
         toast("info", "Finish saving before opening another file.");
         return;
       }
-      if (await canLeave(leave)) await proceedWithLeave(leave);
+      const keepsWork = leave.kind === "open_dialog" || leave.kind === "open_path";
+      if (await (keepsWork ? settleDrafts() : canLeave(leave))) await proceedWithLeave(leave);
     },
-    [canLeave, proceedWithLeave, toast],
+    [canLeave, proceedWithLeave, settleDrafts, toast],
   );
 
   const closeLeaveDialog = useCallback(() => {
@@ -3381,12 +3423,19 @@ export const App: React.FC = () => {
         setPendingLeave((cur) => cur && { ...cur, unconfirmed: true });
         return;
       }
+      if (target.kind === "close" || target.kind === "hub") {
+        const unsaved = (await getStudyFiles().catch(() => [])).find((f) => f.dirty);
+        if (unsaved) {
+          await switchStudyFile(unsaved.id); // the dialog stays and asks about the next file
+          return;
+        }
+      }
       await proceedWithLeave(target);
     } finally {
       leaveBusyRef.current = false;
       setLeaveBusy(false);
     }
-  }, [handleSave, pendingLeave, proceedWithLeave]);
+  }, [handleSave, pendingLeave, proceedWithLeave, switchStudyFile]);
 
   const handleOpen = useCallback(() => requestOpen({ kind: "open_dialog" }), [requestOpen]);
 
@@ -4460,6 +4509,7 @@ export const App: React.FC = () => {
           integrals: labels.integrals,
           axisLabel: labels.axisLabel,
           insets: labels.insets,
+          onePeakColor: labels.onePeakColor,
           transparent: labels.transparent,
         });
         const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
@@ -6323,6 +6373,45 @@ export const App: React.FC = () => {
     [applyLoaded, applyStudy, autoAttachStudy1DProjectionsFor2D, refreshScene, study?.active_id, toast],
   );
 
+  const handleOpenStudyFile = useCallback(
+    async (fileId: number, compoundId?: string, spectrumId?: string) => {
+      if (!(await switchStudyFile(fileId, compoundId))) return;
+      if (compoundId && spectrumId) {
+        setActiveMode("spectra");
+        await handleSelectSpectrum(compoundId, spectrumId);
+      }
+    },
+    [handleSelectSpectrum, switchStudyFile],
+  );
+
+  const handleCloseStudyFile = useCallback(
+    async (fileId: number) => {
+      const file = studyFiles.find((f) => f.id === fileId);
+      // An unsaved file is shown before the question about it.
+      if (file && !file.active && file.dirty && !(await switchStudyFile(fileId))) return;
+      if (file && !file.active && !file.dirty) {
+        try {
+          await closeStudyFile(fileId);
+          setStudyFiles(await getStudyFiles());
+        } catch (err) {
+          toast("error", `Could not close file: ${errorText(err)}`);
+        }
+        return;
+      }
+      await requestOpen({ kind: "close_file", id: fileId });
+    },
+    [requestOpen, studyFiles, switchStudyFile, toast],
+  );
+
+  const studyFileNodes = {
+    filesBefore: (
+      <StudyFiles files={studyFiles} part="before" onOpen={(f, c, sp) => void handleOpenStudyFile(f, c, sp)} onClose={(f) => void handleCloseStudyFile(f)} onMoveSpectrum={(move) => void handleMoveSpectrum(move)} />
+    ),
+    filesAfter: (
+      <StudyFiles files={studyFiles} part="after" onOpen={(f, c, sp) => void handleOpenStudyFile(f, c, sp)} onClose={(f) => void handleCloseStudyFile(f)} onMoveSpectrum={(move) => void handleMoveSpectrum(move)} />
+    ),
+  };
+
   const handleReorderCompounds = useCallback(
     async (orderedIds: string[]) => {
       try {
@@ -6337,9 +6426,58 @@ export const App: React.FC = () => {
     [applyStudy, toast],
   );
 
+  /** The spectrum on screen left the study: shows its neighbour in `list`, or nothing. */
+  const showInsteadOf = useCallback(
+    async (compoundId: string, spectrumId: string, list: readonly CompoundSpectrumBadge[]) => {
+      const at = list.findIndex((s) => s.id === spectrumId);
+      const neighbour = list[at + 1] ?? list[at - 1];
+      if (neighbour) {
+        await handleSelectSpectrum(compoundId, neighbour.id);
+        return;
+      }
+      setActiveSpectrumId(undefined);
+      setIs2DView(false);
+      setSpectrum2D(null);
+      setNmr2Frame(null);
+      setCrossPeaks2D([]);
+    },
+    [handleSelectSpectrum],
+  );
+
   const handleMoveSpectrum = useCallback(
     async (move: SpectrumMove) => {
       try {
+        const shownFile = studyFiles.find((f) => f.active)?.id;
+        const sourceFileId = move.sourceFileId ?? shownFile;
+        const targetFileId = move.targetFileId ?? shownFile;
+        if (
+          sourceFileId !== undefined &&
+          targetFileId !== undefined &&
+          (sourceFileId !== shownFile || targetFileId !== shownFile)
+        ) {
+          const list = spectraByCompound[move.sourceCompoundId] ?? [];
+          const leaves = sourceFileId === shownFile;
+          const wasShown = leaves && move.spectrumId === activeSpectrumId;
+          const moved = await moveSpectrumBetweenFiles({
+            spectrumId: move.spectrumId,
+            sourceFileId,
+            sourceCompoundId: move.sourceCompoundId,
+            targetFileId,
+            targetCompoundId: move.targetCompoundId,
+            beforeId: move.beforeId,
+          });
+          applyStudy(moved.study, wasShown);
+          if (leaves) {
+            setOverlayTraces((prev) => prev.filter((t) => t.id !== `${move.sourceCompoundId}::${move.spectrumId}`));
+          }
+          setStudyFiles(await getStudyFiles());
+          void refreshStudy1DTraces();
+          if (wasShown) await showInsteadOf(move.sourceCompoundId, move.spectrumId, list);
+          const target = studyFiles.find((f) => f.id === targetFileId);
+          const label = target?.compounds.find((c) => c.id === move.targetCompoundId)?.label;
+          toast("ok", `Moved spectrum to ${[target?.name.replace(/\.chemz$/i, ""), label].filter(Boolean).join(" · ")}`);
+          return;
+        }
         const moved = await moveSpectrum(move);
         applyStudy(moved.study);
         setDirty(true);
@@ -6356,7 +6494,7 @@ export const App: React.FC = () => {
         toast("error", `Move spectrum failed: ${errorText(err)}`);
       }
     },
-    [activeSpectrumId, applyStudy, handleSelectSpectrum, refreshStudy1DTraces, toast],
+    [activeSpectrumId, applyStudy, handleSelectSpectrum, refreshStudy1DTraces, showInsteadOf, spectraByCompound, studyFiles, toast],
   );
 
   const handleRemoveSpectrum = useCallback(
@@ -6370,25 +6508,14 @@ export const App: React.FC = () => {
         setDirty(true);
         setOverlayTraces((prev) => prev.filter((t) => t.id !== `${compoundId}::${spectrumId}`));
         void refreshStudy1DTraces();
-        if (wasShown) {
-          const neighbour = list[at + 1] ?? list[at - 1];
-          if (neighbour) {
-            await handleSelectSpectrum(compoundId, neighbour.id);
-          } else {
-            setActiveSpectrumId(undefined);
-            setIs2DView(false);
-            setSpectrum2D(null);
-            setNmr2Frame(null);
-            setCrossPeaks2D([]);
-          }
-        }
+        if (wasShown) await showInsteadOf(compoundId, spectrumId, list);
         const name = [list[at]?.folderName, list[at]?.label ?? list[at]?.kind].filter(Boolean).join(" · ");
         toast("ok", `Removed ${name || "spectrum"} · ⌘Z to undo`);
       } catch (err) {
         toast("error", `Remove spectrum failed: ${errorText(err)}`);
       }
     },
-    [activeSpectrumId, applyStudy, handleSelectSpectrum, refreshStudy1DTraces, spectraByCompound, toast],
+    [activeSpectrumId, applyStudy, refreshStudy1DTraces, showInsteadOf, spectraByCompound, toast],
   );
 
   const handleGenerateEnsemble = useCallback(
@@ -9627,9 +9754,11 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       toast("info", "Finish saving before opening another file.");
       return;
     }
-    const studyPath = paths.find((p) => STUDY_EXTENSIONS.test(p));
-    if (studyPath) {
-      void requestOpen({ kind: "open_path", path: studyPath });
+    const studyPaths = paths.filter((p) => STUDY_EXTENSIONS.test(p));
+    if (studyPaths.length > 0) {
+      void (async () => {
+        for (const path of studyPaths) await requestOpen({ kind: "open_path", path });
+      })();
       return;
     }
 
@@ -10431,6 +10560,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 onReorder={(orderedIds) => void handleReorderCompounds(orderedIds)}
                 onMoveSpectrum={(move) => void handleMoveSpectrum(move)}
               onRemoveSpectrum={(cid, sid) => void handleRemoveSpectrum(cid, sid)}
+              {...studyFileNodes}
               />
             </div>
           </div>
@@ -10462,6 +10592,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onSaveCompound={(cid) => void handleSaveActiveCompound(cid)}
               onMoveSpectrum={(move) => void handleMoveSpectrum(move)}
               onRemoveSpectrum={(cid, sid) => void handleRemoveSpectrum(cid, sid)}
+              {...studyFileNodes}
               onOpenNmrFolder={handlePickBrukerFolder}
               onOpenNmrFiles={() => void handleOpenUnifiedNmrFiles()}
             />
@@ -12005,7 +12136,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
             </header>
             <p id="unsaved-changes-body" className="close-confirm-body">
               You have unsaved changes in <strong>{studyName}</strong>. Do you want to save your study before{" "}
-              {pendingLeave.kind === "close" ? (
+              {pendingLeave.kind === "close" || pendingLeave.kind === "close_file" ? (
                 "closing"
               ) : pendingLeave.kind === "hub" ? (
                 "returning to the hub"
@@ -12052,6 +12183,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               >
                 {pendingLeave.kind === "close"
                   ? "Discard & Quit"
+                  : pendingLeave.kind === "close_file"
+                    ? "Discard & Close"
                   : pendingLeave.kind === "new_study"
                     ? "Discard & New"
                     : leavesApp
@@ -12067,7 +12200,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               >
                 {leaveBusy
                   ? "Saving…"
-                  : pendingLeave.kind === "close"
+                  : pendingLeave.kind === "close" || pendingLeave.kind === "close_file"
                     ? "Save & Close"
                     : pendingLeave.kind === "new_study"
                       ? "Save & New"

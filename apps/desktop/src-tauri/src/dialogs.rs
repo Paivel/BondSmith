@@ -265,7 +265,7 @@ pub fn study_open_dialog(
                     .engine
                     .lock()
                     .map_err(|_| "engine lock poisoned".to_owned())?;
-                engine.open_document(&path)?;
+                engine.open_in_new_file(|e| e.open_document(&path))?;
                 let msg = format!(
                     "Opened {} ({} compound{})",
                     engine.document_name(),

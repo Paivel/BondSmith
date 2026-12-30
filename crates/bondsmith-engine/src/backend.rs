@@ -1329,6 +1329,8 @@ pub struct EngineCore {
     /// others, so without this the list would be reshuffled on every switch. New spectra are
     /// appended when they are first listed, hence the interior mutability.
     pub spectrum_order: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
+    /// Studies open next to this one, each parked with its own compounds, spectra and undo history.
+    pub(crate) files: StudyFiles,
     /// Every compound of the open study. The ACTIVE slot's live state lives on `EngineCore`.
     pub slots: Vec<CompoundSlot>,
     pub active_slot: usize,
@@ -1434,6 +1436,34 @@ pub struct StudyStateDto {
     pub spectra_by_compound: BTreeMap<String, Vec<CompoundSpectrumSummaryDto>>,
     pub dirty: bool,
     pub message: String,
+}
+
+/// The open study files in display order. The active one has no parked engine: it IS the engine
+/// that holds this list.
+pub(crate) struct StudyFiles(Vec<(u32, Option<Box<EngineCore>>)>);
+
+impl Default for StudyFiles {
+    fn default() -> Self {
+        Self(vec![(1, None)])
+    }
+}
+
+/// One open study file for the sidebar tree: file, its compounds, their spectra.
+#[derive(Debug, Clone, Serialize)]
+pub struct StudyFileDto {
+    pub id: u32,
+    pub name: String,
+    pub path: Option<String>,
+    pub dirty: bool,
+    pub active: bool,
+    pub compounds: Vec<StudyFileCompoundDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StudyFileCompoundDto {
+    pub id: String,
+    pub label: String,
+    pub spectra: Vec<CompoundSpectrumSummaryDto>,
 }
 
 impl std::fmt::Debug for EngineCore {
@@ -1660,6 +1690,7 @@ impl EngineCore {
             extra_spectra: Vec::new(),
             active_extra_spectrum_id: None,
             spectrum_order: std::sync::Mutex::new(BTreeMap::new()),
+            files: StudyFiles::default(),
             slots: vec![CompoundSlot {
                 id: "cmpd_001".into(),
                 label: "Acetylsalicylic Acid (1a)".into(),
@@ -4397,6 +4428,229 @@ impl EngineCore {
 
     /// Resets the engine to a clean, empty single-compound study (`"Compound 1"`, empty canvas,
     /// no spectra, no assignments, `dirty = false`, `document_path = None`).
+    // ---- Several study files open at once ----
+
+    pub fn study_files(&self) -> Vec<StudyFileDto> {
+        self.files
+            .0
+            .iter()
+            .map(|(id, parked)| {
+                let engine = parked.as_deref().unwrap_or(self);
+                StudyFileDto {
+                    id: *id,
+                    name: engine.document_name(),
+                    path: engine.document_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    dirty: engine.dirty,
+                    active: parked.is_none(),
+                    compounds: engine
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, slot)| StudyFileCompoundDto {
+                            id: slot.id.clone(),
+                            label: if i == engine.active_slot {
+                                engine.properties.label.clone()
+                            } else {
+                                slot.label.clone()
+                            },
+                            spectra: engine.list_compound_spectra(Some(&slot.id)).unwrap_or_default(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// An untouched blank study, which opening a file may replace.
+    fn is_pristine(&self) -> bool {
+        !self.dirty
+            && self.document_path.is_none()
+            && self.slots.len() == 1
+            && self.scene.atoms.is_empty()
+            && self.bruker.is_none()
+            && self.persisted_spectrum.is_none()
+            && self.extra_spectra.is_empty()
+    }
+
+    /// Makes `next` the live engine and returns the one it replaces. What belongs to the window and
+    /// not to a study (file list, clipboard, viewport snapshots, autosave switches) stays here.
+    fn swap_study(&mut self, mut next: EngineCore) -> EngineCore {
+        std::mem::swap(&mut self.files, &mut next.files);
+        next.snapshots = Arc::clone(&self.snapshots);
+        // The host shares the session `Arc`, so exchange the contents and keep the `Arc` here.
+        if let (Ok(mut a), Ok(mut b)) = (self.v05.inner.lock(), next.v05.inner.lock()) {
+            std::mem::swap(&mut *a, &mut *b);
+        }
+        std::mem::swap(&mut self.v05, &mut next.v05);
+        next.canvas_clipboard = self.canvas_clipboard.take();
+        next.last_os_copy_scene_hash = self.last_os_copy_scene_hash;
+        next.autosave_enabled = self.autosave_enabled;
+        next.sync_autosave_on_dirty = self.sync_autosave_on_dirty;
+        next.recovery_pending = self.recovery_pending;
+        next.autosave_throttle_secs = self.autosave_throttle_secs;
+        next.autosave_dir_override = self.autosave_dir_override.clone();
+        next.autosave_epoch = self.autosave_epoch.max(next.autosave_epoch).wrapping_add(1);
+        let previous = std::mem::replace(self, next);
+        self.invalidate_bsds_snapshot();
+        self.sync_nmr1_snapshot();
+        previous
+    }
+
+    /// Switches to another open file.
+    pub fn select_study_file(&mut self, id: u32) -> Result<(), String> {
+        let at = self
+            .files
+            .0
+            .iter()
+            .position(|(fid, _)| *fid == id)
+            .ok_or_else(|| format!("study file {id} is not open"))?;
+        let Some(next) = self.files.0[at].1.take() else {
+            return Ok(()); // already active
+        };
+        // Two entries are empty now; the first that is not `at` belongs to the current study.
+        let current = self
+            .files
+            .0
+            .iter()
+            .enumerate()
+            .position(|(i, (_, parked))| i != at && parked.is_none())
+            .ok_or_else(|| "no active study file".to_owned())?;
+        let previous = self.swap_study(*next);
+        self.files.0[current].1 = Some(Box::new(previous));
+        Ok(())
+    }
+
+    fn study_file_mut(&mut self, id: u32) -> Result<&mut EngineCore, String> {
+        let at = self
+            .files
+            .0
+            .iter()
+            .position(|(fid, _)| *fid == id)
+            .ok_or_else(|| format!("study file {id} is not open"))?;
+        if self.files.0[at].1.is_none() {
+            return Ok(self);
+        }
+        self.files.0[at].1.as_deref_mut().ok_or_else(|| format!("study file {id} is not open"))
+    }
+
+    /// Moves a spectrum with its analysis to a compound of another open file, before `before_id`
+    /// (or last). Each file gets one undo step. Returns the id of the spectrum in its new file.
+    pub fn move_spectrum_between_files(
+        &mut self,
+        spectrum_id: &str,
+        (source_file, source_compound): (u32, &str),
+        (target_file, target_compound): (u32, &str),
+        before_id: Option<&str>,
+    ) -> Result<String, String> {
+        if source_file == target_file {
+            return self.study_file_mut(source_file)?.move_spectrum(
+                spectrum_id,
+                source_compound,
+                target_compound,
+                before_id,
+            );
+        }
+        const INCOMING: &str = "__incoming";
+        let source = self.study_file_mut(source_file)?;
+        let idx = source.slot_index(source_compound.trim())?;
+        let mut carrier = source.capture_study_snapshot("").slots.swap_remove(idx);
+        carrier.id = INCOMING.to_owned();
+        carrier.undo.clear();
+        carrier.redo.clear();
+
+        // The source compound joins the target study just for the move between compounds.
+        let target = self.study_file_mut(target_file)?;
+        target.slot_index(target_compound.trim())?;
+        target.push_study_undo("Move spectrum from another file");
+        target.slots.push(carrier);
+        let moved = target.move_spectrum(spectrum_id, INCOMING, target_compound, before_id);
+        target.slots.retain(|slot| slot.id != INCOMING);
+        target
+            .spectrum_order
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(INCOMING);
+        // Its undo step holds the helper compound; the one pushed above replaces it.
+        target
+            .study_undo_stack
+            .retain(|entry| entry.slots.iter().all(|slot| slot.id != INCOMING));
+        let moved = match moved {
+            Ok(id) => id,
+            Err(err) => {
+                target.study_undo_stack.pop();
+                return Err(err);
+            }
+        };
+        self.study_file_mut(source_file)?.remove_spectrum(spectrum_id, source_compound)?;
+        // A parked file shares the viewport snapshots, so publish the visible study again.
+        self.invalidate_bsds_snapshot();
+        self.sync_nmr1_snapshot();
+        Ok(moved)
+    }
+
+    /// Starts a blank study next to the open ones; an untouched blank one is reused.
+    pub fn new_study_file(&mut self) {
+        if self.is_pristine() {
+            return;
+        }
+        let mut fresh = EngineCore::new();
+        fresh.active_style_id = self.active_style_id.clone();
+        fresh.new_empty_study();
+        fresh.dirty = false;
+        let current = self.files.0.iter().position(|(_, parked)| parked.is_none());
+        let id = self.files.0.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+        let previous = self.swap_study(fresh);
+        if let Some(current) = current {
+            self.files.0[current].1 = Some(Box::new(previous));
+        }
+        self.files.0.push((id, None));
+    }
+
+    /// Runs `open` in a file of its own. When it fails, the study that was active comes back.
+    pub fn open_in_new_file<T>(
+        &mut self,
+        open: impl FnOnce(&mut EngineCore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let before = self.active_file_id();
+        self.new_study_file();
+        let opened = self.active_file_id();
+        let result = open(self);
+        if result.is_err() && opened != before {
+            self.close_study_file(opened)?;
+            self.select_study_file(before)?;
+        }
+        result
+    }
+
+    fn active_file_id(&self) -> u32 {
+        self.files.0.iter().find(|(_, parked)| parked.is_none()).map_or(1, |(id, _)| *id)
+    }
+
+    /// Closes a file without saving. Closing the active one shows its neighbour; the last one
+    /// leaves a blank study.
+    pub fn close_study_file(&mut self, id: u32) -> Result<(), String> {
+        let at = self
+            .files
+            .0
+            .iter()
+            .position(|(fid, _)| *fid == id)
+            .ok_or_else(|| format!("study file {id} is not open"))?;
+        if self.files.0.len() == 1 {
+            let mut fresh = EngineCore::new();
+            fresh.active_style_id = self.active_style_id.clone();
+            fresh.new_empty_study();
+            fresh.dirty = false;
+            let _ = self.swap_study(fresh);
+            return Ok(());
+        }
+        if self.files.0[at].1.is_none() {
+            let neighbour = if at + 1 < self.files.0.len() { at + 1 } else { at - 1 };
+            self.select_study_file(self.files.0[neighbour].0)?;
+        }
+        self.files.0.remove(at);
+        Ok(())
+    }
+
     pub fn new_empty_study(&mut self) -> StudyStateDto {
         let style_id = self.active_style_id.clone();
         self.slots = vec![CompoundSlot {

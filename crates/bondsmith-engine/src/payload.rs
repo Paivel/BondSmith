@@ -409,6 +409,7 @@ fn import_as_new_study(engine: &mut EngineCore, path: &Path, ext: &str) -> Resul
     fresh.undo_stack.clear();
     fresh.redo_stack.clear();
     fresh.dirty = false;
+    fresh.files = std::mem::take(&mut engine.files);
     fresh.canvas_clipboard = engine.canvas_clipboard.take();
     fresh.last_os_copy_scene_hash = engine.last_os_copy_scene_hash;
     fresh.snapshots = Arc::clone(&engine.snapshots);

@@ -2084,6 +2084,36 @@ export async function getStudyState(): Promise<StudyState | null> {
   return studioInvoke<StudyState>("study_state");
 }
 
+/** One study file open in this window. */
+export interface StudyFileDto {
+  readonly id: number;
+  readonly name: string;
+  readonly path: string | null;
+  readonly dirty: boolean;
+  readonly active: boolean;
+  readonly compounds: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly spectra: readonly CompoundSpectrumSummaryDto[];
+  }[];
+}
+
+export async function getStudyFiles(): Promise<readonly StudyFileDto[]> {
+  return pureRustInvoke<StudyFileDto[]>("study_files", undefined, () => []);
+}
+
+export async function newStudyFile(): Promise<StudyState> {
+  return studioInvoke<StudyState>("study_file_new");
+}
+
+export async function selectStudyFile(id: number, compoundId?: string): Promise<StudyState> {
+  return studioInvoke<StudyState>("study_file_select", { id, compoundId: compoundId ?? null });
+}
+
+export async function closeStudyFile(id: number): Promise<StudyState> {
+  return studioInvoke<StudyState>("study_file_close", { id });
+}
+
 export async function newCompound(): Promise<StudyState> {
   if (!isTauriRuntime()) throw new Error(`New Compound ${DESKTOP_ONLY}`);
   return studioInvoke<StudyState>("compound_new");
@@ -2366,21 +2396,21 @@ export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
   if (isWasmRuntime()) {
     const files = await pickBrowserFiles({
       accept: ".chemz,.chem,.cdx,.cdxml,.mol,.sdf,.smi",
-      multiple: false,
+      multiple: true,
     });
     if (files.length === 0) {
       return { cancelled: true, result: null, message: "Open cancelled" };
     }
-    const file = files[0]!;
-    const [registeredPath] = await registerDroppedFiles([file]);
-    if (!registeredPath) {
+    const paths = await registerDroppedFiles(files);
+    let study: StudyState | null = null;
+    for (const path of paths) study = await studioInvoke<StudyState>("study_open_path", { path });
+    if (!study) {
       return { cancelled: true, result: null, message: "Open cancelled" };
     }
-    const study = await studioInvoke<StudyState>("study_open_path", { path: registeredPath });
     return {
       cancelled: false,
       result: study,
-      message: study.message || `Opened ${file.name}`,
+      message: paths.length > 1 ? `Opened ${paths.length} files` : study.message || `Opened ${files[0]!.name}`,
     };
   }
   if (!isDesktopNativeRuntime()) throw new Error(`Opening studies ${DESKTOP_ONLY}`);
@@ -7304,6 +7334,17 @@ export async function moveSpectrum(req: {
   return pureRustInvoke<MoveSpectrumResultDto>("spectra_move", { ...req }, () => {
     throw desktopOnlyError("Moving spectra");
   });
+}
+
+export async function moveSpectrumBetweenFiles(req: {
+  readonly spectrumId: string;
+  readonly sourceFileId: number;
+  readonly sourceCompoundId: string;
+  readonly targetFileId: number;
+  readonly targetCompoundId: string;
+  readonly beforeId: string | null;
+}): Promise<MoveSpectrumResultDto> {
+  return studioInvoke<MoveSpectrumResultDto>("spectra_move_between_files", { ...req });
 }
 
 export async function removeSpectrum(compoundId: string, spectrumId: string): Promise<StudyState> {

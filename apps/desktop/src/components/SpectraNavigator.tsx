@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import type { CompoundSummary } from "../ipc/client";
-import { spectrumDropBefore, type CompoundSpectrumBadge, type SpectrumMove } from "./StudyTree";
+import { spectrumDrag, spectrumDropBefore, type DraggedSpectrum, type CompoundSpectrumBadge, type SpectrumMove } from "./StudyTree";
 import { PlusIcon } from "./Icons";
 
 export interface SpectraNavigatorProps {
@@ -15,6 +15,8 @@ export interface SpectraNavigatorProps {
   readonly onSaveCompound: (compoundId: string) => void;
   readonly onMoveSpectrum: (move: SpectrumMove) => void;
   readonly onRemoveSpectrum: (compoundId: string, spectrumId: string) => void;
+  readonly filesBefore?: React.ReactNode;
+  readonly filesAfter?: React.ReactNode;
   readonly onOpenNmrFolder: () => void;
   readonly onOpenNmrFiles: () => void;
 }
@@ -49,13 +51,16 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
   onSaveCompound,
   onMoveSpectrum,
   onRemoveSpectrum,
+  filesBefore,
+  filesAfter,
   onOpenNmrFolder,
   onOpenNmrFiles,
 }) => {
-  const [dragged, setDragged] = useState<{ readonly compoundId: string; readonly id: string } | null>(null);
+  const [dragged, setDragged] = useState<DraggedSpectrum | null>(null);
   /** Drop place: before `beforeId`, or last in the compound when `null`. */
   const [drop, setDrop] = useState<{ readonly compoundId: string; readonly beforeId: string | null } | null>(null);
   const endDrag = (): void => {
+    spectrumDrag.current = null;
     setDragged(null);
     setDrop(null);
   };
@@ -127,6 +132,7 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
       </div>
 
       <div className="spectra-nav-groups" role="list" aria-label="Compound spectrum groups">
+        {filesBefore}
         {compounds.map((c, idx) => {
           const pages = spectraByCompound[c.id] ?? [];
           return (
@@ -135,7 +141,7 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
               role="listitem"
               className={`spectra-nav-group ${c.active ? "is-active" : ""} ${pages.length === 0 && drop?.compoundId === c.id ? "is-drop-target" : ""}`}
               onDragOver={(e) => {
-                if (!dragged) return;
+                if (!(dragged ?? spectrumDrag.current)) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = "move";
                 const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
@@ -147,17 +153,19 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
                 if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrop(null);
               }}
               onDrop={(e) => {
-                if (!dragged) return;
+                const from = dragged ?? spectrumDrag.current;
+                if (!from) return;
                 e.preventDefault();
                 const beforeId = spectrumDropBefore(e.currentTarget, e.clientY);
                 endDrag();
-                if (dragged.compoundId === c.id) {
-                  const at = pages.findIndex((s) => s.id === dragged.id);
-                  if (beforeId === dragged.id || beforeId === (pages[at + 1]?.id ?? null)) return;
+                if (from.fileId === undefined && from.compoundId === c.id) {
+                  const at = pages.findIndex((s) => s.id === from.id);
+                  if (beforeId === from.id || beforeId === (pages[at + 1]?.id ?? null)) return;
                 }
                 onMoveSpectrum({
-                  spectrumId: dragged.id,
-                  sourceCompoundId: dragged.compoundId,
+                  sourceFileId: from.fileId,
+                  spectrumId: from.id,
+                  sourceCompoundId: from.compoundId,
                   targetCompoundId: c.id,
                   beforeId,
                 });
@@ -218,7 +226,8 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
                         data-spectrum-id={spec.id}
                         draggable
                         onDragStart={(e) => {
-                          setDragged({ compoundId: c.id, id: spec.id });
+                          spectrumDrag.current = { compoundId: c.id, id: spec.id };
+                          setDragged(spectrumDrag.current);
                           e.dataTransfer.effectAllowed = "move";
                           e.dataTransfer.setData("text/plain", spec.id);
                         }}
@@ -254,6 +263,7 @@ export const SpectraNavigator: React.FC<SpectraNavigatorProps> = React.memo(({
             </div>
           );
         })}
+        {filesAfter}
       </div>
     </aside>
   );

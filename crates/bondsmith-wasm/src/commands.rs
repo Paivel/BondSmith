@@ -100,6 +100,10 @@ pub const JSON_COMMANDS: &[&str] = &[
     "study_save_compound",
     "study_export_compound_bytes",
     "study_open_path",
+    "study_files",
+    "study_file_new",
+    "study_file_select",
+    "study_file_close",
     "study_export_bytes",
     "study_open_lab_example",
     "study_run_pre_submission_audit",
@@ -133,6 +137,7 @@ pub const JSON_COMMANDS: &[&str] = &[
     "reorder_compounds",
     "spectra_move",
     "spectra_remove",
+    "spectra_move_between_files",
     "select_compound_spectrum",
     "nmr_add_manual_peak",
     "nmr_delete_manual_peak",
@@ -260,6 +265,11 @@ fn clear_active_mzml_slot() {
 
 fn clear_wasm_study_session(e: &EngineCore) {
     e.v05_session().clear_study_session();
+    refresh_wasm_views(e);
+}
+
+/// Drops what the views cached for the study shown before.
+fn refresh_wasm_views(e: &EngineCore) {
     e.viewport_snapshots().invalidate_bsds();
     e.viewport_snapshots().clear_nmr1();
     e.viewport_snapshots().clear_nmr2();
@@ -276,7 +286,7 @@ fn sanitize_upload_file_name(raw: &str) -> Result<String, String> {
     let clean: String = base
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
                 c
             } else {
                 '_'
@@ -780,6 +790,25 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
                 .unwrap_or(true);
             reply(e.save_single_compound(&path, compound_id.as_deref(), include_raw_2d)?)
         }
+        "study_files" => reply(e.study_files()),
+        "study_file_new" => {
+            e.new_study_file();
+            refresh_wasm_views(e);
+            reply(e.study_state("New study file"))
+        }
+        "study_file_select" => {
+            e.select_study_file(args.req("id")?)?;
+            if let Some(compound_id) = args.opt::<String>("compoundId")? {
+                e.select_compound(&compound_id)?;
+            }
+            refresh_wasm_views(e);
+            reply(e.study_state(""))
+        }
+        "study_file_close" => {
+            e.close_study_file(args.req("id")?)?;
+            refresh_wasm_views(e);
+            reply(e.study_state("Closed study file"))
+        }
         "study_export_compound_bytes" => {
             let compound_id: Option<String> = args.opt("compoundId")?;
             let file_name: String = args.req("fileName")?;
@@ -788,7 +817,7 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         }
         "study_open_path" => {
             let file = args.file()?;
-            let study = payload::open_study(e, file.path())?;
+            let study = e.open_in_new_file(|e| payload::open_study(e, file.path()))?;
             clear_wasm_study_session(e);
             reply(study)
         }
@@ -919,6 +948,19 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             let target: String = args.req("targetCompoundId")?;
             let before: Option<String> = args.opt("beforeId")?;
             let moved_id = e.move_spectrum(&spectrum_id, &source, &target, before.as_deref())?;
+            Ok(json!({ "spectrum_id": moved_id, "study": reply(e.study_state("Moved spectrum"))? }))
+        }
+        "spectra_move_between_files" => {
+            let spectrum_id: String = args.req("spectrumId")?;
+            let source_compound: String = args.req("sourceCompoundId")?;
+            let target_compound: String = args.req("targetCompoundId")?;
+            let before: Option<String> = args.opt("beforeId")?;
+            let moved_id = e.move_spectrum_between_files(
+                &spectrum_id,
+                (args.req("sourceFileId")?, &source_compound),
+                (args.req("targetFileId")?, &target_compound),
+                before.as_deref(),
+            )?;
             Ok(json!({ "spectrum_id": moved_id, "study": reply(e.study_state("Moved spectrum"))? }))
         }
         "spectra_remove" => {

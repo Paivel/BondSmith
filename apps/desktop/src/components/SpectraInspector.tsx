@@ -781,6 +781,7 @@ export interface ViewFigureLabels {
   readonly integrals: boolean;
   readonly axisLabel: boolean;
   readonly insets: boolean;
+  readonly onePeakColor: boolean;
   readonly title: boolean;
   readonly info: boolean;
   readonly transparent: boolean;
@@ -793,6 +794,7 @@ const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])
   ["integrals", "Integrals"],
   ["axisLabel", "Axis title"],
   ["insets", "Zoom insets"],
+  ["onePeakColor", "Peaks in one color"],
   ["title", "Name"],
   ["info", "Nucleus, MHz, solvent"],
   ["transparent", "Transparent"],
@@ -804,6 +806,7 @@ function readFigureLabels(): ViewFigureLabels {
     integrals: true,
     axisLabel: true,
     insets: true,
+    onePeakColor: false,
     title: false,
     info: false,
     transparent: false,
@@ -817,6 +820,7 @@ function readFigureLabels(): ViewFigureLabels {
       integrals: pick("integrals"),
       axisLabel: pick("axisLabel"),
       insets: pick("insets"),
+      onePeakColor: pick("onePeakColor"),
       title: pick("title"),
       info: pick("info"),
       transparent: pick("transparent"),
