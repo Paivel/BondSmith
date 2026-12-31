@@ -646,6 +646,9 @@ function padBottomFor(hud: ActiveSpectraHud, measuredDockHeight: number, assignM
   return Math.max(PAD_BOTTOM_MIN, Math.ceil(dockHeight) + PAD_BOTTOM_CLEARANCE);
 }
 
+/** How far outside the number of an integral a click still means that number. */
+const INTEGRAL_NUMBER_PAD_PX = 8;
+
 interface IntegralBadgeBox {
   readonly id: string;
   readonly label: string;
@@ -1496,6 +1499,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const localIntegralBiasesRef = useRef<Map<string, IntegralBiasParams>>(new Map());
   const hoveredIntegralHandleRef = useRef<{ id: string; part: "left" | "right" | "bias" } | null>(null);
   const hoveredInsetActionRef = useRef<{ id: string; part: "move" | "resize" | "close" } | null>(null);
+  const hoveredIntegralNumberRef = useRef<string | null>(null);
   const integralHandleDragRef = useRef<{
     pointerId: number;
     pointerType: string;
@@ -1720,7 +1724,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
   const [lastPayloadBytes, setLastPayloadBytes] = useState<number>(0);
   const [refPopover, setRefPopover] = useState<{ clickedPpm: number; x: number; y: number } | null>(null);
   const [refDraft, setRefDraft] = useState<string>("7.26");
-  const [calPopover, setCalPopover] = useState<{ id: string; label: string; x: number; y: number } | null>(null);
+  const [calPopover, setCalPopover] = useState<{ id: string; label: string; x: number; y: number; at: number } | null>(null);
   const [calDraft, setCalDraft] = useState<string>("1.0");
 
   const callbacksRef = useRef({
@@ -2948,8 +2952,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       ctx.stroke();
 
       ctx.fillStyle = isPrint ? "#000000" : pal.axisLabel;
-      ctx.textAlign = "right";
-      if (figure?.opts.axisLabel !== false) ctx.fillText("δ (ppm)", cssW - PAD_RIGHT, axisY + 22);
+      ctx.textAlign = "center";
+      if (figure?.opts.axisLabel !== false) ctx.fillText("δ (ppm)", (PAD_LEFT + cssW - PAD_RIGHT) / 2, axisY + 22);
 
       const panes: SplitPane[] = [];
       splitTraces.forEach((trace, idx) => {
@@ -5485,6 +5489,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       if (!assignModeRef.current && !isPrint && !chromatogramOverlayRef.current && integralRegionsRef.current.length > 0) {
         const activeDrag = integralHandleDragRef.current;
         const hoveredHandle = hoveredIntegralHandleRef.current;
+        const number = activeDrag
+          ? undefined
+          : integralBoxesRef.current.find((b) => b.id === hoveredIntegralNumberRef.current);
+        if (number) {
+          ctx.save();
+          traceRoundedRectPath(ctx, number.x - 3, number.y - 2, number.w + 6, number.h + 4, 4);
+          ctx.strokeStyle = pal.selection;
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+          ctx.restore();
+        }
         for (const reg of integralRegionsRef.current) {
           const isHot = hoveredHandle?.id === reg.id || activeDrag?.id === reg.id;
           if (!isHot) {
@@ -5992,6 +6007,8 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             : hoveredInsetActionRef.current.part === "resize"
               ? "nwse-resize"
               : "grab";
+      } else if (hoveredIntegralNumberRef.current !== null) {
+        next = "pointer";
       } else if (hoveredIntegralHandleRef.current) {
         next = hoveredIntegralHandleRef.current.part === "bias" ? "ns-resize" : "ew-resize";
       } else if (pivotDragRef.current || hoveredPivotRef.current) {
@@ -6050,24 +6067,37 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       longPressOrigin = null;
     };
 
+    // The nearest number within `padPx`: the areas around neighbors overlap.
     const findIntegralBadgeAt = (xCss: number, yCss: number, padPx = 0): IntegralBadgeBox | null => {
-      for (let i = 0; i < integralBoxesRef.current.length; i++) {
-        const b = integralBoxesRef.current[i]!;
-        if (xCss >= b.x - padPx && xCss <= b.x + b.w + padPx && yCss >= b.y - padPx && yCss <= b.y + b.h + padPx) {
-          return b;
+      let best: IntegralBadgeBox | null = null;
+      let bestDist = Infinity;
+      for (const b of integralBoxesRef.current) {
+        const dx = Math.max(b.x - xCss, 0, xCss - b.x - b.w);
+        const dy = Math.max(b.y - yCss, 0, yCss - b.y - b.h);
+        const dist = Math.hypot(dx, dy);
+        if (dx <= padPx && dy <= padPx && dist < bestDist) {
+          best = b;
+          bestDist = dist;
         }
       }
-      return null;
+      return best;
     };
 
     const openIntegralCalPopover = (box: IntegralBadgeBox, rect: { width: number; height: number }): void => {
-      setCalDraft(Math.abs(box.currentH).toFixed(1));
-      setCalPopover({
+      const top = Math.min(...integralBoxesRef.current.map((b) => b.y), box.y);
+      const next = {
         id: box.id,
         label: box.label,
         x: viewOffset.x + Math.max(12, Math.min(box.x, Math.max(12, rect.width - 180))),
-        y: viewOffset.y + Math.max(12, box.y - 70),
-      });
+        // Above the numbers, so that they stay in view.
+        y: viewOffset.y + Math.max(12, top - 112),
+        at: performance.now(),
+      };
+      // Not before the mouse press is over: it would take the focus away from the field.
+      window.setTimeout(() => {
+        setCalDraft(Math.abs(box.currentH).toFixed(1));
+        setCalPopover(next);
+      }, 0);
     };
 
     const anchorPinchFromTouches = (): void => {
@@ -6513,7 +6543,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       // Check clickable integral calibration badge (when not in assign/phase/zoom mode)
       const hitBadge =
         isNeutralMode
-          ? findIntegralBadgeAt(xCss, yCss, touchOrPen ? 6 : 0)
+          ? findIntegralBadgeAt(xCss, yCss, INTEGRAL_NUMBER_PAD_PX)
           : null;
       if (hitBadge && !touchOrPen) {
         openIntegralCalPopover(hitBadge, rect);
@@ -6649,6 +6679,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                       label: multipletDisplayLabel(hitMultiplet),
                       x: Math.max(12, Math.min(originXCss, Math.max(12, curRect.width - 180))),
                       y: Math.max(12, Math.min(originYCss - 70, Math.max(12, curRect.height - 130))),
+                      at: performance.now(),
                     });
                   }
                 } else {
@@ -6818,7 +6849,29 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
           hoveredInsetActionRef.current = nextInsetHov;
           hoverChanged = true;
         }
-        const hitIntHandle = findIntegralHandleAt(xCss, yCss, isTouchOrPen(e.pointerType || "mouse"));
+        const st = stateRef.current;
+        const numbersClickable =
+          !hitInset &&
+          !assignModeRef.current &&
+          st.activeHud === "none" &&
+          !st.manualRefActive &&
+          !st.boxZoomActive &&
+          !st.integrateActive &&
+          !pivotPickModeRef.current &&
+          !manualPeakModeRef.current &&
+          !insetArmedRef.current &&
+          !baselineSplineModeRef.current;
+        const onNumber = numbersClickable ? findIntegralBadgeAt(xCss, yCss) : null;
+        const hitIntHandle = onNumber
+          ? null
+          : findIntegralHandleAt(xCss, yCss, isTouchOrPen(e.pointerType || "mouse"));
+        const nextNumber =
+          onNumber ??
+          (numbersClickable && !hitIntHandle ? findIntegralBadgeAt(xCss, yCss, INTEGRAL_NUMBER_PAD_PX) : null);
+        if (hoveredIntegralNumberRef.current !== (nextNumber?.id ?? null)) {
+          hoveredIntegralNumberRef.current = nextNumber?.id ?? null;
+          hoverChanged = true;
+        }
         const nextIntHov = hitIntHandle ? { id: hitIntHandle.region.id, part: hitIntHandle.part } : null;
         if (
           hoveredIntegralHandleRef.current?.id !== nextIntHov?.id ||
@@ -7041,6 +7094,11 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             callbacksRef.current.onUpdateIntegralBounds?.(drag.id, drag.curHigh, drag.curLow);
           }
           if (isTouchOrPen(drag.pointerType)) triggerOsiHaptic("light");
+        } else if (drag.part !== "bias") {
+          // The edge handles lie over the numbers of narrow signals: a click without a drag is for the number.
+          const rect = cachedRectRef.current;
+          const box = findIntegralBadgeAt(e.clientX - rect.left, e.clientY - rect.top, INTEGRAL_NUMBER_PAD_PX);
+          if (box) openIntegralCalPopover(box, rect);
         }
         updateDynamicCursor();
         scheduler.markDirty();
@@ -7336,6 +7394,10 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       }
       if (hoveredInsetActionRef.current !== null) {
         hoveredInsetActionRef.current = null;
+        hoverCleared = true;
+      }
+      if (hoveredIntegralNumberRef.current !== null) {
+        hoveredIntegralNumberRef.current = null;
         hoverCleared = true;
       }
       if (hoverPaneIdRef.current !== null) {
@@ -7749,6 +7811,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
       {/* Integral calibration popover */}
       {!assignMode && calPopover && (
         <form
+          key={calPopover.at}
           className="spectra-inline-popover"
           style={{ left: calPopover.x, top: calPopover.y }}
           onSubmit={(e) => {
@@ -7769,6 +7832,7 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
             className="mono-input"
             value={calDraft}
             aria-label="Reference integral value"
+            onFocus={(e) => e.currentTarget.select()}
             onChange={(e) => setCalDraft(e.target.value)}
             onKeyDown={(e) => {
               e.stopPropagation();
@@ -8022,17 +8086,17 @@ export const SpectraCanvas: React.FC<SpectraCanvasProps> = ({
                       <div className="spectra-seg-group" role="group" aria-label="Baseline anchor mode">
                         <button
                           type="button"
-                          className={`spectra-seg-btn ${displayPrefs.baselineMode === "auto" ? "is-active" : ""}`}
-                          onClick={() => updateDisplayPrefs({ baselineMode: "auto" })}
-                        >
-                          Auto
-                        </button>
-                        <button
-                          type="button"
                           className={`spectra-seg-btn ${displayPrefs.baselineMode === "fixed" ? "is-active" : ""}`}
                           onClick={() => updateDisplayPrefs({ baselineMode: "fixed" })}
                         >
                           Fixed
+                        </button>
+                        <button
+                          type="button"
+                          className={`spectra-seg-btn ${displayPrefs.baselineMode === "auto" ? "is-active" : ""}`}
+                          onClick={() => updateDisplayPrefs({ baselineMode: "auto" })}
+                        >
+                          Auto
                         </button>
                       </div>
                     </div>
