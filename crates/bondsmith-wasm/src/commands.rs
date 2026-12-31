@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bondsmith_engine::RuntimeCapabilities;
-use bondsmith_engine::backend::{EditMultipletSpec, EngineCore, prepare_bruker_import};
+use bondsmith_engine::backend::{EditMultipletSpec, EngineCore, prepare_bruker_import, sha256_bytes};
 use bondsmith_engine::draw_ops::{self, DrawOp};
 use bondsmith_engine::multi_spectra_import::{
     DetectedVendorFormat, detect_vendor_format, load_multi_vendor_1d,
@@ -271,7 +271,8 @@ fn clear_active_mzml_slot() {
     }
 }
 
-fn clear_wasm_study_session(e: &EngineCore) {
+fn clear_wasm_study_session(e: &mut EngineCore) {
+    e.upload_sha256 = None;
     e.v05_session().clear_study_session();
     refresh_wasm_views(e);
 }
@@ -825,8 +826,15 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
         }
         "study_open_path" => {
             let file = args.file()?;
+            let sha256 = fs::read(file.path()).ok().map(|bytes| sha256_bytes(&bytes));
+            if sha256.is_some_and(|sha256| e.select_uploaded_file(&sha256)) {
+                refresh_wasm_views(e);
+                let name = file.path().file_name().map(|n| n.to_string_lossy().into_owned());
+                return reply(e.study_state(format!("{} is already open", name.unwrap_or_default())));
+            }
             let study = e.open_in_new_file(|e| payload::open_study(e, file.path()))?;
             clear_wasm_study_session(e);
+            e.upload_sha256 = sha256;
             reply(study)
         }
         "study_export_bytes" => {
