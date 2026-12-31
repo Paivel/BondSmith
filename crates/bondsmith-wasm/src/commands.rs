@@ -99,6 +99,7 @@ pub const JSON_COMMANDS: &[&str] = &[
     "study_new_empty",
     "study_save_compound",
     "study_export_compound_bytes",
+    "study_picture_bytes",
     "study_open_path",
     "study_files",
     "study_file_new",
@@ -822,6 +823,12 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             let file_name: String = args.req("fileName")?;
             let include_raw_2d: bool = args.opt("includeRaw2d")?.unwrap_or(true);
             reply(payload::compound_bytes(e, compound_id.as_deref(), &file_name, include_raw_2d)?)
+        }
+        "study_picture_bytes" => {
+            let png: String = args.req("pngBase64")?;
+            let compound_id: Option<String> = args.opt("compoundId")?;
+            let file_name: String = args.req("fileName")?;
+            reply(payload::picture_with_study(e, &png, compound_id.as_deref(), &file_name)?)
         }
         "study_open_path" => {
             let file = args.file()?;

@@ -24,6 +24,9 @@ pub const MAX_PNG_PIXELS: u64 = 64_000_000;
 pub const MAX_PNG_DIMENSION: u32 = 16_384;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+/// Chunk with a whole `.chemz` study. The case of the letters says: optional, private, and to be
+/// kept by a program that edits the picture but does not know the chunk.
+const PNG_STUDY_CHUNK: &[u8; 4] = b"bsSt";
 /// Upper bound on zlib-inflated PNG `iTXt` payload bytes (decompression-bomb guard).
 const MAX_ZLIB_ITXT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -286,6 +289,48 @@ pub fn extract_scene_from_png(png: &[u8]) -> Result<Option<SceneGraph>, RenderEr
     Ok(None)
 }
 
+/// Puts a `.chemz` study into a picture, so that the picture opens for editing again, and sets the
+/// size at which it is shown. A study that is there already is replaced.
+pub fn embed_study_in_png(
+    png: &[u8],
+    study: &[u8],
+    pixels_per_meter: u32,
+) -> Result<Vec<u8>, RenderError> {
+    let chunks = iter_png_chunks(png, None)?;
+    let is_png = |list: &[PngChunk<'_>]| {
+        list.first().is_some_and(|c| c.0 == b"IHDR") && list.last().is_some_and(|c| c.0 == b"IEND")
+    };
+    if !is_png(&chunks) {
+        return Err(RenderError::Png("incomplete PNG picture".to_owned()));
+    }
+    let mut phys = [pixels_per_meter.to_be_bytes(), pixels_per_meter.to_be_bytes()].concat();
+    phys.push(1); // unit: meter
+
+    let mut out = Vec::with_capacity(png.len() + study.len() + 64);
+    out.extend_from_slice(PNG_SIGNATURE);
+    for (kind, data) in chunks {
+        if kind == b"pHYs" || kind == PNG_STUDY_CHUNK {
+            continue;
+        }
+        if kind == b"IEND" {
+            out.extend(build_png_chunk(PNG_STUDY_CHUNK, study));
+        }
+        out.extend(build_png_chunk(kind.try_into().expect("4 bytes"), data));
+        if kind == b"IHDR" {
+            out.extend(build_png_chunk(b"pHYs", &phys));
+        }
+    }
+    Ok(out)
+}
+
+/// The `.chemz` study that [`embed_study_in_png`] put into a picture.
+pub fn extract_study_from_png(png: &[u8]) -> Result<Option<Vec<u8>>, RenderError> {
+    Ok(iter_png_chunks(png, Some(PNG_STUDY_CHUNK))?
+        .into_iter()
+        .find(|(kind, _)| kind == PNG_STUDY_CHUNK)
+        .map(|(_, data)| data.to_vec()))
+}
+
 fn build_png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + data.len());
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -408,6 +453,27 @@ mod tests {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write as _;
+
+    #[test]
+    fn study_survives_in_a_picture_and_is_replaced_not_doubled() {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(build_png_chunk(b"IHDR", &[0; 13]));
+        png.extend(build_png_chunk(b"IDAT", b"pixels"));
+        png.extend(build_png_chunk(b"IEND", b""));
+        assert_eq!(extract_study_from_png(&png).unwrap(), None);
+
+        let first = embed_study_in_png(&png, b"PK first", 10_000).unwrap();
+        let second = embed_study_in_png(&first, b"PK second", 20_000).unwrap();
+        assert_eq!(extract_study_from_png(&second).unwrap().unwrap(), b"PK second");
+        assert_eq!(read_png_phys_dpi(&second).unwrap(), Some((20_000, 20_000, 1)));
+        assert_eq!(iter_png_chunks(&second, None).unwrap().len(), 5);
+
+        let mut damaged = second.clone();
+        let at = damaged.windows(9).position(|w| w == b"PK second").unwrap();
+        damaged[at] = b'X';
+        assert!(extract_study_from_png(&damaged).is_err());
+        assert!(embed_study_in_png(&png[..40], b"PK", 1).is_err());
+    }
 
     #[test]
     fn extract_scene_from_png_supports_zlib_compressed_itxt_and_skips_non_itxt_crc() {

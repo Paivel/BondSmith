@@ -43,6 +43,7 @@
     "study_state",
     "study_new_empty",
     "study_save_compound",
+    "study_picture_bytes",
     "study_open_path",
     "study_export_bytes",
     "study_open_lab_example",

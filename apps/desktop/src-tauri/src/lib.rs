@@ -383,6 +383,7 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::study_state,
             commands::study_new_empty,
             commands::study_save_compound,
+            commands::study_picture_bytes,
             commands::compound_new,
             commands::compound_select,
             commands::compound_rename,

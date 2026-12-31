@@ -1459,6 +1459,19 @@ pub fn study_save_compound(
     )
 }
 
+/// A picture of a spectrum with the compound inside, which opens in BondSmith again.
+#[tauri::command(async)]
+pub fn study_picture_bytes(
+    png_base64: String,
+    compound_id: Option<String>,
+    file_name: String,
+    state: State<'_, DesktopState>,
+) -> Result<bondsmith_engine::payload::ExportPayloadBytesDto, String> {
+    with_engine(&state, |e| {
+        bondsmith_engine::payload::picture_with_study(e, &png_base64, compound_id.as_deref(), &file_name)
+    })
+}
+
 #[tauri::command]
 pub fn compound_new(state: State<'_, DesktopState>) -> Result<StudyStateDto, String> {
     with_engine(&state, |e| Ok(e.new_compound()))

@@ -2399,7 +2399,7 @@ export async function openStudyDialog(): Promise<DialogOutcome<StudyState>> {
   }
   if (isWasmRuntime()) {
     const files = await pickBrowserFiles({
-      accept: ".chemz,.chem,.cdx,.cdxml,.mol,.sdf,.smi",
+      accept: ".chemz,.chem,.cdx,.cdxml,.mol,.sdf,.smi,.png",
       multiple: true,
     });
     if (files.length === 0) {
@@ -3500,6 +3500,24 @@ export const exportSpectrum = spectraExportFigure;
 const FIGURE_MIME = { svg: "image/svg+xml", pdf: "application/pdf", png: "image/png" } as const;
 
 /** Saves a figure that the interface has already drawn (SVG, PDF or PNG). */
+const toBase64 = (bytes: Uint8Array): string => {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+};
+
+/** Puts the active compound with its spectra into a PNG: the picture then opens in BondSmith again. */
+export async function pictureWithStudy(png: Uint8Array, fileName: string): Promise<Uint8Array> {
+  const payload = await studioInvoke<ExportPayloadBytesDto>("study_picture_bytes", {
+    pngBase64: toBase64(png),
+    compoundId: null,
+    fileName,
+  });
+  return base64ToUint8Array(payload.bytes_base64);
+}
+
 export async function saveViewFigure(
   bytes: Uint8Array,
   fileName: string,
@@ -3511,15 +3529,8 @@ export async function saveViewFigure(
     message,
     elapsed_ms: performance.now() - t0,
   });
-  const toBase64 = (): string => {
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    }
-    return btoa(binary);
-  };
   if (isOsiMobileHost()) {
-    const saved = await osiPlatform.saveOrShareFile(fileName, toBase64(), FIGURE_MIME[format]);
+    const saved = await osiPlatform.saveOrShareFile(fileName, toBase64(bytes), FIGURE_MIME[format]);
     return wasDelivered(saved, fileName, FIGURE_MIME[format])
       ? receipt(true, `Shared ${fileName}`)
       : receipt(false, "Figure export cancelled");
@@ -3527,7 +3538,7 @@ export async function saveViewFigure(
   if (isDesktopNativeRuntime()) {
     const path = await pickSavePathDialog(fileName, "Spectrum figure", [format]);
     if (!path) return receipt(false, "Figure export cancelled");
-    await desktopOnlyInvoke<void>("spectra_save_view_figure", { path, bytesBase64: toBase64() });
+    await desktopOnlyInvoke<void>("spectra_save_view_figure", { path, bytesBase64: toBase64(bytes) });
     return receipt(true, `Saved ${path}`);
   }
   triggerBrowserDownload(bytes, fileName, FIGURE_MIME[format]);

@@ -42,6 +42,7 @@ permissions = [
   "allow-study-state",
   "allow-study-new-empty",
   "allow-study-save-compound",
+  "allow-study-picture-bytes",
   "allow-study-open-path",
   "allow-study-export-bytes",
   "allow-study-open-lab-example",

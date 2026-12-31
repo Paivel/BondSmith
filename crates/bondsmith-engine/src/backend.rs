@@ -6306,6 +6306,12 @@ impl EngineCore {
     /// spectra, DSP recipes, multiplets, embedded raw FIDs, and assignments), or native binary
     /// `.cdx` file (`VjCD0100`).
     pub fn open_document(&mut self, path: &Path) -> Result<CompoundPropertiesDto, String> {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            if self.open_study_picture(path)? {
+                return Ok(self.properties.clone());
+            }
+            return Err("this picture has no BondSmith spectrum in it".to_owned());
+        }
         let ext_lower = path
             .extension()
             .and_then(|e| e.to_str())
@@ -6827,6 +6833,26 @@ impl EngineCore {
         )?;
         receipt.created = created;
         Ok(receipt)
+    }
+
+    /// Opens the study inside a picture (see `payload::picture_with_study`); `false` when it has
+    /// none. The study is not bound to the picture, so saving never writes over it.
+    pub fn open_study_picture(&mut self, path: &Path) -> Result<bool, String> {
+        let bytes = read_file_bounded(path, MAX_STUDY_PICTURE_BYTES)?;
+        let Some(study) = chem_render::extract_study_from_png(&bytes).map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        let dir = TempDirGuard::new(
+            crate::payload::resolve_system_symlink(&std::env::temp_dir())
+                .join(format!("bondsmith-picture-{}", Uuid::now_v7())),
+        );
+        std::fs::create_dir_all(dir.path()).map_err(|e| format!("cannot create a folder: {e}"))?;
+        let file = dir.path().join("picture.chemz");
+        std::fs::write(&file, study).map_err(|e| format!("cannot write the study: {e}"))?;
+        self.open_document(&file)?;
+        self.document_path = None;
+        Ok(true)
     }
 
     /// Imports `.png`/`.pdf`/`.svg` (embedded BondSmith SceneIR), `.mol`, `.sdf` (multi-record
@@ -15482,6 +15508,7 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 const MAX_CDX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STUDY_PICTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DOCUMENT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Returns a private per-user `0700` staging directory for BondSmith -> FigSmith handoff

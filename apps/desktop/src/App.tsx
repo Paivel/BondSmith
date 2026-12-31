@@ -386,6 +386,7 @@ import {
   spectraCopyToCompound,
   spectraDeleteMultiplet,
   spectraDraftExperimental,
+  pictureWithStudy,
   saveViewFigure,
   spectraExportFigure,
   spectraGetMultiplets,
@@ -3424,7 +3425,8 @@ export const App: React.FC = () => {
         await openStudyDocument(path);
         const st = await getStudyState();
         if (st) await showStudy(st);
-        if (activeModeRef.current !== "spectra") setActiveMode("draw");
+        if (/\.png$/i.test(path)) setActiveMode("spectra");
+        else if (activeModeRef.current !== "spectra") setActiveMode("draw");
         toast("ok", `Opened ${fileNameOf(path)}`);
       } catch (err) {
         toast("error", `Open failed: ${errorText(err)}`);
@@ -4751,7 +4753,7 @@ export const App: React.FC = () => {
       const mhz = s.spectrometerMhz > 0 ? `${s.spectrometerMhz.toFixed(0)} MHz` : "";
       const conditions = [mhz, s.solventName].filter(Boolean).join(", ");
       try {
-        const bytes = await render(format, {
+        let bytes = await render(format, {
           title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
           info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
           peakLabels: labels.peakLabels,
@@ -4762,6 +4764,7 @@ export const App: React.FC = () => {
           transparent: labels.transparent,
         });
         const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
+        if (format === "png" && labels.editable) bytes = await pictureWithStudy(bytes, `${safe}.png`);
         const receipt = await saveViewFigure(bytes, `${safe}.${format}`, format);
         toast(receipt.ok ? "ok" : "info", receipt.message);
       } catch (err) {
@@ -10167,7 +10170,13 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
         setActiveMode("draw");
         for (const sp of structurePaths) {
           try {
-            const receipt = await drawImportFile(sp, false);
+            const receipt = await drawImportFile(sp, false).catch(async (err: unknown) => {
+              // A picture with a whole spectrum in it, not with a drawing.
+              if (!/\.png$/i.test(sp) || !/does not contain embedded/.test(errorText(err))) throw err;
+              await requestOpen({ kind: "open_path", path: sp });
+              return null;
+            });
+            if (!receipt) continue;
             await afterEdit(receipt);
             drawRef.current?.fitCamera();
             toast("ok", `Imported ${sp.split("/").pop() ?? sp}`);

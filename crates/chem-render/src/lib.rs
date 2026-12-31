@@ -44,7 +44,8 @@ pub use pdf_capture::{
 };
 pub use png::{
     DPI_600_PIXELS_PER_METER, MAX_PNG_DIMENSION, MAX_PNG_PIXELS, SCALE_600_DPI_PER_PT,
-    extract_scene_from_png, read_png_phys_dpi, render_png_600dpi, render_png_with_options,
+    embed_study_in_png, extract_scene_from_png, extract_study_from_png, read_png_phys_dpi,
+    render_png_600dpi, render_png_with_options,
 };
 pub use si_pdf::{
     SiCompoundEntry, SiJournalPreset, SiPdfOptions, SupportingInfoDocument,

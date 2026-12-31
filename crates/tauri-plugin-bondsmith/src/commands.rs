@@ -515,6 +515,17 @@ pub fn study_save_compound(
     })
 }
 
+/// A picture of a spectrum with the compound inside, which opens in BondSmith again.
+#[tauri::command(async)]
+pub fn study_picture_bytes(
+    png_base64: String,
+    compound_id: Option<String>,
+    file_name: String,
+    state: BondSmith<'_>,
+) -> Result<ExportPayloadBytesDto, String> {
+    state.with_engine(|e| payload::picture_with_study(e, &png_base64, compound_id.as_deref(), &file_name))
+}
+
 /// Opens a file picked with `plugin:osi-platform|pick_files` as the current study.
 #[tauri::command(async)]
 pub fn study_open_path(path: String, state: BondSmith<'_>) -> Result<StudyStateDto, String> {

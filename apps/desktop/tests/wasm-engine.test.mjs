@@ -415,6 +415,23 @@ test("opens studies by path: dropped, from the vault and from a hub link", async
   }
 });
 
+test("a spectrum picture opens as the study it was made from", async () => {
+  // The smallest PNG: 1 x 1, transparent.
+  const plain = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  await client.loadSmiles("c1ccncc1");
+  const picture = Buffer.from(await client.pictureWithStudy(plain, "s.png"));
+  assert.ok(picture.length > plain.length);
+  await client.newStudyFile();
+  const [path, empty] = await engine.registerDroppedFiles([new File([picture], "s.png"), new File([plain], "e.png")]);
+  assert.equal((await client.openStudyDocument(path)).formula, "C5H5N");
+  // Not bound to the picture: saving must not write over it.
+  assert.equal((await client.getStudyState()).document_path, null);
+  await assert.rejects(client.openStudyDocument(empty));
+});
+
 test("SMILES keep the compound's name and land where they are asked to", async () => {
   const { active_id: id } = await client.getStudyState();
   await client.renameCompound(id, "Product 3a");

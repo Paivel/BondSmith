@@ -804,6 +804,8 @@ export interface ViewFigureLabels {
   readonly title: boolean;
   readonly info: boolean;
   readonly transparent: boolean;
+  /** PNG only: the compound with its spectra goes into the picture. */
+  readonly editable: boolean;
 }
 
 const FIGURE_LABELS_KEY = "bondsmith.spectra.figureLabels.v1";
@@ -817,6 +819,7 @@ const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])
   ["title", "Name"],
   ["info", "Nucleus, MHz, solvent"],
   ["transparent", "Transparent"],
+  ["editable", "Editable (PNG)"],
 ];
 
 function readFigureLabels(): ViewFigureLabels {
@@ -829,6 +832,7 @@ function readFigureLabels(): ViewFigureLabels {
     title: false,
     info: false,
     transparent: false,
+    editable: false,
   };
   try {
     const saved = JSON.parse(window.localStorage.getItem(FIGURE_LABELS_KEY) ?? "{}") as Partial<ViewFigureLabels>;
@@ -843,6 +847,7 @@ function readFigureLabels(): ViewFigureLabels {
       title: pick("title"),
       info: pick("info"),
       transparent: pick("transparent"),
+      editable: pick("editable"),
     };
   } catch {
     return base;
@@ -3556,7 +3561,15 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                 <span className="panel-subtitle">Figure as on screen</span>
                 <div className="figure-label-grid">
                   {FIGURE_LABEL_CHOICES.map(([key, label]) => (
-                    <label key={key} className="inspector-checkbox">
+                    <label
+                      key={key}
+                      className="inspector-checkbox"
+                      title={
+                        key === "editable"
+                          ? "The PNG also holds the compound with its spectra (raw data too), so it opens in BondSmith again. Anyone who gets the picture gets the data."
+                          : undefined
+                      }
+                    >
                       <input
                         type="checkbox"
                         checked={figureLabels[key]}

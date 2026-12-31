@@ -174,7 +174,7 @@ pub fn study_open_dialog(
                 "All Supported (.chemz, .chem, .bchem, .cdx, .cdxml, .mol, .sdf, .jdx, .jdf, .ft2, .mzml, .csv)",
                 &[
                     "chemz", "chem", "bchem", "cdx", "cdxml", "mol", "sdf", "jdx", "dx", "jcamp",
-                    "jdf", "ft2", "mzml", "csv", "tsv",
+                    "jdf", "ft2", "mzml", "csv", "tsv", "png",
                 ],
             )
             .add_filter(
@@ -188,7 +188,8 @@ pub fn study_open_dialog(
             .add_filter(
                 "NMR & LC-MS Spectra (.jdx, .jdf, .ft2, .mzml, .csv)",
                 &["jdx", "dx", "jcamp", "jdf", "ft2", "mzml", "csv", "tsv"],
-            );
+            )
+            .add_filter("Picture with a BondSmith spectrum (.png)", &["png"]);
         if let Some(dir) = start_dir {
             d = d.set_directory(dir);
         }
@@ -205,7 +206,7 @@ pub fn study_open_dialog(
         .unwrap_or_default();
 
     match ext.as_str() {
-        "cdx" | "cdxml" | "mol" | "sdf" => {
+        "cdx" | "cdxml" | "mol" | "sdf" | "png" => {
             let study = {
                 let mut engine = state
                     .engine

@@ -364,6 +364,32 @@ pub fn compound_bytes(
     Ok(ExportPayloadBytesDto::new(file_name.to_owned(), "chemz", &bytes, started))
 }
 
+/// Width in Word at which a spectrum picture is shown: a text column.
+const PICTURE_WIDTH_INCH: f64 = 6.3;
+
+/// The picture of a spectrum with its compound inside, as a `.chemz`: such a picture opens in
+/// BondSmith again, also after it was in a document.
+pub fn picture_with_study(
+    engine: &mut EngineCore,
+    png_base64: &str,
+    compound_id: Option<&str>,
+    file_name: &str,
+) -> Result<ExportPayloadBytesDto, String> {
+    let started = Instant::now();
+    let png = crate::v05_dto::decode_base64(png_base64)?;
+    let study = bytes_via_temp_file("compound.chemz", |path| {
+        engine.save_single_compound(path, compound_id, true)
+    })?;
+    let width = png
+        .get(16..20)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_be_bytes)
+        .ok_or("incomplete PNG picture")?;
+    let per_meter = (f64::from(width) / PICTURE_WIDTH_INCH / 0.0254).round().max(1.0) as u32;
+    let bytes = chem_render::embed_study_in_png(&png, &study, per_meter).map_err(|e| e.to_string())?;
+    Ok(ExportPayloadBytesDto::new(file_name.to_owned(), "png", &bytes, started))
+}
+
 /// Opens a picked file as the current study: `.chemz` / `.chem` / `.cdx` directly, single
 /// structure files (`.mol`, `.sdf`, `.cdxml`, …) as a new study.
 pub fn open_study(engine: &mut EngineCore, path: &Path) -> Result<StudyStateDto, String> {
@@ -374,7 +400,7 @@ pub fn open_study(engine: &mut EngineCore, path: &Path) -> Result<StudyStateDto,
     if fs::metadata(path).is_ok_and(|m| m.is_dir()) || matches!(ext.as_str(), "chemz" | "chem" | "cdx")
     {
         engine.open_document(path)?;
-    } else {
+    } else if ext != "png" || !engine.open_study_picture(path)? {
         import_as_new_study(engine, path, &ext)?;
     }
     let count = engine.slots.len();

@@ -41,6 +41,7 @@ Grants every `plugin:bondsmith|*` command to the webviews the host capability li
 - `allow-study-state`
 - `allow-study-new-empty`
 - `allow-study-save-compound`
+- `allow-study-picture-bytes`
 - `allow-study-open-path`
 - `allow-study-export-bytes`
 - `allow-study-open-lab-example`
@@ -3904,6 +3905,32 @@ Enables the study_open_path command without any pre-configured scope.
 <td>
 
 Denies the study_open_path command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:allow-study-picture-bytes`
+
+</td>
+<td>
+
+Enables the study_picture_bytes command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`bondsmith:deny-study-picture-bytes`
+
+</td>
+<td>
+
+Denies the study_picture_bytes command without any pre-configured scope.
 
 </td>
 </tr>
