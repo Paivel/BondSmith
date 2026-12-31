@@ -225,7 +225,7 @@ pub fn export_figsmith_handoff(
 }
 
 #[cfg(test)]
-mod loop11_tests {
+mod handoff_sidecar_tests {
     use super::*;
 
     #[test]

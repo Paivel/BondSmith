@@ -1409,7 +1409,7 @@ fn vfy01_p1_1_rejects_large_digit_param_group_fanout_and_oversized_numeric_cv() 
 }
 
 // ============================================================================
-// Wave 1 (W6): MS-Numpress, UV-DAD / ELSD, Peak Integration & Chiral HPLC/SFC
+// MS-Numpress, UV-DAD / ELSD, Peak Integration & Chiral HPLC/SFC
 // ============================================================================
 
 fn zlib_compress(bytes: &[u8]) -> Vec<u8> {

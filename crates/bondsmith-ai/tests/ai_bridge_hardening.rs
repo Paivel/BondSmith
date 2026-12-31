@@ -20,7 +20,7 @@ impl ScratchDir {
     fn new(label: &str) -> Self {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "osi-loop-feat-studios-bs-ai-{label}-{}-{id}",
+            "bondsmith-ai-bridge-{label}-{}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -37,7 +37,7 @@ impl Drop for ScratchDir {
 
 #[cfg(unix)]
 #[test]
-fn p0_bs_1_mcp_installer_refuses_symlinks_enforces_0600_and_rotates_backups() {
+fn mcp_installer_refuses_symlinks_enforces_0600_and_rotates_backups() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     let scratch = ScratchDir::new("mcp-installer");
@@ -130,7 +130,7 @@ fn p0_bs_1_mcp_installer_refuses_symlinks_enforces_0600_and_rotates_backups() {
 
 #[cfg(unix)]
 #[test]
-fn p0_bs_2_discover_live_bridge_enforces_0600_owner_and_rejects_symlinks() {
+fn discover_live_bridge_enforces_0600_owner_and_rejects_symlinks() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     let scratch = ScratchDir::new("live-bridge");
@@ -166,7 +166,7 @@ fn p0_bs_2_discover_live_bridge_enforces_0600_owner_and_rejects_symlinks() {
 }
 
 #[test]
-fn p2_bs_1_and_feature_mcp_nested_unknown_args_and_multiplet_qc_in_outputs() {
+fn mcp_nested_unknown_args_and_multiplet_qc_in_outputs() {
     // 1. Nested unknown key inside an MCP tool schema with `additionalProperties: false`
     //    must emit structured `UNKNOWN_ARGUMENT` JSON with `did_you_mean`.
     let engine = ToolEngine::new();
@@ -261,7 +261,7 @@ fn p2_bs_1_and_feature_mcp_nested_unknown_args_and_multiplet_qc_in_outputs() {
 }
 
 #[test]
-fn p2_bs_2_chem_package_rejects_active_preview_svg_and_symlinked_chem_dir() {
+fn chem_package_rejects_active_preview_svg_and_symlinked_chem_dir() {
     let scratch = ScratchDir::new("chem-pkg");
     let pkg_dir = scratch.0.join("study.chem");
 

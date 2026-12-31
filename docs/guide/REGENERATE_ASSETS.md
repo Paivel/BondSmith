@@ -1,6 +1,6 @@
 # Regenerating BondSmith Guide & Showcase Assets (`paclitaxel-studio.png` & `og-card.png`)
 
-This document records the asset audit of `docs/site/guide/assets/paclitaxel-studio.png` (and related poster PNGs) performed during Wave 3 (`W3-2-SITE-PROOF-AND-GUIDE`), along with the exact source coordinates and regeneration procedure.
+This document records the asset audit of `docs/site/guide/assets/paclitaxel-studio.png` (and related poster PNGs) for the release guide, along with the exact source coordinates and regeneration procedure.
 
 ## 1. Asset Audit Findings
 
@@ -10,7 +10,7 @@ This document records the asset audit of `docs/site/guide/assets/paclitaxel-stud
 | `docs/site/og-card.png` | `1200 × 630`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** (`HO` flipped RTL with clean gap) | **UPDATED (`v1.2`)** — zero price-anchoring copy | Static social card referenced by `<meta property="og:image">` across `docs/site/`. |
 | `assets/media/bondsmith-commercial-poster.png` | `1920 × 1080`, 8-bit RGB PNG | **FIXED & REGENERATED (`v1.2`)** (`HO` flipped RTL with clean gap) | **UPDATED (`v1.2`)** — zero price-anchoring copy | Referenced by `README.md` (`prefers-reduced-motion`). |
 
-### Why `docs/site/guide/assets/paclitaxel-studio.png` Was Not Edited Directly in Wave 3
+### Why `docs/site/guide/assets/paclitaxel-studio.png` Is Regenerated Rather Than Edited Directly
 1. It is a pre-rendered static raster PNG with no vector/script source under `docs/`.
 2. `.github/workflows/ci.yml` (`clean-room-ip-gate` → **Verify web and desktop guide parity**) runs `diff -rq docs/site/guide apps/desktop/public/guide`. Modifying `docs/site/guide/assets/paclitaxel-studio.png` without running `scripts/sync-guide.sh` (which writes to `apps/desktop/public/guide/`) would break CI guide parity.
 
@@ -34,7 +34,7 @@ cargo test -p chem-layout --test organic_rendering_regressions \
   paclitaxel_eliminates_oho_collision_with_clean_label_spacing -- --nocapture
 ```
 
-## 3. Clean Regeneration Procedure (Post-Wave-2 Integration Gate)
+## 3. Clean Regeneration Procedure
 
 When regenerating the showcase posters on a desktop/CI host with the updated `chem-render` stack:
 

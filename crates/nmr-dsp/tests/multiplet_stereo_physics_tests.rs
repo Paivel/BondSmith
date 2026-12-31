@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Wave 1 `W3-MULTIPLET-STEREO-PHYSICS`:
+//! End-to-end integration tests for multiplet analysis and stereochemical physics:
 //! - `13C{1H}` heteronuclear `-CF3` (`1J_CF`), `-CF2-`, and `1J_CP` multiplet clustering
 //! - `1H` `2J_HF` (~42–58 Hz) adaptive and explicit heteronuclear clustering
 //! - Recursive $2^k$ multiplet-tree peeling (`ddd`, `dddd`, `dq`, `qd`, `tt`, `ddt`, `tdt`)

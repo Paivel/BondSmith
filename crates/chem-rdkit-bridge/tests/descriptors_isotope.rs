@@ -661,7 +661,7 @@ fn isotope_deuterated_labelled_species() {
 }
 
 // ============================================================================
-// Wave 3 Regression Tests (P0-2, P2-1)
+// Descriptor & Isotope Bounds Regression Tests
 // ============================================================================
 
 #[test]

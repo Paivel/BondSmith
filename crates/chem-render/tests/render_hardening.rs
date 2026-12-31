@@ -1,7 +1,7 @@
-//! Loop 11 hardening regression tests for `chem-render`:
-//! - P0-BS11-5: PDF 1.4 export renders `DisplayScene::vector_paths` (curved arrows, badges, callouts)
-//! - P1-BS11-11: linear-time XML unescape & `SceneGraph::validate()` on SVG/PDF/PNG decode
-//! - P2-BS2-1: `osi.panel.svg/1` firewall compliance (sanitized `<g id="...">` charset, static elements)
+//! Hardening regression tests for `chem-render`:
+//! - PDF 1.4 export renders `DisplayScene::vector_paths` (curved arrows, badges, callouts)
+//! - linear-time XML unescape & `SceneGraph::validate()` on SVG/PDF/PNG decode
+//! - `osi.panel.svg/1` firewall compliance (sanitized `<g id="...">` charset, static elements)
 
 use chem_layout::{
     DisplayScene, DisplayVectorPath, FontRegistry, LayoutOptions, LineCap, PathVerb, RectF,

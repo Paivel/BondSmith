@@ -1,8 +1,8 @@
-//! Loop 11 hardening regression tests for `bondsmith-ai`:
-//! - P0-BS2-1: SSRF blocklist (RFC1918, CGNAT, AWS IMDSv2 IPv6, GCP metadata)
-//! - P0-BS2-2: `PrivacyTier::StrictOffline` egress block & `SummaryOnly`/`StrictOffline` path redaction
-//! - P1-BS2-5: strict recursive `UNKNOWN_ARGUMENT` rejection including `anyOf`/`oneOf` nullable objects
-//! - P0-BS11-2: unified `OsiMoleculeV1` provenance sidecar from MCP `export_publication_figure`
+//! Hardening regression tests for `bondsmith-ai`:
+//! - SSRF blocklist (RFC1918, CGNAT, AWS IMDSv2 IPv6, GCP metadata)
+//! - `PrivacyTier::StrictOffline` egress block & `SummaryOnly`/`StrictOffline` path redaction
+//! - strict recursive `UNKNOWN_ARGUMENT` rejection including `anyOf`/`oneOf` nullable objects
+//! - unified `OsiMoleculeV1` provenance sidecar from MCP `export_publication_figure`
 
 use std::fs;
 use std::sync::Arc;
@@ -164,7 +164,7 @@ fn mcp_tools_reject_unknown_top_level_and_nested_arguments_with_error_field() {
 
 #[test]
 fn mcp_export_publication_figure_emits_canonical_osi_molecule_v1_sidecar() {
-    let vault = std::env::temp_dir().join(format!("bondsmith-ai-l11-osi-{}", Uuid::new_v4()));
+    let vault = std::env::temp_dir().join(format!("bondsmith-ai-osi-{}", Uuid::new_v4()));
     fs::create_dir_all(&vault).unwrap();
 
     let engine = ToolEngine::new();

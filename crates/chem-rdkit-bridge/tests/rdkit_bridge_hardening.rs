@@ -1,4 +1,4 @@
-//! Loop 11 hardening regression tests for `chem-rdkit-bridge`.
+//! Hardening regression tests for `chem-rdkit-bridge`.
 
 use chem_rdkit_bridge::BondKind;
 use chem_rdkit_bridge::conformer_etkdg::generate_conformer_ensemble_pure_rust;

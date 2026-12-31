@@ -744,7 +744,7 @@ fn csv_rejects_nan_inf_corrupt_and_inconsistent_rows() {
 }
 
 // ============================================================================
-// Wave 3 Regression Tests (P1-5, P1-6, P1-7, P1-8)
+// JCAMP & Multi-Vendor Regression Tests
 // ============================================================================
 
 #[test]

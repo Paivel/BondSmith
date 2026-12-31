@@ -12904,7 +12904,7 @@ fn exec_verify_structure_25_gates(args: Value) -> Result<ToolExecutionOutput, Ai
 
 
 #[cfg(test)]
-mod loop11_schema_tests {
+mod nested_schema_tests {
     use super::*;
 
     #[test]

@@ -1,6 +1,6 @@
 //! Pure-Rust v0.5->v1.2 engine implementations (2D NMR, qNMR, pseudo-2D, batch, mzML, 3D, HELM, mechanism, TLC, SI PDF/DOCX, NMReData, CLI, Audit).
 //!
-//! Connects BondSmith Desktop to all Wave 1 Rust engines (`spectra-io`, `nmr-dsp`, `chem-model`,
+//! Connects BondSmith Desktop to all core Rust engines (`spectra-io`, `nmr-dsp`, `chem-model`,
 //! `chem-render`, `chem-rdkit-bridge`, and `bondsmith-ai`) through a dedicated [`V05SessionState`]
 //! unified directly with [`crate::backend::EngineCore`] (zero merge conflicts with
 //! `backend.rs`).

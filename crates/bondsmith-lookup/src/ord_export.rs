@@ -160,6 +160,7 @@ fn is_path_start_at(bytes: &[u8], i: usize) -> bool {
         b"file://",
         b"/users/",
         b"/home/",
+        b"/data/",
         b"/gpfs/",
         b"/scratch/",
         b"/var/",

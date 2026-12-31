@@ -1,4 +1,4 @@
-//! Wave 1 (`W2-SOLVENT-HETERO-QNMR`) verification suite:
+//! Solvent suppression, heteronuclear referencing, and qNMR verification suite:
 //! (a) Carrier-anchored (`o1p`) presaturation auto-phasing & baseline masking in wet `DMSO-d6`
 //!     (`3.33 ppm`) and wet `CD3CN` (`2.13 ppm`) preserving vinylic peaks at `4.8 ppm`;
 //! (b) Multi-frequency `$FQ1LIST` WET dual-solvent masking and opt-in time-domain convolution

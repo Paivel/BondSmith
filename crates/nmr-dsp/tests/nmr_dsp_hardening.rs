@@ -57,7 +57,7 @@ fn synthetic_lorentzian_spectrum(
 }
 
 #[test]
-fn p1_bs_2_pipeline_validates_non_finite_recipe_floats_and_gm_apodization_never_overflows() {
+fn pipeline_validates_non_finite_recipe_floats_and_gm_apodization_never_overflows() {
     let fid: Vec<Complex64> = (0..64)
         .map(|k| Complex64::new((-0.05 * k as f64).exp(), 0.0))
         .collect();
@@ -128,7 +128,7 @@ fn p1_bs_2_pipeline_validates_non_finite_recipe_floats_and_gm_apodization_never_
 }
 
 #[test]
-fn p1_bs_4_noiseless_peak_picking_emits_finite_json_serializable_snr() {
+fn noiseless_peak_picking_emits_finite_json_serializable_snr() {
     let n = 4096;
     let offset_ppm = 10.0;
     let sw_hz = 5000.0;
@@ -158,7 +158,7 @@ fn p1_bs_4_noiseless_peak_picking_emits_finite_json_serializable_snr() {
 }
 
 #[test]
-fn p2_bs_3_is_phase_edited_pulprog_excludes_adapt_and_capt_false_positives() {
+fn is_phase_edited_pulprog_excludes_adapt_and_capt_false_positives() {
     for genuine in ["apt", "<apt>", "crapt", "jmod", "dept135", "deptq", "zg_apt", "c13apt"] {
         assert!(
             is_phase_edited_pulprog(genuine),

@@ -1,4 +1,4 @@
-//! Integration verification suite for Wave 1 W7 (`SI-OOXML-AUDIT-WYSIWYG`):
+//! Integration verification suite for SI OOXML, audit, and WYSIWYG export:
 //! (a) Track-Changes-safe in-place OOXML `.docx` patching + embedded PNG/SVG media + PI-edit diffing
 //! (b) Reviewer #2 pre-submission integrity auditor (100% hard-blocker recall & 0% false positives
 //!     on `-CF3`, Boc rotamer, and dilute `CDCl3` controls + physics advisories & overrides)

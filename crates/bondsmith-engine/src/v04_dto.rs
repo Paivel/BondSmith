@@ -2414,7 +2414,7 @@ pub fn scene_sdf_properties(scene: &SceneGraph, smiles: Option<&str>, inchikey: 
 }
 
 #[cfg(test)]
-mod loop11_tests {
+mod provenance_hash_tests {
     use super::*;
 
     #[test]
@@ -2424,7 +2424,7 @@ mod loop11_tests {
             .map(|i| 12.0 - 12.0 * (i as f64) / 8191.0)
             .collect();
         let make_spec = |mhz: f64, vals: Vec<f64>| ImportedSpectrum1D {
-            title: "Loop11 Provenance Test".to_owned(),
+            title: "Spectrum Provenance Test".to_owned(),
             vendor: crate::multi_spectra_import::DetectedVendorFormat::JcampDx,
             source_label: "test.jdx".to_owned(),
             nucleus: "1H".to_owned(),

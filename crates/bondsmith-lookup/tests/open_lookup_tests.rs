@@ -704,7 +704,7 @@ fn ord_export_enforces_embargo_scrubs_local_paths_and_pii_and_hashes_bundle() {
         allow_depositor_email: false,
         depositor_email: Some("alice.chemist@secretpharma.example".to_string()),
         notes: Some(
-            "Raw FID stored at /gpfs/commons/home/alice/fid/10 and C:\\Users\\alice\\data.fid; contact alice.chemist@secretpharma.example"
+            "Raw FID stored at /data/lab/alice/fid/10 and C:\\Users\\alice\\data.fid; contact alice.chemist@secretpharma.example"
                 .to_string(),
         ),
     };
@@ -722,7 +722,7 @@ fn ord_export_enforces_embargo_scrubs_local_paths_and_pii_and_hashes_bundle() {
     // Proof: ALL local paths, unapproved emails, and CAS RNs are completely absent from output JSON!
     let ord_text = serde_json::to_string(&bundle.ord_reaction_json).unwrap();
     assert!(!ord_text.contains("/Users/alice"));
-    assert!(!ord_text.contains("/gpfs/commons"));
+    assert!(!ord_text.contains("/data/lab/alice"));
     assert!(!ord_text.contains("C:\\\\Users\\\\alice"));
     assert!(!ord_text.contains("alice.chemist@secretpharma.example"));
     assert!(!ord_text.contains("50-78-2"));

@@ -7259,7 +7259,7 @@ html.osi-mobile-host .ai-drawer-foot {
   cursor: not-allowed;
 }
 
-/* Unified accessible keyboard focus rings across all four Wave 1 dialogs */
+/* Unified accessible keyboard focus rings across studio dialogs */
 .palette-backdrop :is(.bs-tlc-dialog, .bs-si-dialog, .bs-bnmr-dialog, .bs-helm-dialog)
   :is(button, input, select, [tabindex="0"]):focus-visible {
   outline: 2px solid var(--selection);
@@ -9533,7 +9533,7 @@ html.osi-mobile-host .ai-drawer-foot {
   text-align: center;
 }
 
-/* StudyTree Wave 2 canonical st-* classes + WCAG AA contrast & focus rings */
+/* StudyTree canonical st-* classes + WCAG AA contrast & focus rings */
 .st-search-wrap {
   position: relative;
   display: flex;
@@ -10614,7 +10614,7 @@ html.osi-mobile-host .ai-drawer-foot {
   background: var(--selection-faint);
 }
 
-/* SpectraInspector Wave 2 canonical bs-spec-* classes + WCAG AA contrast & focus rings */
+/* SpectraInspector canonical bs-spec-* classes + WCAG AA contrast & focus rings */
 .bs-spec-subcard {
   padding: 7px 8px;
   border-radius: 7px;

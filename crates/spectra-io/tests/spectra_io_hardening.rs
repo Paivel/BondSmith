@@ -17,7 +17,7 @@ impl ScratchDir {
     fn new(label: &str) -> Self {
         let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "osi-loop-feat-studios-bs-spectra-{label}-{}-{id}",
+            "bondsmith-spectra-io-{label}-{}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -34,7 +34,7 @@ impl Drop for ScratchDir {
 
 fn minimal_acqus(dtypa: i32, td: usize) -> String {
     format!(
-        "##TITLE= Loop 4 test\n\
+        "##TITLE= Synthetic NMR test\n\
          ##$TD= {td}\n\
          ##$DTYPA= {dtypa}\n\
          ##$BYTORDA= 0\n\
@@ -53,7 +53,7 @@ fn minimal_acqus(dtypa: i32, td: usize) -> String {
 }
 
 #[test]
-fn p1_bs_1_rejects_si_zero_and_non_finite_bruker_f32_f64_samples() {
+fn rejects_si_zero_and_non_finite_bruker_f32_f64_samples() {
     // 1. SI = 0 and SI < 0 in procs MUST fail closed (preventing ppm_step = -inf / ppm_at = NaN).
     for bad_si in [0, -16] {
         let procs_txt = format!(
@@ -116,7 +116,7 @@ fn p1_bs_1_rejects_si_zero_and_non_finite_bruker_f32_f64_samples() {
 }
 
 #[test]
-fn p1_bs_3_varian_to_bruker_compat_sanitizes_jcamp_injection_and_uses_zero_disk_io() {
+fn varian_to_bruker_compat_sanitizes_jcamp_injection_and_uses_zero_disk_io() {
     use spectra_io::varian::{VarianBlockHeader, VarianFileHeader, VarianParams};
     use std::collections::BTreeMap;
 
@@ -193,7 +193,7 @@ fn p1_bs_3_varian_to_bruker_compat_sanitizes_jcamp_injection_and_uses_zero_disk_
 
 #[cfg(unix)]
 #[test]
-fn p1_bs_5_spectra_io_refuses_symlinks_and_fifos_without_hanging() {
+fn spectra_io_refuses_symlinks_and_fifos_without_hanging() {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::symlink;
@@ -320,7 +320,7 @@ fn feature_malformed_jcamp_and_bruker_header_bounds_resilience() {
 
 #[cfg(unix)]
 #[test]
-fn bh3_p0_6_rejects_dir_symlinks_across_bruker1d_bruker2d_varian2d_magritek() {
+fn rejects_dir_symlinks_across_bruker1d_bruker2d_varian2d_magritek() {
     use std::os::unix::fs::symlink;
 
     use spectra_io::bruker::resolve_pdata_dir;
@@ -408,7 +408,7 @@ fn bh3_p0_6_rejects_dir_symlinks_across_bruker1d_bruker2d_varian2d_magritek() {
 }
 
 #[test]
-fn bh3_p1_2_jcamp_asdf_sqz_e_packed_not_misparsed_as_exponent() {
+fn jcamp_asdf_sqz_e_packed_not_misparsed_as_exponent() {
     let packed_sqz = "\
 ##TITLE= Packed SQZ E/e Tokens
 ##JCAMP-DX= 5.00
@@ -435,7 +435,7 @@ fn bh3_p1_2_jcamp_asdf_sqz_e_packed_not_misparsed_as_exponent() {
 }
 
 #[test]
-fn bh3_p1_3_jcamp_link_non_spectral_block_end_resets_metadata() {
+fn jcamp_link_non_spectral_block_end_resets_metadata() {
     let link_jdx = "\
 ##TITLE= Compound Record
 ##JCAMP-DX= 5.01
@@ -470,7 +470,7 @@ fn bh3_p1_3_jcamp_link_non_spectral_block_end_resets_metadata() {
 }
 
 #[test]
-fn bh3_p1_5_procs_rejects_non_finite_sw_p_over_sf() {
+fn procs_rejects_non_finite_sw_p_over_sf() {
     let procs_txt = "##$SI= 16\n##$DTYPP= 0\n##$BYTORDP= 0\n##$NC_proc= 0\n\
                      ##$SW_p= 1e308\n##$SF= 1e-100\n##$OFFSET= 12.0\n##END=\n";
     let err = ProcessingParams::from_params(&ParamSet::parse(procs_txt))
@@ -485,7 +485,7 @@ fn bh3_p1_5_procs_rejects_non_finite_sw_p_over_sf() {
 }
 
 #[test]
-fn bh3_p2_2_nmrpipe2d_transposed_complex_large_cols_serializes() {
+fn nmrpipe2d_transposed_complex_large_cols_serializes() {
     use spectra_io::bruker::ByteOrder;
     use spectra_io::bruker2d::Processed2DMatrix;
     use spectra_io::nmrpipe2d::{NmrPipe2D, NmrPipeAxis, NmrPipeHeader};
@@ -540,7 +540,7 @@ fn bh3_p2_2_nmrpipe2d_transposed_complex_large_cols_serializes() {
 }
 
 #[test]
-fn bh3_p2_3_varian1d_rejects_negative_tbytes_bbytes_nbheaders() {
+fn varian1d_rejects_negative_tbytes_bbytes_nbheaders() {
     let scratch = ScratchDir::new("bh3-p2-3-varian-neg");
     let procpar = "sfrq 1 1 1e9 0 0 0 0 0 0 0\n1 500.0\n0\n\
                    sw 1 1 1e9 0 0 0 0 0 0 0\n1 8000.0\n0\n\
@@ -579,7 +579,7 @@ fn bh3_p2_3_varian1d_rejects_negative_tbytes_bbytes_nbheaders() {
 }
 
 #[test]
-fn bh3_p2_4_bruker2d_merges_nus_amount_across_acqu2s_and_acqus() {
+fn bruker2d_merges_nus_amount_across_acqu2s_and_acqus() {
     use spectra_io::bruker2d::Bruker2D;
 
     let scratch = ScratchDir::new("bh3-p2-4-nus-merge");

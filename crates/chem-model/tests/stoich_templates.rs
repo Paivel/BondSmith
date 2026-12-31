@@ -756,7 +756,7 @@ fn curated_templates_catalog_completeness_smiles_balance_and_search() {
 }
 
 // ============================================================================
-// Wave 3 Regression Tests (P0-3, P1-3, P1-4)
+// Template & Label Regression Tests
 // ============================================================================
 
 #[test]

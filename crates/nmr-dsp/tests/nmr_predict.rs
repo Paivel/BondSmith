@@ -709,7 +709,7 @@ fn hungarian_beats_greedy_on_asymmetric_shift_and_integral_cost() {
 }
 
 // ============================================================================
-// Wave 3 Regression Tests (P0-1, P1-1, P1-2)
+// Prediction & Symmetry Regression Tests
 // ============================================================================
 
 #[test]

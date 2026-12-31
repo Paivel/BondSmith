@@ -2215,7 +2215,7 @@ fn cdxml_emits_d_and_t_labels_for_h_isotopes() {
 }
 
 // =================================================================================================
-// Wave 2 publication-grade interop tests: colors, curved arrows & conditions, extended bonds,
+// Publication-grade interop tests: colors, curved arrows & conditions, extended bonds,
 // polymer/Markush brackets & V3000 S-groups, and ring fills
 // =================================================================================================
 

@@ -1,11 +1,11 @@
-//! Loop 11 hardening regression tests for `chem-model`:
-//! - P0-BS11-4: light-isotope (`[11C]`, `[18F]`, `[10B]`, `[1H]`) CIP R/S & E/Z stereochemistry
-//! - P0-BS11-6 / P0-BS2-3 / P1-BS11-12: `.chemz` raw_sha256 tamper rejection, strict XML
+//! Hardening regression tests for `chem-model`:
+//! - light-isotope (`[11C]`, `[18F]`, `[10B]`, `[1H]`) CIP R/S & E/Z stereochemistry
+//! - `.chemz` raw_sha256 tamper rejection, strict XML
 //!   `validate_preview_svg_safe`, case-insensitive collision & ZIP symlink rejection
-//! - P1-BS2-2 / P2-BS2-2 / P1-BS11-13: V2000/V3000 truncation & overflow bounds, SMILES `%+1` &
+//! - V2000/V3000 truncation & overflow bounds, SMILES `%+1` &
 //!   `bond_len_pt` validation
-//! - P1-BS2-4 / P1-BS11-10: stoichiometry CSV/TSV formula injection, lanthanide MWs, 5-cycle DoS
-//! - P0-BS11-2: canonical `OsiMoleculeV1` provenance round-trip
+//! - stoichiometry CSV/TSV formula injection, lanthanide MWs, 5-cycle DoS
+//! - canonical `OsiMoleculeV1` provenance round-trip
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -29,7 +29,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("bondsmith-cm-l11-{tag}-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("bondsmith-cm-hardening-{tag}-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     dir
 }

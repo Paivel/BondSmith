@@ -2710,7 +2710,7 @@ fn cli_providers_restrict_claude_tools_and_gemini_approval_mode() {
 }
 
 // ============================================================================
-// Wave 1C (v0.3.0) Tests: Reagents, Streaming + Cancel, Model Discovery,
+// v0.3.0 Tests: Reagents, Streaming + Cancel, Model Discovery,
 // Multimodal Vision, Bidirectional Live Bridge, and Multiplet NMR Grounding
 // ============================================================================
 

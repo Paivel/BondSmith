@@ -113,7 +113,7 @@ export const RICH_TEXT_COLOR_SWATCHES: readonly RichTextColorSwatch[] = [
 ];
 
 // ---------------------------------------------------------------------------------------------
-// Pure cursor-range-aware markup helpers (for Wave 2 wiring in SchemeStylePanel)
+// Pure cursor-range-aware markup helpers (for SchemeStylePanel integration)
 // ---------------------------------------------------------------------------------------------
 
 function clampRange(value: string, range: TextSelectionRange): { start: number; end: number } {
