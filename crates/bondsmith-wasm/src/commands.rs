@@ -1378,11 +1378,20 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// The mzML slot is one file for the whole process: tests that open studies would remove it from
+    /// under a test that is using it, so these run one at a time.
+    fn mzml_slot_guard() -> MutexGuard<'static, ()> {
+        static SLOT: Mutex<()> = Mutex::new(());
+        SLOT.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// Every listed command must reach its arm. Missing arguments may fail, "not available" may
     /// not.
     #[test]
     fn listed_commands_are_dispatched_and_exist_in_the_native_plugin() {
+        let _slot = mzml_slot_guard();
         let native: &[&str] = include!("../../tauri-plugin-bondsmith/src/command_list.rs");
         let mut engine = EngineCore::new();
         for cmd in JSON_COMMANDS {
@@ -1436,6 +1445,7 @@ mod tests {
 
     #[test]
     fn v05_and_v12_pure_rust_wasm_commands_work_end_to_end() {
+        let _slot = mzml_slot_guard();
         let mut engine = EngineCore::new();
 
         // 1. chemfig (direct + dispatch_json)
@@ -1707,6 +1717,7 @@ mod tests {
     #[cfg(not(feature = "viewer-only"))]
     #[test]
     fn bh6_p1_3_p1_1_p2_3_wasm_mzml_persists_for_pda_attaches_and_clears_on_study_open() {
+        let _slot = mzml_slot_guard();
         let mut engine = EngineCore::new();
         let enc = |vals: &[f64]| {
             let mut raw = Vec::with_capacity(vals.len() * 8);
@@ -1789,6 +1800,7 @@ mod tests {
 
     #[test]
     fn issue13_wasm_commands_execute_natively() {
+        let _slot = mzml_slot_guard();
         let mut engine = EngineCore::new();
 
         // 1. study_new_empty
