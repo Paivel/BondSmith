@@ -76,6 +76,7 @@ import type {
   SpectraAcqMeta,
   TraceImpurityDto,
 } from "./components/SpectraInspector";
+import { isSpectraSheet, readSpectraSheet, setSpectraSheet, type SpectraSheet } from "./canvas/spectraSheet";
 import { applyFigureLabels, readFigureLabels, type ViewFigureLabels } from "./components/figureLabels";
 import type { SpectraOverlayItem } from "./components/SpectraStackBar";
 import { StatusBar } from "./components/StatusBar";
@@ -741,6 +742,7 @@ interface PictureView {
   readonly yScale: number;
   /** Which spectrum it belongs to. */
   readonly raw?: string | null;
+  readonly sheet?: SpectraSheet;
   readonly labels?: Partial<ViewFigureLabels>;
   readonly extraInsets?: StudyWorkspaceState["extraInsets"];
 }
@@ -1979,6 +1981,7 @@ export const App: React.FC = () => {
     if (!view) return false;
     setPictureView({ fileId: activeStudyFileIdRef.current, view });
     if (view.labels) applyFigureLabels(view.labels);
+    if (isSpectraSheet(view.sheet)) setSpectraSheet(view.sheet);
     return true;
   }, []);
   const perFileTransientRef = useRef<Map<number, PerFileTransientSlice>>(new Map());
@@ -4838,7 +4841,7 @@ export const App: React.FC = () => {
       const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
       if (!editable) return { bytes, safe };
       const { ppmLeft, ppmRight, yScale } = s;
-      const view: PictureView = { ppmLeft, ppmRight, yScale, raw: s.rawSha256, labels, extraInsets };
+      const view: PictureView = { ppmLeft, ppmRight, yScale, raw: s.rawSha256, sheet: readSpectraSheet(), labels, extraInsets };
       return { bytes: await pictureWithStudy(bytes, `${safe}.png`, JSON.stringify(view)), safe };
     },
     [activeSpectrumId, extraInsets, spectraByCompound, study?.active_id],
