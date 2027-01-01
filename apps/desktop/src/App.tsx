@@ -2467,13 +2467,15 @@ export const App: React.FC = () => {
     }
   }, [study?.active_id]);
 
+  /** Settles once the start-up study is in place: a file given at launch must open after it, or it is wiped. */
+  const startedRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     void getRuntimeStatus().then((status) => {
       setRuntimeStatus(status);
       if (status.linux_guard.notice) setStatusMessage(status.linux_guard.notice);
     });
     void listDevBmrbFixtures().then(setDevFixtures).catch(() => undefined);
-    void getStudyState().then(async (st) => {
+    startedRef.current = getStudyState().then(async (st) => {
       if (st && (st.document_path || st.dirty)) {
         if (st.document_path) {
           setStudyResetSeq((seq) => seq + 1);
@@ -2497,7 +2499,7 @@ export const App: React.FC = () => {
           void refreshCompoundSpectraFor(st.active_id);
         }
       }
-    });
+    }).catch(() => undefined);
     void documentIsDirty().then((d) => {
       if (d) setDirty(true);
     });
@@ -4819,6 +4821,7 @@ export const App: React.FC = () => {
       const s = spectraRef.current;
       const spectrum = (s.loadedFolder ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? "";
       const badge = spectraByCompound[study?.active_id ?? ""]?.find((b) => b.id === activeSpectrumId);
+      if (editable && !badge) throw new Error("no spectrum is open");
       const name = badge?.folderName?.trim() || spectrum;
       const mhz = s.spectrometerMhz > 0 ? `${s.spectrometerMhz.toFixed(0)} MHz` : "";
       const conditions = [mhz, s.solventName].filter(Boolean).join(", ");
@@ -10335,14 +10338,15 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
     if (!hasNativeBondSmithPlugin() || mobileHost) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    void appConsumePendingOpenPaths().then((paths) => {
-      if (!disposed && paths.length > 0) dropRef.current(paths);
-    });
-    void listen<string[]>("bondsmith://open-files", (event) => {
-      if (Array.isArray(event.payload) && event.payload.length > 0) {
-        dropRef.current(event.payload);
-      }
-    })
+    // The queue holds every file the system asked for; the event only says to look, so none opens twice.
+    const openQueued = async (): Promise<void> => {
+      await startedRef.current;
+      if (disposed) return;
+      const paths = await appConsumePendingOpenPaths();
+      if (paths.length > 0) dropRef.current(paths);
+    };
+    void openQueued();
+    void listen("bondsmith://open-files", () => void openQueued())
       .then((fn) => {
         if (disposed) fn();
         else unlisten = fn;
