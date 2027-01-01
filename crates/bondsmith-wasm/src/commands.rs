@@ -100,6 +100,7 @@ pub const JSON_COMMANDS: &[&str] = &[
     "study_save_compound",
     "study_export_compound_bytes",
     "study_picture_bytes",
+    "study_picture_view",
     "study_open_path",
     "study_files",
     "study_file_new",
@@ -828,8 +829,16 @@ fn run(e: &mut EngineCore, cmd: &str, args: &mut Args) -> Result<Value, String> 
             let png: String = args.req("pngBase64")?;
             let compound_id: Option<String> = args.opt("compoundId")?;
             let file_name: String = args.req("fileName")?;
-            reply(payload::picture_with_study(e, &png, compound_id.as_deref(), &file_name)?)
+            let view: Option<String> = args.opt("view")?;
+            reply(payload::picture_with_study(
+                e,
+                &png,
+                compound_id.as_deref(),
+                &file_name,
+                view.as_deref(),
+            )?)
         }
+        "study_picture_view" => reply(e.picture_view.take()),
         "study_open_path" => {
             let file = args.file()?;
             let study = e.open_in_new_file(|e| payload::open_study(e, file.path()))?;

@@ -374,6 +374,7 @@ pub fn picture_with_study(
     png_base64: &str,
     compound_id: Option<&str>,
     file_name: &str,
+    view: Option<&str>,
 ) -> Result<ExportPayloadBytesDto, String> {
     let started = Instant::now();
     let png = crate::v05_dto::decode_base64(png_base64)?;
@@ -386,7 +387,8 @@ pub fn picture_with_study(
         .map(u32::from_be_bytes)
         .ok_or("incomplete PNG picture")?;
     let per_meter = (f64::from(width) / PICTURE_WIDTH_INCH / 0.0254).round().max(1.0) as u32;
-    let bytes = chem_render::embed_study_in_png(&png, &study, per_meter).map_err(|e| e.to_string())?;
+    let bytes = chem_render::embed_study_in_png(&png, &study, view, per_meter)
+        .map_err(|e| e.to_string())?;
     Ok(ExportPayloadBytesDto::new(file_name.to_owned(), "png", &bytes, started))
 }
 
@@ -400,7 +402,7 @@ pub fn open_study(engine: &mut EngineCore, path: &Path) -> Result<StudyStateDto,
     if fs::metadata(path).is_ok_and(|m| m.is_dir()) || matches!(ext.as_str(), "chemz" | "chem" | "cdx")
     {
         engine.open_document(path)?;
-    } else if ext != "png" || !engine.open_study_picture(path)? {
+    } else if !matches!(ext.as_str(), "png" | "bsword") || !engine.open_study_picture(path)? {
         import_as_new_study(engine, path, &ext)?;
     }
     let count = engine.slots.len();

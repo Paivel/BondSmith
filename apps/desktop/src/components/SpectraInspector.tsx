@@ -26,6 +26,7 @@ import {
   type SpectraOverlayItem,
   type SpectraStackMode,
 } from "./SpectraStackBar";
+import { FIGURE_LABELS_EVENT, FIGURE_LABELS_KEY, readFigureLabels, type ViewFigureLabels } from "./figureLabels";
 
 export type ApodizationWindowKind = "EM" | "GM" | "SINE" | "QSINE" | "TRAF";
 export type BaselineMode = "auto" | "spline_knots";
@@ -211,6 +212,9 @@ export interface SpectraInspectorProps {
   readonly onExportFigure: (req: SpectraExportFigureRequest) => void;
   /** Saves the 1D spectrum exactly as it is on screen, with the chosen labels. */
   readonly onExportViewFigure?: (format: ViewFigureFormat, labels: ViewFigureLabels) => void;
+  readonly onCopyViewFigure?: () => void;
+  /** Puts the figure at the cursor in Word; set when the BondSmith tab is installed there. */
+  readonly onSendToWord?: () => void;
   readonly onExport2DFigure?: (format: "svg" | "pdf") => void;
   readonly onLoadBrukerFolder: (folderPath: string) => void;
   readonly onPickBrukerFolder: () => void;
@@ -795,21 +799,6 @@ const OPEN_STEP_CHOICES: readonly (readonly [
   ["lineBroadening", "Line broadening (EM)"],
 ];
 
-export interface ViewFigureLabels {
-  readonly peakLabels: boolean;
-  readonly integrals: boolean;
-  readonly axisLabel: boolean;
-  readonly insets: boolean;
-  readonly onePeakColor: boolean;
-  readonly title: boolean;
-  readonly info: boolean;
-  readonly transparent: boolean;
-  /** PNG only: the compound with its spectra goes into the picture. */
-  readonly editable: boolean;
-}
-
-const FIGURE_LABELS_KEY = "bondsmith.spectra.figureLabels.v1";
-
 const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])[] = [
   ["peakLabels", "Peak labels"],
   ["integrals", "Integrals"],
@@ -821,38 +810,6 @@ const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])
   ["transparent", "Transparent"],
   ["editable", "Editable (PNG)"],
 ];
-
-function readFigureLabels(): ViewFigureLabels {
-  const base: ViewFigureLabels = {
-    peakLabels: true,
-    integrals: true,
-    axisLabel: true,
-    insets: true,
-    onePeakColor: false,
-    title: false,
-    info: false,
-    transparent: false,
-    editable: false,
-  };
-  try {
-    const saved = JSON.parse(window.localStorage.getItem(FIGURE_LABELS_KEY) ?? "{}") as Partial<ViewFigureLabels>;
-    const pick = (key: keyof ViewFigureLabels): boolean =>
-      typeof saved[key] === "boolean" ? saved[key] : base[key];
-    return {
-      peakLabels: pick("peakLabels"),
-      integrals: pick("integrals"),
-      axisLabel: pick("axisLabel"),
-      insets: pick("insets"),
-      onePeakColor: pick("onePeakColor"),
-      title: pick("title"),
-      info: pick("info"),
-      transparent: pick("transparent"),
-      editable: pick("editable"),
-    };
-  } catch {
-    return base;
-  }
-}
 
 export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   state,
@@ -869,6 +826,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   onCopyExperimental,
   onExportFigure,
   onExportViewFigure,
+  onCopyViewFigure,
+  onSendToWord,
   onExport2DFigure,
   onLoadBrukerFolder,
   onPickBrukerFolder,
@@ -985,6 +944,11 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   const [insetHigh, setInsetHigh] = useState<string>("");
   const [insetLow, setInsetLow] = useState<string>("");
   const [figureLabels, setFigureLabels] = useState<ViewFigureLabels>(readFigureLabels);
+  useEffect(() => {
+    const reread = (): void => setFigureLabels(readFigureLabels());
+    window.addEventListener(FIGURE_LABELS_EVENT, reread);
+    return () => window.removeEventListener(FIGURE_LABELS_EVENT, reread);
+  }, []);
   const setFigureLabel = (key: keyof ViewFigureLabels, value: boolean): void => {
     const next = { ...figureLabels, [key]: value };
     setFigureLabels(next);
@@ -3592,6 +3556,28 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
                       {format.toUpperCase()}
                     </button>
                   ))}
+                  {onCopyViewFigure && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      title="Copies the figure as a PNG picture, to paste in Word (⌘C / Ctrl+C on the spectrum)"
+                      onClick={onCopyViewFigure}
+                    >
+                      Copy PNG
+                    </button>
+                  )}
+                  {onSendToWord && (
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      style={{ flex: 1 }}
+                      title="Puts the figure at the cursor in Word. A double-click on it there opens the spectrum here again. The document then holds the raw data too."
+                      onClick={onSendToWord}
+                    >
+                      To Word
+                    </button>
+                  )}
                 </div>
               </div>
             )}

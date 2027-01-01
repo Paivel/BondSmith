@@ -3509,13 +3509,45 @@ const toBase64 = (bytes: Uint8Array): string => {
 };
 
 /** Puts the active compound with its spectra into a PNG: the picture then opens in BondSmith again. */
-export async function pictureWithStudy(png: Uint8Array, fileName: string): Promise<Uint8Array> {
+export async function pictureWithStudy(
+  png: Uint8Array,
+  fileName: string,
+  view: string | null = null,
+): Promise<Uint8Array> {
   const payload = await studioInvoke<ExportPayloadBytesDto>("study_picture_bytes", {
     pngBase64: toBase64(png),
     compoundId: null,
     fileName,
+    view,
   });
   return base64ToUint8Array(payload.bytes_base64);
+}
+
+/** What was on screen in the picture opened last, once. */
+export async function takePictureView(): Promise<string | null> {
+  return studioInvoke<string | null>("study_picture_view", {});
+}
+
+/** Copies a PNG. It comes as a promise, because browsers allow copying only right at the click or key. */
+export async function copyPngToClipboard(png: Promise<Uint8Array>): Promise<void> {
+  if (isDesktopNativeRuntime()) {
+    if (await desktopOnlyInvoke<boolean>("clipboard_copy_png", { pngBase64: toBase64(await png) })) return;
+  }
+  if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
+    throw new Error("this browser cannot copy pictures; save the PNG instead");
+  }
+  const blob = png.then((bytes) => new Blob([bytes as BlobPart], { type: FIGURE_MIME.png }));
+  await navigator.clipboard.write([new ClipboardItem({ [FIGURE_MIME.png]: blob })]);
+}
+
+/** The BondSmith tab is installed in Word on this computer. */
+export async function isWordTabInstalled(): Promise<boolean> {
+  return isDesktopNativeRuntime() ? desktopOnlyInvoke<boolean>("word_tab_installed", {}) : false;
+}
+
+/** Sends a picture to Word: in place of the one it came from (`link`), or at the cursor. */
+export async function sendPictureToWord(png: Uint8Array, link: string | null): Promise<string> {
+  return desktopOnlyInvoke<string>("word_send_picture", { pngBase64: toBase64(png), link });
 }
 
 export async function saveViewFigure(

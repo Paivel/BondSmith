@@ -27,6 +27,8 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 /// Chunk with a whole `.chemz` study. The case of the letters says: optional, private, and to be
 /// kept by a program that edits the picture but does not know the chunk.
 const PNG_STUDY_CHUNK: &[u8; 4] = b"bsSt";
+/// Chunk with what was on screen (ppm range, height, labels), as text of the interface.
+const PNG_VIEW_CHUNK: &[u8; 4] = b"bsVw";
 /// Upper bound on zlib-inflated PNG `iTXt` payload bytes (decompression-bomb guard).
 const MAX_ZLIB_ITXT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -294,6 +296,7 @@ pub fn extract_scene_from_png(png: &[u8]) -> Result<Option<SceneGraph>, RenderEr
 pub fn embed_study_in_png(
     png: &[u8],
     study: &[u8],
+    view: Option<&str>,
     pixels_per_meter: u32,
 ) -> Result<Vec<u8>, RenderError> {
     let chunks = iter_png_chunks(png, None)?;
@@ -309,10 +312,13 @@ pub fn embed_study_in_png(
     let mut out = Vec::with_capacity(png.len() + study.len() + 64);
     out.extend_from_slice(PNG_SIGNATURE);
     for (kind, data) in chunks {
-        if kind == b"pHYs" || kind == PNG_STUDY_CHUNK {
+        if kind == b"pHYs" || kind == PNG_STUDY_CHUNK || kind == PNG_VIEW_CHUNK {
             continue;
         }
         if kind == b"IEND" {
+            if let Some(view) = view {
+                out.extend(build_png_chunk(PNG_VIEW_CHUNK, view.as_bytes()));
+            }
             out.extend(build_png_chunk(PNG_STUDY_CHUNK, study));
         }
         out.extend(build_png_chunk(kind.try_into().expect("4 bytes"), data));
@@ -329,6 +335,14 @@ pub fn extract_study_from_png(png: &[u8]) -> Result<Option<Vec<u8>>, RenderError
         .into_iter()
         .find(|(kind, _)| kind == PNG_STUDY_CHUNK)
         .map(|(_, data)| data.to_vec()))
+}
+
+/// The view that was saved with the study.
+pub fn extract_view_from_png(png: &[u8]) -> Result<Option<String>, RenderError> {
+    Ok(iter_png_chunks(png, Some(PNG_VIEW_CHUNK))?
+        .into_iter()
+        .find(|(kind, _)| kind == PNG_VIEW_CHUNK)
+        .and_then(|(_, data)| String::from_utf8(data.to_vec()).ok()))
 }
 
 fn build_png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
@@ -462,17 +476,18 @@ mod tests {
         png.extend(build_png_chunk(b"IEND", b""));
         assert_eq!(extract_study_from_png(&png).unwrap(), None);
 
-        let first = embed_study_in_png(&png, b"PK first", 10_000).unwrap();
-        let second = embed_study_in_png(&first, b"PK second", 20_000).unwrap();
+        let first = embed_study_in_png(&png, b"PK first", Some("old"), 10_000).unwrap();
+        let second = embed_study_in_png(&first, b"PK second", Some("new"), 20_000).unwrap();
+        assert_eq!(extract_view_from_png(&second).unwrap().as_deref(), Some("new"));
         assert_eq!(extract_study_from_png(&second).unwrap().unwrap(), b"PK second");
         assert_eq!(read_png_phys_dpi(&second).unwrap(), Some((20_000, 20_000, 1)));
-        assert_eq!(iter_png_chunks(&second, None).unwrap().len(), 5);
+        assert_eq!(iter_png_chunks(&second, None).unwrap().len(), 6);
 
         let mut damaged = second.clone();
         let at = damaged.windows(9).position(|w| w == b"PK second").unwrap();
         damaged[at] = b'X';
         assert!(extract_study_from_png(&damaged).is_err());
-        assert!(embed_study_in_png(&png[..40], b"PK", 1).is_err());
+        assert!(embed_study_in_png(&png[..40], b"PK", None, 1).is_err());
     }
 
     #[test]

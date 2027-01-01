@@ -68,6 +68,9 @@ const DESKTOP_ONLY: &[&str] = &[
     "study_save_compound_dialog",
     "study_save_dialog",
     "write_autosave_snapshot",
+    "clipboard_copy_png",
+    "word_send_picture",
+    "word_tab_installed",
 ];
 
 fn repo(rel: &str) -> PathBuf {

@@ -20,6 +20,7 @@ pub mod v05_dto;
 pub mod v11_commands;
 pub mod v11_dto;
 pub mod v13_commands;
+pub mod word_commands;
 #[cfg(test)]
 mod scheme_tests;
 #[cfg(test)]
@@ -384,6 +385,10 @@ pub fn run(linux_guard: LinuxGraphicsGuardReport, launched_at: Instant) {
             commands::study_new_empty,
             commands::study_save_compound,
             commands::study_picture_bytes,
+            commands::study_picture_view,
+            word_commands::word_tab_installed,
+            word_commands::clipboard_copy_png,
+            word_commands::word_send_picture,
             commands::compound_new,
             commands::compound_select,
             commands::compound_rename,

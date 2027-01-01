@@ -537,6 +537,7 @@ test("every command the client sends exists in the engine or belongs to the nati
     "check_autosave_recovery",
     "chem_generate_etkdg_ensemble",
     "chem_import_nmredata",
+    "clipboard_copy_png",
     "discard_autosave_recovery",
     "export_pick_save_path_dialog",
     "ms_build_covalent_adduct",
@@ -556,6 +557,8 @@ test("every command the client sends exists in the engine or belongs to the nati
     "spectra_pick_mzml_dialog",
     "spectra_save_view_figure",
     "study_save_compound_dialog",
+    "word_send_picture",
+    "word_tab_installed",
     "write_autosave_snapshot",
   ]);
   const source = fs.readFileSync(path.join(desktopDir, "src/ipc/client.ts"), "utf8");

@@ -1426,6 +1426,8 @@ pub struct EngineCore {
     pub active_slot: usize,
     /// Where `Save` (`⌘S`) writes without asking; `None` until the first Save As / Open.
     pub document_path: Option<PathBuf>,
+    /// What was on screen in the picture opened last; the interface takes it once.
+    pub picture_view: Option<String>,
     /// Unsaved-changes flag: set on any mutating edit/recipe/assignment, cleared on save/open/new.
     pub dirty: bool,
     /// Enables automatic throttled crash-recovery snapshots when mutations mark the study dirty.
@@ -1818,6 +1820,7 @@ impl EngineCore {
             }],
             active_slot: 0,
             document_path: None,
+            picture_view: None,
             dirty: false,
             autosave_enabled: false,
             sync_autosave_on_dirty: true,
@@ -6306,7 +6309,9 @@ impl EngineCore {
     /// spectra, DSP recipes, multiplets, embedded raw FIDs, and assignments), or native binary
     /// `.cdx` file (`VjCD0100`).
     pub fn open_document(&mut self, path: &Path) -> Result<CompoundPropertiesDto, String> {
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        if path.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case(crate::word_link::LINK_EXTENSION)
+        }) {
             if self.open_study_picture(path)? {
                 return Ok(self.properties.clone());
             }
@@ -6838,7 +6843,7 @@ impl EngineCore {
     /// Opens the study inside a picture (see `payload::picture_with_study`); `false` when it has
     /// none. The study is not bound to the picture, so saving never writes over it.
     pub fn open_study_picture(&mut self, path: &Path) -> Result<bool, String> {
-        let bytes = read_file_bounded(path, MAX_STUDY_PICTURE_BYTES)?;
+        let bytes = crate::word_link::picture_bytes(read_file_bounded(path, MAX_STUDY_PICTURE_BYTES)?)?;
         let Some(study) = chem_render::extract_study_from_png(&bytes).map_err(|e| e.to_string())?
         else {
             return Ok(false);
@@ -6852,6 +6857,7 @@ impl EngineCore {
         std::fs::write(&file, study).map_err(|e| format!("cannot write the study: {e}"))?;
         self.open_document(&file)?;
         self.document_path = None;
+        self.picture_view = chem_render::extract_view_from_png(&bytes).ok().flatten();
         Ok(true)
     }
 

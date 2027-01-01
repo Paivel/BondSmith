@@ -33,6 +33,7 @@ pub mod v05_engine;
 pub mod v05_pure;
 pub mod v12_ops;
 pub mod v13_ops;
+pub mod word_link;
 
 pub use backend::{EngineCore, StudySaveReceiptDto, derive_folder_name, is_valid_inchikey};
 pub use capabilities::{RuntimeCapabilities, is_zero_egress_enforced};

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-study-picture-view"
+description = "Enables the study_picture_view command without any pre-configured scope."
+commands.allow = ["study_picture_view"]
+
+[[permission]]
+identifier = "deny-study-picture-view"
+description = "Denies the study_picture_view command without any pre-configured scope."
+commands.deny = ["study_picture_view"]

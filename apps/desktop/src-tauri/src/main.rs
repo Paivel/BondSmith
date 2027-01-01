@@ -121,6 +121,12 @@ fn main() {
         return;
     }
 
+    // Used by the BondSmith tab in Word.
+    if std::env::args().nth(1).as_deref() == Some("--word-picture") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(bondsmith_desktop_lib::word_commands::run_word_picture(&args));
+    }
+
     let launched_at = Instant::now();
 
     // CRITICAL: Must execute while single-threaded BEFORE GTK/Tauri initialization.

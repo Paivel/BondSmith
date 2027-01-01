@@ -521,9 +521,18 @@ pub fn study_picture_bytes(
     png_base64: String,
     compound_id: Option<String>,
     file_name: String,
+    view: Option<String>,
     state: BondSmith<'_>,
 ) -> Result<ExportPayloadBytesDto, String> {
-    state.with_engine(|e| payload::picture_with_study(e, &png_base64, compound_id.as_deref(), &file_name))
+    state.with_engine(|e| {
+        payload::picture_with_study(e, &png_base64, compound_id.as_deref(), &file_name, view.as_deref())
+    })
+}
+
+/// What was on screen in the picture opened last; `None` the second time.
+#[tauri::command]
+pub fn study_picture_view(state: BondSmith<'_>) -> Result<Option<String>, String> {
+    state.with_engine(|e| Ok(e.picture_view.take()))
 }
 
 /// Opens a file picked with `plugin:osi-platform|pick_files` as the current study.

@@ -284,6 +284,20 @@ pub fn copy_vector(
     Ok(())
 }
 
+/// Copies one PNG picture to the general pasteboard as it is.
+pub fn copy_png(png: &[u8]) -> Result<(), ClipboardError> {
+    let _op_guard = appkit_pasteboard_lock();
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    if !attach_legacy_pboard_data(&pb, "public.png", png) {
+        return Err(ClipboardError::OsError("NSPasteboard did not take the picture".to_owned()));
+    }
+    if let Ok(mut guard) = general_provider_slot().lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
 /// Copies plain-text SMILES (`⌥⌘C`) exclusively as `public.utf8-plain-text` to the general pasteboard.
 pub fn copy_smiles_text(smiles: &str) -> Result<(), ClipboardError> {
     let _op_guard = appkit_pasteboard_lock();

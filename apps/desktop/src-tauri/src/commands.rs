@@ -1465,11 +1465,24 @@ pub fn study_picture_bytes(
     png_base64: String,
     compound_id: Option<String>,
     file_name: String,
+    view: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<bondsmith_engine::payload::ExportPayloadBytesDto, String> {
     with_engine(&state, |e| {
-        bondsmith_engine::payload::picture_with_study(e, &png_base64, compound_id.as_deref(), &file_name)
+        bondsmith_engine::payload::picture_with_study(
+            e,
+            &png_base64,
+            compound_id.as_deref(),
+            &file_name,
+            view.as_deref(),
+        )
     })
+}
+
+/// What was on screen in the picture opened last; `None` the second time.
+#[tauri::command]
+pub fn study_picture_view(state: State<'_, DesktopState>) -> Result<Option<String>, String> {
+    with_engine(&state, |e| Ok(e.picture_view.take()))
 }
 
 #[tauri::command]

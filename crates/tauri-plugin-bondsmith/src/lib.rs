@@ -83,6 +83,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::study_new_empty,
             commands::study_save_compound,
             commands::study_picture_bytes,
+            commands::study_picture_view,
             commands::study_open_path,
             commands::study_export_bytes,
             commands::study_open_lab_example,

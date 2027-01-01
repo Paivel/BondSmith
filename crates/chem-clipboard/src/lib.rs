@@ -83,6 +83,20 @@ pub fn copy_vector(
     }
 }
 
+/// Copies one PNG picture byte for byte, so private chunks stay in it. `false` where this is left
+/// to the web view.
+pub fn copy_png(png: &[u8]) -> Result<bool, ClipboardError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::copy_png(png).map(|()| true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = png;
+        Ok(false)
+    }
+}
+
 /// Copies a plain-text SMILES string (`⌥⌘C`) exclusively as UTF-8/UTF-16 plain text.
 pub fn copy_smiles_text(smiles: &str) -> Result<(), ClipboardError> {
     #[cfg(target_os = "macos")]

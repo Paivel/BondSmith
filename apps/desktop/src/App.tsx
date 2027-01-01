@@ -75,8 +75,8 @@ import type {
   QnmrResultDto as InspectorQnmrResultDto,
   SpectraAcqMeta,
   TraceImpurityDto,
-  ViewFigureLabels,
 } from "./components/SpectraInspector";
+import { applyFigureLabels, readFigureLabels, type ViewFigureLabels } from "./components/figureLabels";
 import type { SpectraOverlayItem } from "./components/SpectraStackBar";
 import { StatusBar } from "./components/StatusBar";
 import {
@@ -387,6 +387,10 @@ import {
   spectraDeleteMultiplet,
   spectraDraftExperimental,
   pictureWithStudy,
+  takePictureView,
+  isWordTabInstalled,
+  sendPictureToWord,
+  copyPngToClipboard,
   saveViewFigure,
   spectraExportFigure,
   spectraGetMultiplets,
@@ -494,6 +498,7 @@ import {
   buildExperimentalHrmsRecord,
   extractPerFileTransient,
   useStudyStore,
+  type StudyWorkspaceState,
   type PerFileTransientSlice,
 } from "./state/studyStore";
 import {
@@ -729,9 +734,33 @@ function extractPredictedShiftItems(report: NmrPredictionReportDto | null): read
   }));
 }
 
+/** What a picture shows, kept in it next to the study. */
+interface PictureView {
+  readonly ppmLeft: number;
+  readonly ppmRight: number;
+  readonly yScale: number;
+  /** Which spectrum it belongs to. */
+  readonly raw?: string | null;
+  readonly labels?: Partial<ViewFigureLabels>;
+  readonly extraInsets?: StudyWorkspaceState["extraInsets"];
+}
+
+function parsePictureView(text: string | null): PictureView | null {
+  if (!text) return null;
+  try {
+    const v = JSON.parse(text) as PictureView;
+    const ok = [v.ppmLeft, v.ppmRight, v.yScale].every(Number.isFinite) && v.ppmLeft > v.ppmRight && v.yScale > 0;
+    return ok ? { ...v, extraInsets: Array.isArray(v.extraInsets) ? v.extraInsets : [] } : null;
+  } catch {
+    return null;
+  }
+}
+
 const fileNameOf = (path: string): string => path.split(/[\\/]/).pop() || path;
 
-const STUDY_EXTENSIONS = /\.(chem|chemz)$/i;
+const STUDY_EXTENSIONS = /\.(chem|chemz|bsword)$/i;
+/** A spectrum picture that the BondSmith tab in Word opened for editing. */
+const WORD_PICTURE_EXTENSION = /\.bsword$/i;
 const STRUCTURE_IMPORT_EXTENSIONS = /\.(png|pdf|svg|mol|sdf|cdx|cdxml|json)$/i;
 const UNSUPPORTED_DROP_EXTENSIONS =
   /\.(txt|md|rtf|jpg|jpeg|gif|webp|bmp|tiff?|heic|ico|docx?|xlsx?|pptx?|pages|numbers|key|mp4|mp3|wav|m4a|mov|avi|mkv|webm|exe|dmg|pkg|app|msi|iso|deb|rpm|so|dylib|dll|bin|py|js|ts|rs|html?|css)$/i;
@@ -1932,6 +1961,26 @@ export const App: React.FC = () => {
   }, [openOptions]);
   const [studyFiles, setStudyFiles] = useState<readonly StudyFileDto[]>([]);
   const [foldedFileIds, setFoldedFileIds] = useState<ReadonlySet<number>>(() => new Set());
+  /** Study files that came from a picture in Word, with the path that leads back to it. */
+  const [wordLinks, setWordLinks] = useState<ReadonlyMap<number, string>>(() => new Map());
+  const wordLinksRef = useRef(wordLinks);
+  wordLinksRef.current = wordLinks;
+  const [wordTab, setWordTab] = useState(false);
+  useEffect(() => {
+    void isWordTabInstalled().then(setWordTab, () => undefined);
+  }, []);
+  const sendToWordRef = useRef<() => Promise<boolean>>(async () => false);
+  const [pictureView, setPictureView] = useState<{ readonly fileId: number | null; readonly view: PictureView } | null>(
+    null,
+  );
+  /** Takes over the view of a picture that was just opened; false when it was another kind of file. */
+  const takeOpenedView = useCallback(async (): Promise<boolean> => {
+    const view = parsePictureView(await takePictureView().catch(() => null));
+    if (!view) return false;
+    setPictureView({ fileId: activeStudyFileIdRef.current, view });
+    if (view.labels) applyFigureLabels(view.labels);
+    return true;
+  }, []);
   const perFileTransientRef = useRef<Map<number, PerFileTransientSlice>>(new Map());
   const studyStateRef = useRef(studyState);
   studyStateRef.current = studyState;
@@ -3137,6 +3186,8 @@ export const App: React.FC = () => {
   const handleSave = useCallback(
     async (saveAs: boolean): Promise<boolean> => {
       if (!(await settleDrafts())) return false;
+      // Save puts a spectrum from Word back there; Save As writes a file.
+      if (!saveAs && wordLinksRef.current.has(activeStudyFileIdRef.current ?? -1)) return sendToWordRef.current();
       try {
         const outcome = await saveStudyDialog(saveAs, includeRaw2dRef.current);
         if (outcome.cancelled) {
@@ -3405,7 +3456,8 @@ export const App: React.FC = () => {
       }
       if (outcome.result) await showStudy(outcome.result);
       setHomeOpen(false);
-      if (activeModeRef.current !== "spectra") setActiveMode("draw");
+      if (await takeOpenedView()) setActiveMode("spectra");
+      else if (activeModeRef.current !== "spectra") setActiveMode("draw");
       toast("ok", outcome.message);
     } catch (err) {
       toast("error", `Open failed: ${errorText(err)}`);
@@ -3421,18 +3473,28 @@ export const App: React.FC = () => {
     async (path: string) => {
       setHomeOpen(false);
       spectraLoadSeqRef.current += 1;
+      const fromWord = WORD_PICTURE_EXTENSION.test(path);
+      const isPicture = fromWord || /\.png$/i.test(path);
       try {
+        const openedBefore = [...wordLinksRef.current].find(([, link]) => link === path)?.[0];
+        if (openedBefore !== undefined && (await switchStudyFile(openedBefore))) {
+          setActiveMode("spectra");
+          return;
+        }
         await openStudyDocument(path);
         const st = await getStudyState();
         if (st) await showStudy(st);
-        if (/\.png$/i.test(path)) setActiveMode("spectra");
+        const fileId = activeStudyFileIdRef.current;
+        if (isPicture) await takeOpenedView();
+        if (fromWord && fileId !== null) setWordLinks((prev) => new Map(prev).set(fileId, path));
+        if (isPicture) setActiveMode("spectra");
         else if (activeModeRef.current !== "spectra") setActiveMode("draw");
-        toast("ok", `Opened ${fileNameOf(path)}`);
+        toast("ok", fromWord ? "Opened the spectrum from Word" : `Opened ${fileNameOf(path)}`);
       } catch (err) {
         toast("error", `Open failed: ${errorText(err)}`);
       }
     },
-    [showStudy, toast],
+    [showStudy, switchStudyFile, takeOpenedView, toast],
   );
 
   const openLabExampleNow = useCallback(
@@ -4738,41 +4800,90 @@ export const App: React.FC = () => {
     [toast],
   );
 
+  // A picture opens with the range and height it was saved with, once its spectrum is there.
+  const pictureSpectrumReady = Boolean(activeSpectrumId) && spectra.rawSha256 === (pictureView?.view.raw ?? null);
+  useEffect(() => {
+    if (!pictureView || !pictureSpectrumReady || pictureView.fileId !== activeStudyFileId) return;
+    setPictureView(null);
+    const { ppmLeft, ppmRight, yScale, extraInsets: insets = [] } = pictureView.view;
+    setSpectra((prev) => ({ ...prev, ppmLeft, ppmRight, yScale }));
+    patchStudy({ extraInsets: insets });
+  }, [activeStudyFileId, patchStudy, pictureSpectrumReady, pictureView]);
+
   const renderFigureRef = useRef<RenderViewFigure | null>(null);
-  const handleExportViewFigure = useCallback(
-    async (format: ViewFigureFormat, labels: ViewFigureLabels) => {
+  /** The figure on screen and a name for it; `editable` also puts the compound and the view in. */
+  const makeViewFigure = useCallback(
+    async (format: ViewFigureFormat, labels: ViewFigureLabels, editable: boolean) => {
       const render = renderFigureRef.current;
-      if (!render) {
-        toast("error", "Open the 1D spectrum first: the figure copies what is on screen.");
-        return;
-      }
+      if (!render) throw new Error("Open the 1D spectrum first: the figure copies what is on screen.");
       const s = spectraRef.current;
       const spectrum = (s.loadedFolder ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? "";
       const badge = spectraByCompound[study?.active_id ?? ""]?.find((b) => b.id === activeSpectrumId);
       const name = badge?.folderName?.trim() || spectrum;
       const mhz = s.spectrometerMhz > 0 ? `${s.spectrometerMhz.toFixed(0)} MHz` : "";
       const conditions = [mhz, s.solventName].filter(Boolean).join(", ");
+      const bytes = await render(format, {
+        title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
+        info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
+        peakLabels: labels.peakLabels,
+        integrals: labels.integrals,
+        axisLabel: labels.axisLabel,
+        insets: labels.insets,
+        onePeakColor: labels.onePeakColor,
+        transparent: labels.transparent,
+      });
+      const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
+      if (!editable) return { bytes, safe };
+      const { ppmLeft, ppmRight, yScale } = s;
+      const view: PictureView = { ppmLeft, ppmRight, yScale, raw: s.rawSha256, labels, extraInsets };
+      return { bytes: await pictureWithStudy(bytes, `${safe}.png`, JSON.stringify(view)), safe };
+    },
+    [activeSpectrumId, extraInsets, spectraByCompound, study?.active_id],
+  );
+  const handleExportViewFigure = useCallback(
+    async (format: ViewFigureFormat, labels: ViewFigureLabels) => {
       try {
-        let bytes = await render(format, {
-          title: labels.title ? [propertiesRef.current.label, name].filter(Boolean).join(" — ") : "",
-          info: labels.info ? `${s.nucleus} NMR${conditions ? ` (${conditions})` : ""}` : "",
-          peakLabels: labels.peakLabels,
-          integrals: labels.integrals,
-          axisLabel: labels.axisLabel,
-          insets: labels.insets,
-          onePeakColor: labels.onePeakColor,
-          transparent: labels.transparent,
-        });
-        const safe = name.replace(/[^\p{L}\p{N} ._-]+/gu, "_").trim() || "spectrum";
-        if (format === "png" && labels.editable) bytes = await pictureWithStudy(bytes, `${safe}.png`);
+        const { bytes, safe } = await makeViewFigure(format, labels, format === "png" && labels.editable);
         const receipt = await saveViewFigure(bytes, `${safe}.${format}`, format);
         toast(receipt.ok ? "ok" : "info", receipt.message);
       } catch (err) {
         toast("error", `Figure export failed: ${errorText(err)}`);
       }
     },
-    [activeSpectrumId, spectraByCompound, study?.active_id, toast],
+    [makeViewFigure, toast],
   );
+
+  const handleCopyViewFigure = useCallback(async (): Promise<void> => {
+    const labels = readFigureLabels();
+    try {
+      await copyPngToClipboard(makeViewFigure("png", labels, labels.editable).then((f) => f.bytes));
+      toast("ok", "Spectrum copied as a picture");
+    } catch (err) {
+      toast("error", `Not copied: ${errorText(err)}`);
+    }
+  }, [makeViewFigure, toast]);
+
+  /** Back to the picture it came from, or a new picture at the cursor in Word. */
+  const handleSendToWord = useCallback(async (): Promise<boolean> => {
+    const fileId = activeStudyFileIdRef.current;
+    const link = fileId === null ? undefined : wordLinksRef.current.get(fileId);
+    try {
+      const { bytes } = await makeViewFigure("png", readFigureLabels(), true);
+      const used = await sendPictureToWord(bytes, link ?? null);
+      // One compound is the whole file: its picture in Word and the file stay together from now on.
+      if (!link && fileId !== null && study?.compounds.length === 1 && !study.document_path) {
+        setWordLinks((prev) => new Map(prev).set(fileId, used));
+      }
+      setDirty(await documentIsDirty());
+      toast("ok", link ? "Updated in Word" : "Sent to Word, at the cursor");
+      return true;
+    } catch (err) {
+      toast("error", `Not sent to Word: ${errorText(err)}`);
+      return false;
+    }
+  }, [makeViewFigure, study?.compounds.length, study?.document_path, toast]);
+  sendToWordRef.current = handleSendToWord;
+  const fromWord = activeStudyFileId !== null && wordLinks.has(activeStudyFileId);
 
   const handleCreateAssignLink = useCallback(
     async (atomId: string, multipletId: string, hSlot?: string | null) => {
@@ -9437,6 +9548,10 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           }
           return;
         case "clipboard.copy_vector":
+          if (activeMode === "spectra" && renderFigureRef.current) {
+            await handleCopyViewFigure();
+            return;
+          }
           await handleCopyProfile("universal_mac_pdf14");
           if (activeMode === "draw") await copySelectionToCanvas();
           return;
@@ -9685,6 +9800,7 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
       handleAnalyzeMultiplets,
       handleAutoPhase,
       handleCopyProfile,
+      handleCopyViewFigure,
       handleExport,
       handleFullSpectrum,
       handleNewCompound,
@@ -9871,6 +9987,10 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
           return;
         }
       }
+
+      // Selected text on the spectra page is copied as text.
+      const copies = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.code === "KeyC";
+      if (copies && activeMode === "spectra" && window.getSelection()?.toString()) return;
 
       const match = dispatchKeyEvent(e, {
         mode: activeMode,
@@ -11268,6 +11388,14 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
                 )}
               </div>
 
+              {fromWord && !is2DView && (
+                <div className="word-link-bar">
+                  <span>This spectrum is a picture in Word.</span>
+                  <button type="button" className="primary-btn" onClick={() => void handleSendToWord()}>
+                    Update in Word
+                  </button>
+                </div>
+              )}
               <div className="spectra-canvas-slot">
               <Suspense fallback={<p className="panel-hint" style={{ padding: 16 }}>Loading…</p>}>
               {is2DView ? (
@@ -11936,6 +12064,8 @@ function computeExactMassFromFormula(formula: string | null | undefined): number
               onCopyExperimental={handleCopyExperimentalClick}
               onExportFigure={handleExportSpectraFigureClick}
               onExportViewFigure={(format, labels) => void handleExportViewFigure(format, labels)}
+              onCopyViewFigure={() => void handleCopyViewFigure()}
+              onSendToWord={wordTab && !fromWord ? () => void handleSendToWord() : undefined}
               onExport2DFigure={(fmt) => void handleExport2DFigure(fmt)}
               onLoadBrukerFolder={handleLoadBrukerFolder}
               onPickBrukerFolder={handlePickBrukerFolder}
