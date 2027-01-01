@@ -28,7 +28,7 @@ import {
 } from "./SpectraStackBar";
 import { FIGURE_LABELS_EVENT, FIGURE_LABELS_KEY, readFigureLabels, type ViewFigureLabels } from "./figureLabels";
 
-export type ApodizationWindowKind = "EM" | "GM" | "SINE" | "QSINE" | "TRAF";
+export type ApodizationWindowKind = "NONE" | "EM" | "GM" | "SINE" | "QSINE" | "TRAF";
 export type BaselineMode = "auto" | "spline_knots";
 export type ZeroFillFactor = 1 | 2 | 4 | 8;
 export type DeconvLineShapeModel = "PseudoVoigt" | "Lorentzian" | "Gaussian";
@@ -42,6 +42,8 @@ export type NmrNucleusId =
   | "11B"
   | "15N"
   | "29Si";
+
+export type RecipeStep = "apodization" | "phase" | "baseline" | "reference";
 
 export interface ProcessingParamsPatch {
   readonly window?: ApodizationWindowKind;
@@ -202,7 +204,6 @@ export interface SpectraInspectorProps {
   readonly multiplets: readonly MultipletDto[];
   readonly devFixtures: readonly DevBmrbFixture[];
   readonly onUpdateState: (patch: Partial<SpectraState>) => void;
-  readonly onToggleBaseline: (enabled: boolean) => void;
   readonly onAutoPhase: () => void;
   readonly onSolventLockRef: () => void;
   readonly onAnalyzeMultiplets: (expectedTotalH?: number | null) => void;
@@ -256,6 +257,8 @@ export interface SpectraInspectorProps {
   readonly baselineMode?: BaselineMode;
   readonly splineKnotsPpm?: readonly number[];
   readonly onUpdateProcessingParams?: (patch: ProcessingParamsPatch) => void;
+  /** Switches one processing step off, or on again with the values it had. */
+  readonly onToggleStep?: (step: RecipeStep, on: boolean) => void;
   readonly pivotPickMode?: boolean;
   readonly onTogglePivotPickMode?: (active: boolean) => void;
   readonly onAddBaselineKnot?: (ppm?: number) => void;
@@ -374,7 +377,7 @@ const SUPPORTED_NUCLEI: readonly NucleusMeta[] = [
   { id: "29Si", pretty: "²⁹Si", refStandard: "TMS" },
 ];
 
-const APODIZATION_WINDOWS: readonly ApodizationWindowKind[] = [
+const APODIZATION_WINDOWS: readonly ApodizationWindowKind[] = ["NONE", 
   "EM",
   "GM",
   "SINE",
@@ -804,6 +807,7 @@ const FIGURE_LABEL_CHOICES: readonly (readonly [keyof ViewFigureLabels, string])
   ["integrals", "Integrals"],
   ["axisLabel", "Axis title"],
   ["insets", "Zoom insets"],
+  ["reference", "Solvent reference"],
   ["onePeakColor", "Peaks in one color"],
   ["title", "Name"],
   ["info", "Nucleus, MHz, solvent"],
@@ -816,7 +820,6 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   multiplets,
   devFixtures,
   onUpdateState,
-  onToggleBaseline,
   onAutoPhase,
   onSolventLockRef,
   onAnalyzeMultiplets,
@@ -861,6 +864,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
   baselineMode,
   splineKnotsPpm,
   onUpdateProcessingParams,
+  onToggleStep,
   pivotPickMode,
   onTogglePivotPickMode,
   onAddBaselineKnot,
@@ -1133,6 +1137,36 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
     }
     onUpdateProcessingParams?.(patch);
   };
+
+  const processingSectionRef = useRef<HTMLElement | null>(null);
+  const stepsOn: Readonly<Record<RecipeStep, boolean>> = {
+    apodization: effectiveWindow !== "NONE",
+    phase: Math.abs(state.ph0Deg) > 1e-6 || Math.abs(state.ph1Deg) > 1e-6,
+    baseline: state.arplsEnabled || (effectiveBaselineMode === "spline_knots" && effectiveSplineKnots.length >= 2),
+    reference: state.solventRefMatched || Math.abs(state.manualShiftDeltaPpm) > 1e-4,
+  };
+  const stepToggle = (step: RecipeStep, label: string, on: boolean): React.ReactElement => (
+    <label
+      className="recipe-step-toggle"
+      title={
+        state.topspinShown
+          ? "TopSpin's result is shown as it is. Switch to Reprocessed to change the steps."
+          : on
+            ? "Switch this step off"
+            : "Switch this step on again, with its last settings"
+      }
+    >
+      <input
+        type="checkbox"
+        checked={on}
+        disabled={!onToggleStep || state.topspinShown === true}
+        onChange={(e) => onToggleStep?.(step, e.target.checked)}
+      />
+      <strong>{label}</strong>
+    </label>
+  );
+  const openStepTool = (tool: Partial<SpectraState>): void =>
+    onUpdateState({ activeHud: "none", boxZoomActive: false, manualRefActive: false, integrateActive: false, ...tool });
 
   const parsedInset = (): { insetPpmHigh: number | null; insetPpmLow: number | null } => {
     const hi = insetHigh.trim() ? Number(insetHigh) : NaN;
@@ -1930,7 +1964,7 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
       )}
 
       {/* Processing & Apodization Controls (1D & Full 2D Processing + External Projections) */}
-      <section className="inspector-section" aria-label={is2DMode ? "2D processing and projections" : "Processing and apodization"}>
+      <section ref={processingSectionRef} className="inspector-section" aria-label={is2DMode ? "2D processing and projections" : "Processing and apodization"}>
         <div className="bs-spec-row" style={{ marginBottom: 6 }}>
           <div className="panel-section-title" style={{ marginBottom: 0 }}>
             {is2DMode ? "2D Processing & Projections" : "Processing & Apodization"}
@@ -3665,8 +3699,8 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
         <ol className="recipe-stack">
           <li className="recipe-step">
             <div className="recipe-step-head">
-              <strong>1. Digital Filter</strong>
-              <span className="recipe-tag">DIGMOD={state.digmod}</span>
+              <strong title="Always on: without it a Bruker FID gives no readable spectrum.">1. Digital Filter</strong>
+              <span className="recipe-tag">DIGMOD={state.digmod} · always on</span>
             </div>
             <div className="recipe-step-detail">
               {state.baseoptAlreadyShifted
@@ -3677,53 +3711,88 @@ export const SpectraInspector: React.FC<SpectraInspectorProps> = React.memo(({
 
           <li className="recipe-step">
             <div className="recipe-step-head">
-              <strong>2. Apodization &amp; ZF</strong>
-              <span className="recipe-tag">f64 rustfft</span>
+              {stepToggle("apodization", "2. Apodization & ZF", stepsOn.apodization)}
+              <button
+                type="button"
+                className="mini-link-btn"
+                title="Window function, line broadening and zero-fill"
+                onClick={() => processingSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" })}
+              >
+                Edit
+              </button>
             </div>
             <div className="recipe-step-detail">
-              {state.pulprog} · {effectiveWindow} {state.lbHz.toFixed(2)} Hz · {state.zfFactor}× ZF · BLAKE3 DAG
+              {stepsOn.apodization ? `${effectiveWindow} ${state.lbHz.toFixed(2)} Hz` : "No window function"} ·{" "}
+              {state.zfFactor}× ZF
             </div>
           </li>
 
           <li className="recipe-step">
             <div className="recipe-step-head">
-              <strong>3. Phase Correction</strong>
-              <button type="button" className="mini-link-btn" onClick={onAutoPhase}>
-                ⇧P Auto
+              {stepToggle("phase", "3. Phase Correction", stepsOn.phase)}
+              <span className="recipe-step-actions">
+                <button type="button" className="mini-link-btn" title="Automatic phase (⇧P)" onClick={onAutoPhase}>
+                  Auto
+                </button>
+                <button
+                  type="button"
+                  className="mini-link-btn"
+                  title="Phase by hand (P)"
+                  onClick={() => openStepTool({ activeHud: "phase" })}
+                >
+                  Edit
+                </button>
+              </span>
+            </div>
+            <div className="recipe-step-detail mono">
+              {stepsOn.phase
+                ? `${state.autoPhaseMethod} · PH0 ${state.ph0Deg.toFixed(1)}° · PH1 ${state.ph1Deg.toFixed(1)}° · piv ${state.pivotPpm.toFixed(2)}`
+                : "Off: PH0 0°, PH1 0°"}
+            </div>
+          </li>
+
+          <li className="recipe-step">
+            <div className="recipe-step-head">
+              {stepToggle("baseline", "4. Baseline", stepsOn.baseline)}
+              <button
+                type="button"
+                className="mini-link-btn"
+                title="Baseline settings (B)"
+                onClick={() => openStepTool({ activeHud: "baseline" })}
+              >
+                Edit
               </button>
             </div>
             <div className="recipe-step-detail mono">
-              {state.autoPhaseMethod} · PH0 {state.ph0Deg.toFixed(1)}° · PH1 {state.ph1Deg.toFixed(1)}° · piv {state.pivotPpm.toFixed(2)}
+              {!stepsOn.baseline
+                ? "Off: baseline as measured"
+                : effectiveBaselineMode === "spline_knots"
+                  ? `Spline knots (${effectiveSplineKnots.length} anchors)`
+                  : `arPLS · λ = 10^${state.arplsLog10Lambda.toFixed(1)}`}
             </div>
           </li>
 
           <li className="recipe-step">
             <div className="recipe-step-head">
-              <strong>4. Baseline</strong>
-              <label className="mini-toggle">
-                <input
-                  type="checkbox"
-                  checked={state.arplsEnabled}
-                  onChange={(e) => onToggleBaseline(e.target.checked)}
-                />
-                <span>{effectiveBaselineMode === "spline_knots" ? "Spline" : "arPLS"}</span>
-              </label>
-            </div>
-            <div className="recipe-step-detail mono">
-              {effectiveBaselineMode === "spline_knots"
-                ? `Spline knots (${effectiveSplineKnots.length} anchors)`
-                : state.arplsEnabled
-                  ? `arPLS · λ = 10^${state.arplsLog10Lambda.toFixed(1)} (pentadiagonal)`
-                  : "Bypassed (raw baseline visible)"}
-            </div>
-          </li>
-
-          <li className="recipe-step">
-            <div className="recipe-step-head">
-              <strong>5. Solvent Reference</strong>
-              <button type="button" className="mini-link-btn" onClick={onSolventLockRef}>
-                L Lock
-              </button>
+              {stepToggle("reference", "5. Solvent Reference", stepsOn.reference)}
+              <span className="recipe-step-actions">
+                <button
+                  type="button"
+                  className="mini-link-btn"
+                  title="Find the solvent signal (L)"
+                  onClick={onSolventLockRef}
+                >
+                  Auto
+                </button>
+                <button
+                  type="button"
+                  className="mini-link-btn"
+                  title="Click a signal and type its shift (R)"
+                  onClick={() => openStepTool({ manualRefActive: true })}
+                >
+                  Edit
+                </button>
+              </span>
             </div>
             <div className="recipe-step-detail mono">
               {state.solventRefMatched && state.solventRefPpm != null

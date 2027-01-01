@@ -4,6 +4,7 @@ export interface ViewFigureLabels {
   readonly integrals: boolean;
   readonly axisLabel: boolean;
   readonly insets: boolean;
+  readonly reference: boolean;
   readonly onePeakColor: boolean;
   readonly title: boolean;
   readonly info: boolean;
@@ -21,6 +22,7 @@ export function readFigureLabels(): ViewFigureLabels {
     integrals: true,
     axisLabel: true,
     insets: true,
+    reference: true,
     onePeakColor: false,
     title: false,
     info: false,
@@ -36,6 +38,7 @@ export function readFigureLabels(): ViewFigureLabels {
       integrals: pick("integrals"),
       axisLabel: pick("axisLabel"),
       insets: pick("insets"),
+      reference: pick("reference"),
       onePeakColor: pick("onePeakColor"),
       title: pick("title"),
       info: pick("info"),
