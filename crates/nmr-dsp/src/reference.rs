@@ -490,6 +490,27 @@ fn score_deuterium_multiplet(
     }
 }
 
+/// How far HOD is looked for around its expected shift when it stands out by its height.
+const D2O_HOD_REACH_PPM: f64 = 0.20;
+/// How many times higher than every other signal it must be.
+const D2O_HOD_DOMINANCE: f64 = 5.0;
+
+/// The one candidate within [`D2O_HOD_REACH_PPM`] of the target that is far higher than every
+/// other one in the search window.
+fn dominant_candidate(
+    candidates: &[(usize, f64)],
+    ppm_of: impl Fn(usize) -> f64,
+    target_ppm: f64,
+) -> Option<usize> {
+    let &(top, height) = candidates.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let at = ppm_of(top);
+    // Ripples on its own top are not another signal.
+    let alone = candidates
+        .iter()
+        .all(|&(k, h)| h * D2O_HOD_DOMINANCE <= height || (ppm_of(k) - at).abs() < 0.01);
+    ((at - target_ppm).abs() <= D2O_HOD_REACH_PPM && alone).then_some(top)
+}
+
 /// Auto-reference a real 1D spectrum (`k = 0` at `offset_ppm`, decreasing by `sw_ppm / N` per bin)
 /// against the Fulmer (2010) / Gottlieb (1997) solvent residual peak.
 ///
@@ -703,6 +724,15 @@ pub fn auto_reference_solvent_with_window(
         }
     }
 
+    // HOD moves with temperature, pH and salt, so for D2O a small signal may sit closer to the
+    // expected shift than the water itself. One signal far above all others here is the water.
+    let water = (solvent == Solvent::D2O)
+        .then(|| dominant_candidate(&candidates, |k| ppm_of(k as f64), target_ppm))
+        .flatten();
+    if let Some(k) = water {
+        best = Some((0.0, k, 1.0, true));
+    }
+
     let (_, best_k, pattern_score, multiplet_verified) = best?;
 
     if sigma > 0.0 && spec[best_k] < MIN_SOLVENT_PEAK_SNR * sigma {
@@ -720,6 +750,7 @@ pub fn auto_reference_solvent_with_window(
     // axis unshifted over locking a singlet onto a nearby analyte peak > 0.02 ppm away.
     if mult == SolventMultiplet::Singlet
         && search_half_ppm_override.is_some()
+        && water.is_none()
         && delta_ppm.abs() > MAX_TIGHT_SINGLET_SHIFT_PPM
     {
         return None;
@@ -738,6 +769,32 @@ pub fn auto_reference_solvent_with_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d2o_locks_onto_the_big_water_signal_not_a_small_one_at_the_expected_shift() {
+        let (n, offset, sw_hz, sf) = (32_768_usize, 12.0, 6400.0, 400.0);
+        let spectrum = |lines: &[(f64, f64)]| -> Vec<f64> {
+            (0..n)
+                .map(|i| {
+                    let hz = (offset - i as f64 * (sw_hz / sf) / n as f64) * sf;
+                    let noise = 1e-4 * ((i * 7919 % 1000) as f64 / 500.0 - 1.0);
+                    noise + lines.iter().map(|(ppm, h)| h / (1.0 + ((hz - ppm * sf) / 0.8).powi(2))).sum::<f64>()
+                })
+                .collect()
+        };
+        let lock = |lines: &[(f64, f64)], tight: Option<f64>| {
+            auto_reference_solvent_with_window(&spectrum(lines), offset, sw_hz, sf, "1H", "D2O", None, tight)
+                .map(|r| r.observed_ppm)
+        };
+        let target = d2o_hod_ppm(298.15);
+        for tight in [None, Some(0.20)] {
+            let found = lock(&[(target - 0.09, 1.0), (target, 0.035), (target + 0.17, 0.08)], tight);
+            assert!((found.unwrap() - (target - 0.09)).abs() < 1e-3, "{found:?}");
+            // Suppressed water beside taller signals: the expected shift still decides.
+            let found = lock(&[(target - 0.12, 0.5), (target, 0.3), (target + 0.17, 0.4)], tight);
+            assert!((found.unwrap() - target).abs() < 1e-3, "{found:?}");
+        }
+    }
 
     #[test]
     fn iupac_xi_ratios_propagate_accurately() {
